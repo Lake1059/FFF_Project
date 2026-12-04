@@ -13,6 +13,8 @@
 #   third_party\libiamf\include\        IAMF_decoder.h IAMF_defines.h vlogging_tool_sr.h
 #   third_party\libiamf\oar\include\    oar.h oar_base.h oar_metadata.h animation.h
 #   third_party\libiamf\lib\x64\        iamf.lib oar.lib obr.lib obr_capi.lib pffft.lib FLAC.lib opus.lib fdk-aac.lib
+#                                      （fdk-aac.lib 仅是 libiamf 构建缓存；公开 3FP 本体不链接它，
+#                                        AAC-in-IAMF 由 FFF.Native/3FP/Audio/FdkAacStub.cpp 拒绝）
 #   third_party\libiamf\lib\x64\absl\   工程引用的 Abseil 静态库
 #   third_party\libiamf\LICENSE.libiamf.txt
 #

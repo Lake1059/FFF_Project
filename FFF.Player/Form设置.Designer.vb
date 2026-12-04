@@ -36,6 +36,7 @@ Partial Class Form设置
         Dim ModernTabPage12 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
         Dim ModernTabPage13 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
         Dim ModernTabPage14 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
+        Dim ModernTabPage15 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
         ModernTabListControl1 = New LakeUI.ModernTabListControl()
         SuspendLayout()
         ' 
@@ -57,6 +58,7 @@ Partial Class Form设置
         ModernTabPage12.Text = "文件关联"
         ModernTabPage13.Text = "RTX 视频增强"
         ModernTabPage14.Text = "AI 字幕"
+        ModernTabPage15.Text = "特殊输出协议"
         ModernTabListControl1.Items.Add(ModernTabPage1)
         ModernTabListControl1.Items.Add(ModernTabPage2)
         ModernTabListControl1.Items.Add(ModernTabPage3)
@@ -71,6 +73,8 @@ Partial Class Form设置
         ModernTabListControl1.Items.Add(ModernTabPage12)
         ModernTabListControl1.Items.Add(ModernTabPage13)
         ModernTabListControl1.Items.Add(ModernTabPage14)
+        ' 特殊输出协议固定放导航最末：它是模块注入页，不属于常规设备设置分组。
+        ModernTabListControl1.Items.Add(ModernTabPage15)
         ModernTabListControl1.Location = New Point(0, 0)
         ModernTabListControl1.Name = "ModernTabListControl1"
         ModernTabListControl1.ScrollBarThumbColor = Color.FromArgb(CByte(40), CByte(200), CByte(200), CByte(200))

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="源文件">
@@ -19,6 +19,9 @@
     <Filter Include="3FP">
       <UniqueIdentifier>{c3b17e33-e2a9-44ff-81d0-2ed4a929dbae}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Shared">
+      <UniqueIdentifier>{93519a40-c784-4927-9bf6-2600ea547292}</UniqueIdentifier>
+    </Filter>
     <Filter Include="3FP\Api">
       <UniqueIdentifier>{bf1c4040-a364-4b79-95dc-76e0b56d0d04}</UniqueIdentifier>
     </Filter>
@@ -27,6 +30,12 @@
     </Filter>
     <Filter Include="3FP\Core">
       <UniqueIdentifier>{774e6ff6-694a-4d50-9e87-1906fd1f1bfd}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="3FP\IO">
+      <UniqueIdentifier>{2f7b0b9e-3c3a-4e0d-9c45-6a1e2d8f4b71}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="3FP\Stream">
+      <UniqueIdentifier>{8e6e3a7c-5b7d-4a1f-9f0e-3c2d1b0a9e64}</UniqueIdentifier>
     </Filter>
     <Filter Include="3FP\Disc">
       <UniqueIdentifier>{C156F4A9-55EC-44F0-BD20-41228DE82879}</UniqueIdentifier>
@@ -58,31 +67,160 @@
     <Filter Include="3FR\Timeline">
       <UniqueIdentifier>{906bca06-e5f5-44f4-9f33-8133c03424b9}</UniqueIdentifier>
     </Filter>
-    <Filter Include="Shared">
-      <UniqueIdentifier>{93519a40-c784-4927-9bf6-2600ea547292}</UniqueIdentifier>
-    </Filter>
     <Filter Include="Shared\Ffmpeg">
       <UniqueIdentifier>{73292c76-803f-4ea6-b54a-78c7a841de9b}</UniqueIdentifier>
     </Filter>
+    <Filter Include="3FP\Prefetch">
+      <UniqueIdentifier>{203F0D64-E6FE-42E7-B9F5-E9065F2F94F3}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="framework.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="pch.h">
-      <Filter>头文件</Filter>
-    </ClInclude>
-    <ClInclude Include="3FP\Hdr\HdrProcessor.h">
-      <Filter>3FP\Hdr</Filter>
-    </ClInclude>
     <ClInclude Include="3FP\Api\FFF.Player.Api.h">
       <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.AudioRenderPlug.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.CpuPlacement.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.DecodeAdapter.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\BudgetController.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\ByteWindow.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\Deadline.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\FileMediaSource.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\HttpMediaSource.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\IMediaSource.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\IoBudgetMath.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\IoOptions.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\IoStatus.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\InputPacketPump.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\PacketCache.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\ProgressWatchdog.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\ReadLedger.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\RouteBudgetArbiter.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\SessionBudgetLease.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\SourceCapabilities.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\IO\StepGate.h">
+      <Filter>3FP\IO</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\DashManifest.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\DashAvailability.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\DashSegmentPlan.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\DashSegmentSource.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\HlsLiveWindow.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\HlsPlaylist.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\HlsSegmentLoader.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Stream\SegmentCache.h">
+      <Filter>3FP\Stream</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.AudioPassthrough.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.AudioTap.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.Prefetch.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Prefetch\PrefetchProtocol.h">
+      <Filter>3FP\Prefetch</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Prefetch\PrefetchService.h">
+      <Filter>3FP\Prefetch</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Prefetch\MemoryGuard.h">
+      <Filter>3FP\Prefetch</Filter>
     </ClInclude>
     <ClInclude Include="3FP\Disc\DiscInput.h">
       <Filter>3FP\Disc</Filter>
     </ClInclude>
+    <ClInclude Include="3FP\Audio\AsrAudioTap.h">
+      <Filter>3FP\Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Audio\AsrAudioReadAhead.h">
+      <Filter>3FP\Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Audio\AudioPassthrough.h">
+      <Filter>3FP\Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Audio\IamfAudioDecoder.h">
+      <Filter>3FP\Audio</Filter>
+    </ClInclude>
     <ClInclude Include="3FP\Audio\WasapiRenderer.h">
       <Filter>3FP\Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Audio\RealtimeLoudness.h">
+      <Filter>3FP\Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\RawStillSource.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\Fmp4FragmentScanner.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\GainMapAppleMeta.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\IccProfileParser.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\MemoryBudgetArbiter.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\MemoryBudgetMath.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\ThreadNaming.h">
+      <Filter>3FP\Core</Filter>
     </ClInclude>
     <ClInclude Include="3FP\Core\PlayerSession.h">
       <Filter>3FP\Core</Filter>
@@ -96,8 +234,62 @@
     <ClInclude Include="3FP\Core\AvifTileGridComposer.h">
       <Filter>3FP\Core</Filter>
     </ClInclude>
+    <ClInclude Include="3FP\Core\GainMapProbe.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\GainMapJpeg.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\PlacementPolicy.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\PlaybackPerformancePolicy.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\DecodeDeviceSelection.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\MediaText.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Core\PlaybackTimeMath.h">
+      <Filter>3FP\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Shared\Windows\Utf8.h">
+      <Filter>Shared</Filter>
+    </ClInclude>
     <ClInclude Include="3FP\Subtitle\SubtitleProbe.h">
       <Filter>3FP\Subtitle</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Render\NvidiaVideoExtensions.h">
+      <Filter>3FP\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Render\CudaD3D11Interop.h">
+      <Filter>3FP\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Hdr\HdrProcessor.h">
+      <Filter>3FP\Hdr</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Hdr\HdrDynamicMetadata.h">
+      <Filter>3FP\Hdr</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Hdr\HdrMetadataParse.h">
+      <Filter>3FP\Hdr</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Hdr\HdrToneCurve.h">
+      <Filter>3FP\Hdr</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Render\ShaderBytecode.h">
+      <Filter>3FP\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Render\CicpSupport.h">
+      <Filter>3FP\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Render\SdrShaderBytecode.h">
+      <Filter>3FP\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Render\SmtcController.h">
+      <Filter>3FP\Render</Filter>
     </ClInclude>
     <ClInclude Include="3FP\Render\VideoRenderer.h">
       <Filter>3FP\Render</Filter>
@@ -111,12 +303,12 @@
     <ClInclude Include="3FP\Render\D3D12\D3D12VideoRenderer.h">
       <Filter>3FP\Render\D3D12</Filter>
     </ClInclude>
+    <ClInclude Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.h">
+      <Filter>3FP\Render\D3D12</Filter>
+    </ClInclude>
     <ClInclude Include="3FP\Render\D3D12\BackdropBlurBytecode.h">
       <Filter>3FP\Render\D3D12</Filter>
     </ClInclude>
-    <None Include="3FP\Render\D3D12\BackdropBlur.hlsl">
-      <Filter>3FP\Render\D3D12</Filter>
-    </None>
     <ClInclude Include="3FR\Api\FFF.Native.Api.h">
       <Filter>3FR\Api</Filter>
     </ClInclude>
@@ -138,63 +330,108 @@
     <ClInclude Include="3FR\Ffmpeg\VideoMuxer.h">
       <Filter>3FR\Ffmpeg</Filter>
     </ClInclude>
-    <ClInclude Include="3FR\Timeline\QpcTimeline.h">
-      <Filter>3FR\Timeline</Filter>
-    </ClInclude>
-    <ClInclude Include="3FP\Core\PlaybackTimeMath.h">
-      <Filter>3FP\Core</Filter>
-    </ClInclude>
-    <ClInclude Include="Shared\Windows\Utf8.h">
-      <Filter>Shared</Filter>
-    </ClInclude>
     <ClInclude Include="Shared\Ffmpeg\SharedFileInput.h">
+      <Filter>Shared\Ffmpeg</Filter>
+    </ClInclude>
+    <ClInclude Include="Shared\Ffmpeg\HttpMediaReader.h">
       <Filter>Shared\Ffmpeg</Filter>
     </ClInclude>
     <ClInclude Include="Shared\Ffmpeg\IocpMediaReader.h">
       <Filter>Shared\Ffmpeg</Filter>
     </ClInclude>
+    <ClInclude Include="framework.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="pch.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="3FR\Timeline\QpcTimeline.h">
+      <Filter>3FR\Timeline</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="dllmain.cpp">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="pch.cpp">
-      <Filter>源文件</Filter>
-    </ClCompile>
-    <ClCompile Include="Shared\Ffmpeg\FfmpegRuntime.cpp">
-      <Filter>Shared\Ffmpeg</Filter>
-    </ClCompile>
-    <ClCompile Include="Shared\Ffmpeg\SharedFileInput.cpp">
-      <Filter>Shared\Ffmpeg</Filter>
-    </ClCompile>
-    <ClCompile Include="Shared\Ffmpeg\IocpMediaReader.cpp">
-      <Filter>Shared\Ffmpeg</Filter>
-    </ClCompile>
-    <ClCompile Include="3FP\Subtitle\BitmapSubtitleDecoder.cpp">
-      <Filter>3FP\Subtitle</Filter>
-    </ClCompile>
-    <ClCompile Include="3FP\Subtitle\AssSubtitleRenderer.cpp">
-      <Filter>3FP\Subtitle</Filter>
-    </ClCompile>
-    <ClCompile Include="3FP\Subtitle\SubtitleProbe.cpp">
-      <Filter>3FP\Subtitle</Filter>
-    </ClCompile>
-    <ClCompile Include="3FP\Hdr\HdrProcessor.cpp">
-      <Filter>3FP\Hdr</Filter>
-    </ClCompile>
     <ClCompile Include="3FP\Api\PlayerApi.cpp">
       <Filter>3FP\Api</Filter>
     </ClCompile>
+    <ClCompile Include="3FP\IO\FileMediaSource.cpp">
+      <Filter>3FP\IO</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\IO\HttpMediaSource.cpp">
+      <Filter>3FP\IO</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\IO\IoV2.cpp">
+      <Filter>3FP\IO</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\IO\InputPacketPump.cpp">
+      <Filter>3FP\IO</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\IO\PacketCache.cpp">
+      <Filter>3FP\IO</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Stream\HlsPlaylist.cpp">
+      <Filter>3FP\Stream</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Stream\HlsLiveWindow.cpp">
+      <Filter>3FP\Stream</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Stream\DashManifest.cpp">
+      <Filter>3FP\Stream</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Stream\DashAvailability.cpp">
+      <Filter>3FP\Stream</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Stream\DashSegmentSource.cpp">
+      <Filter>3FP\Stream</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Stream\HlsSegmentLoader.cpp">
+      <Filter>3FP\Stream</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Prefetch\PrefetchService.cpp">
+      <Filter>3FP\Prefetch</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Prefetch\MemoryGuard.cpp">
+      <Filter>3FP\Prefetch</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Disc\DiscInput.cpp">
+      <Filter>3FP\Disc</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Core\PlayerSessionDisc.cpp">
+      <Filter>3FP\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Audio\AsrAudioTap.cpp">
+      <Filter>3FP\Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Audio\AsrAudioReadAhead.cpp">
+      <Filter>3FP\Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Audio\AudioPassthrough.cpp">
+      <Filter>3FP\Audio</Filter>
+    </ClCompile>
     <ClCompile Include="3FP\Audio\WasapiRenderer.cpp">
+      <Filter>3FP\Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Audio\IamfAudioDecoder.cpp">
+      <Filter>3FP\Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Audio\FdkAacStub.cpp">
       <Filter>3FP\Audio</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Core\PlayerSession.cpp">
       <Filter>3FP\Core</Filter>
     </ClCompile>
+    <ClCompile Include="3FP\Core\RawStillSource.cpp">
+      <Filter>3FP\Core</Filter>
+    </ClCompile>
     <ClCompile Include="3FP\Core\Fmp4FragmentScanner.cpp">
       <Filter>3FP\Core</Filter>
     </ClCompile>
+    <ClCompile Include="3FP\Core\DecodeDeviceSelection.cpp">
+      <Filter>3FP\Core</Filter>
+    </ClCompile>
     <ClCompile Include="3FP\Core\AvifIlocShim.cpp">
+      <Filter>3FP\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Core\IccProfileParser.cpp">
       <Filter>3FP\Core</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Core\AvifItemProbe.cpp">
@@ -203,17 +440,53 @@
     <ClCompile Include="3FP\Core\AvifTileGridComposer.cpp">
       <Filter>3FP\Core</Filter>
     </ClCompile>
-    <ClCompile Include="3FP\Core\PlayerSessionDisc.cpp">
+    <ClCompile Include="3FP\Core\GainMapProbe.cpp">
       <Filter>3FP\Core</Filter>
     </ClCompile>
-    <ClCompile Include="3FP\Disc\DiscInput.cpp">
-      <Filter>3FP\Disc</Filter>
+    <ClCompile Include="3FP\Core\GainMapJpeg.cpp">
+      <Filter>3FP\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Core\PlacementPolicy.cpp">
+      <Filter>3FP\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Core\MemoryBudgetArbiter.cpp">
+      <Filter>3FP\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Hdr\HdrProcessor.cpp">
+      <Filter>3FP\Hdr</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Hdr\HdrMetadataParse.cpp">
+      <Filter>3FP\Hdr</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Hdr\HdrToneCurve.cpp">
+      <Filter>3FP\Hdr</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Render\VideoRenderer.cpp">
       <Filter>3FP\Render</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Render\D3D12\D3D12VideoRenderer.cpp">
       <Filter>3FP\Render\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.cpp">
+      <Filter>3FP\Render\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Render\SmtcController.cpp">
+      <Filter>3FP\Render</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Render\NvidiaVideoExtensions.cpp">
+      <Filter>3FP\Render</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Render\CudaD3D11Interop.cpp">
+      <Filter>3FP\Render</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Subtitle\AssSubtitleRenderer.cpp">
+      <Filter>3FP\Subtitle</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Subtitle\SubtitleProbe.cpp">
+      <Filter>3FP\Subtitle</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Subtitle\BitmapSubtitleDecoder.cpp">
+      <Filter>3FP\Subtitle</Filter>
     </ClCompile>
     <ClCompile Include="3FR\Api\NativeApi.cpp">
       <Filter>3FR\Api</Filter>
@@ -230,11 +503,35 @@
     <ClCompile Include="3FR\Core\Session.cpp">
       <Filter>3FR\Core</Filter>
     </ClCompile>
+    <ClCompile Include="dllmain.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="3FR\Ffmpeg\VideoMuxer.cpp">
       <Filter>3FR\Ffmpeg</Filter>
+    </ClCompile>
+    <ClCompile Include="Shared\Ffmpeg\FfmpegRuntime.cpp">
+      <Filter>Shared\Ffmpeg</Filter>
+    </ClCompile>
+    <ClCompile Include="Shared\Ffmpeg\SharedFileInput.cpp">
+      <Filter>Shared\Ffmpeg</Filter>
+    </ClCompile>
+    <ClCompile Include="Shared\Ffmpeg\HttpMediaReader.cpp">
+      <Filter>Shared\Ffmpeg</Filter>
+    </ClCompile>
+    <ClCompile Include="Shared\Ffmpeg\IocpMediaReader.cpp">
+      <Filter>Shared\Ffmpeg</Filter>
+    </ClCompile>
+    <ClCompile Include="pch.cpp">
+      <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="3FR\Timeline\QpcTimeline.cpp">
       <Filter>3FR\Timeline</Filter>
     </ClCompile>
   </ItemGroup>
+  <ItemGroup>
+    <None Include="3FP\Render\D3D12\BackdropBlur.hlsl">
+      <Filter>3FP\Render\D3D12</Filter>
+    </None>
+  </ItemGroup>
 </Project>
+

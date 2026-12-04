@@ -24,6 +24,7 @@ Initialize-NativeDependencies -ProjectRoot $ProjectRoot -Configuration $Configur
     -SkipPreparation:$SkipDependencyPreparation -SkipIamf:$SkipIamf -SkipFfmpegRuntime:(-not $IncludeExternalRuntime)
 Invoke-ProductNativeBuild -MSBuild $MSBuild -ProjectRoot $ProjectRoot -Configuration $Configuration -SkipIamf:$SkipIamf
 Assert-PlayerRawKernel -ProjectRoot $ProjectRoot -Configuration $Configuration
+Assert-NoFdkAacClosure -DllPath (Join-Path $ProjectRoot "FFF.Native\x64\$Configuration\FFF.Native.dll")
 & $MSBuild (Join-Path $ProjectRoot "FFF.PrefetchHost\FFF.PrefetchHost.vcxproj") `
     /p:Configuration=$Configuration /p:Platform=x64 /m /v:minimal /nologo
 if ($LASTEXITCODE -ne 0) { throw "FFF.PrefetchHost x64 $Configuration 构建失败。" }
@@ -36,6 +37,11 @@ try {
         -p:DebugType=None -p:DebugSymbols=false @PublishArgs
     if ($LASTEXITCODE -ne 0) { throw "FFF.Player 散装发布失败。" }
 
+    # PDB/XML documentation files from NuGet packages are not part of the
+    # public body and can leak local source paths. Drop PDBs before auditing.
+    Get-ChildItem -LiteralPath $StagingDirectory -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+
     $files = @(Get-ChildItem -LiteralPath $StagingDirectory -File)
     $ffmpegDlls = @(Get-FFmpegComponentNames -ProjectRoot $ProjectRoot | ForEach-Object { "$_.dll" })
     $required = @('FFF.Player.exe', 'FFF.Player.dll', 'FFF.Native.dll', 'libraw.dll', 'FFF.PrefetchHost.exe',
@@ -44,6 +50,8 @@ try {
     $missing = @($required | Where-Object { $_ -notin $files.Name })
     if ($missing.Count) { throw "发布产物缺少文件：$($missing -join ', ')" }
     Assert-NoExternalPublishModules -Directory $StagingDirectory
+    Assert-NoDolbyHostBranding -Directory $StagingDirectory
+    Assert-NoFdkAacClosure -DllPath (Join-Path $StagingDirectory 'FFF.Native.dll')
 
     $runtimeFiles = @($files | Where-Object { $_.Name -match '^(av(codec|filter|format|util)|sw(resample|scale))(-\d+)?\.dll$' })
     if ($IncludeExternalRuntime) {

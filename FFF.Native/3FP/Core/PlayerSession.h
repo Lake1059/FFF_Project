@@ -14,6 +14,12 @@
 // value static_asserts compile instead of sitting uninstantiated in a header.
 #include "3FP/Core/MemoryBudgetArbiter.h"
 #include "3FP/Core/RawStillSource.h"
+#include "3FP/IO/IoOptions.h"
+#include "3FP/IO/IoBudgetMath.h"
+#include "3FP/IO/InputPacketPump.h"
+#include "3FP/IO/PacketCache.h"
+#include "3FP/IO/ProgressWatchdog.h"
+#include "3FP/IO/RouteBudgetArbiter.h"
 // IAMF needs the AOM reference decoder: FFmpeg splits an IAMF element into
 // dependent substreams and never mixes them (see IamfAudioDecoder.h).
 #include "3FP/Audio/IamfAudioDecoder.h"
@@ -27,6 +33,7 @@
 #include <deque>
 #include <map>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -47,6 +54,9 @@ struct AVFilterContext;
 // ABI struct appended to 3FP/Api/FFF.Player.CpuPlacement.h (P3-12). Forward-declared so
 // this header does not depend on the public diagnostic header; the .cpp includes it.
 struct FFF3FPCpuPlacementSnapshot;
+// Same arrangement for the appended decode-adapter read-back
+// (3FP/Api/FFF.Player.DecodeAdapter.h): forward-declared here, included by the .cpp.
+struct FFF3FPDecodeAdapterInfo;
 class Fmp4FragmentScanner;
 
 class PlayerSession final {
@@ -62,6 +72,11 @@ public:
     // pipe and extended paths stay rejected, and FFF3FP_Open keeps its original
     // local-only contract.
     FFFResult OpenNetwork(const char* networkPathUtf8) noexcept;
+    // Additive I/O 2.0 entry. `allowNetwork` is separate from the timeout
+    // options so an OpenEx caller cannot accidentally turn a local-only
+    // contract into a network one by filling a struct.
+    FFFResult OpenEx(const char* pathUtf8, const FFFPlayer::Io::IoOptions& options,
+        bool allowNetwork) noexcept;
     FFFResult ConfigurePlaybackPerformance(std::int32_t decodeAdapterIndex,
         std::uint32_t videoBufferPolicy, std::uint32_t audioBufferPolicy) noexcept;
     FFFResult GetImageInfo(FFF3FPImageInfo& info) const noexcept;
@@ -118,6 +133,9 @@ public:
     FFFResult SetColorMode(FFF3FPColorMode mode, float sdrPeakNits,
         float hdrPeakNits, float paperWhiteNits, bool forceHdrOutput) noexcept;
     FFFResult SetPresentConfig(bool enableTearing) noexcept;
+    // Explicit VRR opt-in (PlayerApi exports FFF3FP_SetVrrConfig). Queue-safe in
+    // any state; the renderer applies it on the next present.
+    FFFResult SetVrrEnabled(bool enable) noexcept;
     // Cadence read-back (PlayerApi exports FFF3FP_GetPresentPacingStatus). Non-queueing:
     // the renderer publishes these from atomics. The flip-rate bound itself is automatic
     // (min of the declared panel rate and the per-media frame-rate ceiling the session
@@ -223,6 +241,11 @@ public:
     // Advisory read-only snapshot: it deliberately takes no session lock and changes no
     // behaviour, so a field may be one state transition old while it is being filled.
     FFFResult GetCpuPlacementSnapshot(FFF3FPCpuPlacementSnapshot& snapshot) const noexcept;
+    // Actual decode-adapter read-back (appended export FFF3FP_GetDecodeAdapterInfo).
+    // Reports the adapter a hardware video decoder really opened on, which is not
+    // necessarily the host's preferred index: the open path falls through the
+    // candidate plan. Read-only and lock-free (worker-owned atomics).
+    FFFResult GetDecodeAdapterInfo(FFF3FPDecodeAdapterInfo& info) const noexcept;
     // Live swap-chain flip count, read without copying the 608-byte snapshot.
     // Used by the still-image view timer to align submissions with flips.
     std::uint64_t PresentationCounter() const noexcept;
@@ -277,6 +300,11 @@ public:
     // API header): records one per-frame composition request. Additive entry
     // point; a host that never calls it leaves every existing path untouched.
     FFFResult SetAuxiliaryComposition(const FFF3FPAuxiliaryComposition& composition) noexcept;
+    // Neutral auxiliary-layer metadata request (see
+    // FFF3FP_RequestAuxiliaryMetadata): arming this alone opens the second
+    // stream and files its frames' side data into the frame ring under the
+    // paired base-frame index. It does NOT request sample composition.
+    FFFResult RequestAuxiliaryMetadata(std::uint32_t enabled) noexcept;
     std::string MediaInfo() const;
     std::string LastError() const;
     // Structural ICC profile report built at open from the decoded frame's side
@@ -305,11 +333,25 @@ private:
     void DoStepKeyframe(std::int32_t direction);
     void Worker() noexcept;
     void PumpPlayback() noexcept;
+    // P2 input/decode split: a dedicated reader thread owns av_read_frame for
+    // this session. Start/Stop are worker-thread-only, and Stop is synchronous
+    // so a following av_seek_frame/close cannot race the reader.
+    bool ThreadedInputEnabled() const noexcept;
+    bool StartInputPump() noexcept;
+    void RefreshVbrBudget(bool force) noexcept;
+    void StopInputPump() noexcept;
+    // Moves one packet from the pump into `packet`. Returns false when the
+    // caller must fall back to a direct bounded read (no pump configured).
+    bool PopInputPumpPacket(AVPacket* packet, int& readResult) noexcept;
     bool VideoQueueSaturated() const noexcept;
     // Decoded pictures the decoder is holding right now, charged against the same
     // memory budget as the queue. Non-zero only for an animated image whose decoder
     // actually ended up running frame threads.
     std::size_t VideoQueuePipelineReservation() const noexcept;
+    // True only when this session is the sole live ledger. The single-route profile
+    // caps the software/hardware admission budgets and the empty-queue transient; it
+    // deliberately does not change the nine-route equal-share policy.
+    bool SingleRouteProfileActive() const noexcept;
     // VideoFrameQueueLimit for this session, i.e. the queue depth the 128 MB budget
     // allows once the pipeline reservation above is subtracted.
     std::size_t VideoQueueLimit() const noexcept;
@@ -325,6 +367,7 @@ private:
     bool PresentAudioBoundary() noexcept;
     void DoOpen(std::string pathUtf8, bool networkInput = false,
         std::uint64_t inputGeneration = 0) noexcept;
+    void StartDevicePrewarm(const std::string& path) noexcept;
     bool AbortOpenIfInterrupted() noexcept;
     bool ReopenDiscDemux();
     void PublishDisc();
@@ -332,7 +375,26 @@ private:
     void DoClose(FFF3FPState finalState = FFF3FPState::Closed,
         bool preserveVideoOutput = false, bool keepStillImage = false) noexcept;
     FFFResult DoSeek(std::int64_t position100ns, std::int64_t targetFrame = -1,
-        bool exact = true, bool restartNetworkInput = false) noexcept;
+        bool exact = true, bool restartNetworkInput = false,
+        bool preferKeyframeByteSeek = false) noexcept;
+    // Keyframe preview fast path: use the demuxer's keyframe entry byte offset
+    // instead of asking av_seek_frame to find it again. This avoids re-reading
+    // container cues/index on every preview. Returns false when the stream has
+    // no usable keyframe byte index; the caller falls back to the normal seek.
+    bool TryByteKeyframeSeek(std::int64_t position100ns) noexcept;
+    // Sidecar-backed preview: read the keyframe packet by byte range and feed it
+    // straight to the already-open decoder. This never asks the container to
+    // rebuild its cluster/index state, so a preview costs one packet, not the
+    // GOP scan from the start of the file.
+    bool LoadKeyframeIndexSidecar() noexcept;
+    void ResetKeyframeSidecar() noexcept;
+    bool TryDirectKeyframePreview(std::int64_t position100ns) noexcept;
+    // P2-2: a seek whose GOP is still in PacketCache is served by replaying
+    // cached interleaved packets. The demuxer and input pump stay untouched, so
+    // the live queue continues exactly after the cached tail. Returns false when
+    // the cache lacks a keyframe or the target is outside the retained range.
+    bool TryCacheBackedSeek(std::int64_t position100ns, std::int64_t targetFrame,
+        bool exact) noexcept;
     // timeSliced=true（播放态批量臂）：循环每 250 ms 让出一次 worker，命令与快照
     // 得以在片间处理，seek 目标保持挂起由下一 tick 续推。默认 false：暂停态的
     // 一次性调用保持「一次解到位」语义。
@@ -405,6 +467,15 @@ private:
     // backend restriction; published in the media info as hardwareDecodable.
     bool HardwareDecodableForCurrentStream() const noexcept;
     FFFResult FallbackToSoftwareVideoDecoder(const char* reason) noexcept;
+    // A hardware video decoder can reject one packet without the route being dead:
+    // a seek can land on an open-GOP/non-IDR boundary, and a network reader can hand
+    // back one discontinuous access unit. Treat that as a reference-chain recovery
+    // (flush, wait for the next keyframe) instead of switching the session to CPU.
+    // Repeated failures on keyframes earn one decoder rebuild; only then does the
+    // caller fall back to software.
+    FFFResult HandleVideoPacketError(AVCodecContext* decoder, AVPacket* packet,
+        int error, const char* stage) noexcept;
+    bool ReopenHardwareVideoDecoderForRecovery() noexcept;
     // Maximum workers the shared thread budget allows: the CPU count minus the player's
     // own threads (worker, audio renderer, present thread) minus one core of scheduler
     // headroom, so total player threads stay below the CPU count.
@@ -431,6 +502,10 @@ private:
     // softwareVideoCodecMutex_ because the software-decode offload thread submits
     // packets to the same context under it.
     void ApplyVideoSkipRung() noexcept;
+    // Restores skip_frame from appliedSkipRung_. Used by the seek decode pass so
+    // every early return (superseded seek, read failure, close) leaves the
+    // decoder at the playback ladder setting instead of the temporary NONREF.
+    void RestoreSeekSkipRung() noexcept;
     FFFResult CompleteHardwareFallback(const char* failureMessage) noexcept;
     // Presents the first frame while the session stays stopped. Used for a still
     // picture and for an animated one, both of which must show a frame without
@@ -470,6 +545,15 @@ private:
     bool PumpVideoPresentation() noexcept;
     void QueueVideoFrame(AVFrame* frame) noexcept;
     void ClearVideoQueue() noexcept;
+    // Pause keeps the last presented picture in the renderer, so the queued future
+    // frames are pure residency. Keep one frame for a fast resume and release the rest.
+    void TrimQueuedVideoForPause() noexcept;
+    // Single-route pause reclaim: a software decoder's DPB is the dominant
+    // 4K/8K residency and is not owned by the visible queue. Free the decoder
+    // on pause and reopen/re-prime it on resume or seek. Skipped on very high
+    // RTT links, where the re-prime seek would cost more than the pause saved.
+    void ReleaseSoftwareVideoDecoderForPause() noexcept;
+    bool RestoreSoftwareVideoDecoderAfterPause() noexcept;
     // Copies the side data of one about-to-be-presented frame into the ring.
     // seek 期间被跳过的帧不会走 PresentVideoFrame 的索引维护；不补的话索引会缺条目，
     // seek 之后的帧号整体偏小（实测全解 121、跳帧 67），而双流辅层合成按帧号对齐。
@@ -519,7 +603,9 @@ private:
     // Opens the second video stream (software decode; the base layer keeps
     // whatever route it chose) when the host first asks for a composition.
     FFFResult OpenAuxiliaryDecoder() noexcept;
-    // Flushes the decoder and drops every queued frame; used by seek and EOF.
+    // Flushes the decoder and drops every queued frame; the latest composition
+    // request survives as a standing policy (rebased to index 0), because a
+    // seek must not silently disable the auxiliary layer. Used by seek and EOF.
     void FlushAuxiliaryLayer() noexcept;
     // Flushes, frees the decoder and clears the parameter ring; used by close
     // and by a video-track switch.
@@ -527,10 +613,25 @@ private:
     // Feeds one demuxed packet of auxStream_ through the auxiliary decoder and
     // queues every frame it produces. Never touches the base-layer pipeline.
     void DecodeAuxiliaryPacket(AVPacket* packet) noexcept;
+    // Drains every frame the auxiliary decoder currently holds into the pairing
+    // queue. Shared by the packet path (a full decoder only accepts a packet
+    // after a pass like this) and by the end-of-stream drain.
+    void ReceiveAuxiliaryFrames() noexcept;
+    // End-of-stream flush, the counterpart of DecodePacket(decoder, nullptr) for
+    // the base layer: the decoder's reorder depth must be emptied or the last
+    // few base frames never find their enhancement counterpart.
+    void DrainAuxiliaryDecoder() noexcept;
     // Returns the auxiliary frame whose PTS is closest to the base frame's,
     // within one base-frame period; nullptr when nothing is close enough. The
     // caller owns the returned frame and frees it after presentation.
     AVFrame* TakeAuxiliaryFrame(std::int64_t basePts, AVFormatContext* owner) noexcept;
+    // Non-consuming form of the same PTS test. The presentation pump uses it to
+    // hold a base frame until its auxiliary counterpart has been demuxed: on a
+    // GOP-interleaved dual-layer file the EL batch arrives after the BL batch,
+    // so presenting immediately would consume the base frame before the pair
+    // exists. An empty queue counts as "not yet", not as "nothing to wait for";
+    // only a missing stream or timestamp fails open.
+    bool HasPairedAuxiliaryFrame(std::int64_t basePts) const noexcept;
     // Same selection rule the kind-3 table uses: the last request whose
     // frameIndex is <= the presented index, or the first entry when the index
     // precedes all of them. Returns false when no request has ever arrived.
@@ -590,6 +691,12 @@ private:
         std::int64_t timestampResolution100ns = 0) noexcept;
     std::int64_t AudioMediaPosition(std::int64_t position100ns) const noexcept;
     static int ProbeInterrupt(void* opaque) noexcept;
+    // HLS/DASH child opens are routed through the session's abortable HTTP
+    // source instead of a protocol-owned socket that Pause/Seek/Close cannot
+    // interrupt. See SharedFileInput::OpenNestedIo.
+    static int NestedIoOpen(AVFormatContext* format, AVIOContext** context,
+        const char* url, int flags, AVDictionary** options) noexcept;
+    static int NestedIoClose(AVFormatContext* format, AVIOContext* context) noexcept;
     static bool NormalizeLocalPath(const char* pathUtf8, std::string& normalized,
         std::string& error) noexcept;
     static bool NormalizeNetworkPath(const char* pathUtf8, std::string& normalized,
@@ -601,12 +708,49 @@ private:
     // what a hardware refusal falls back to, never what is asked for up front.
     FFF3FPDecodeMode decodeMode_;
     std::int32_t decodeAdapterIndex_ = -1;
+    // Adapter the accepted hardware decoder actually opened on (worker-owned; -1 =
+    // unknown / software route). Atomic because the API thread reads it while the
+    // worker re-opens decoders; a stale value is harmless, a torn one is not.
+    std::atomic<std::int32_t> decodeAdapterActive_{-1};
     PlaybackPerformancePolicy performance_;
-    // See SetComparisonMode(). Plain bool: only ever touched on the host's
-    // calling thread, never read from the render thread.
-    bool comparisonModeActive_ = false;
+    // Set from the host thread, but SetVideoSuperResolution/SetVideoAutoHdr can
+    // be called concurrently from another host thread. Atomic so the early
+    // reject is not a data race; the renderer repeats the check under its own
+    // device lock, which is the ordering that actually decides submission.
+    std::atomic<bool> comparisonModeActive_{false};
     FFF3FPEventCallback callback_;
     void* callbackContext_;
+    // P6: one fixed route slot per open session. Nine slots share the process
+    // pool; the lease is released on Close and on destruction.
+    FFFPlayer::Io::RouteBudgetLease routeLease_;
+    // P2 progress health. It observes successful demux reads and the worker
+    // pump's clock; a stalled input never turns into a terminal failure here.
+    FFFPlayer::Io::ProgressWatchdog progressWatchdog_;
+    // P2: bounded forward packet queue fed by the input thread. The cache is the
+    // GOP/history side that survives consumption; the pump is the live queue.
+    std::unique_ptr<FFFPlayer::Io::InputPacketPump> inputPump_;
+    FFFPlayer::Io::PacketCache packetCache_;
+    // P2-2 cache seek replay, worker-thread affine. Shared references keep the
+    // packets alive after the cache history is reset for the new generation.
+    std::vector<FFFPlayer::Io::PacketPtr> cachedSeekPackets_;
+    std::size_t cachedSeekPacketIndex_ = 0;
+    // True while the current seek is being fed by a cache replay. PumpPlayback
+    // must not tear down the live queue for this seek: the queue starts exactly
+    // after the cached tail and has to take over when the replay drains.
+    bool cacheSeekActive_ = false;
+    // P0 VBR: the last admitted stream budget and the tick at which measured
+    // bitrate/RTT are sampled again. The pump/cache/route lease all read this
+    // one object so they cannot disagree about the current stream peak.
+    FFFPlayer::Io::VbrBudget vbrBudget_{};
+    std::uint64_t nextVbrUpdateTickMs_ = 0;
+    bool networkSegmented_ = false;
+    bool inputPumpFaultReported_ = false;
+    // P2 cache-pause: an empty forward queue is not an EOF. After a short
+    // hysteresis the audio renderer is paused and a buffering operation is
+    // published; the first packet after refill resumes it. The threshold keeps
+    // a one-packet jitter from toggling the device every tick.
+    bool inputCachePaused_ = false;
+    std::uint64_t inputStarvedSinceMs_ = 0;
     mutable std::mutex mutex_;
     mutable std::mutex snapshotMutex_;
     mutable std::mutex errorMutex_;
@@ -619,6 +763,10 @@ private:
     std::int32_t pendingStepDirection_;
     std::thread worker_;
     std::atomic<bool> terminate_;
+    // Caller-thread close request. Unlike terminate_ this stops the seek pump
+    // and paused decode before the queued DoClose runs, so Close cannot wait
+    // behind a long seek to the end of a slow file.
+    std::atomic<bool> closeRequested_{false};
     std::thread softwareVideoWorker_;
     std::mutex softwareVideoMutex_;
     std::mutex softwareVideoCodecMutex_;
@@ -645,6 +793,10 @@ private:
     bool discDrained_ = false;
     unsigned discInvalidPackets_ = 0;
     std::unique_ptr<SharedFileInput> formatIo_;
+    // True when the current byte source can satisfy an offset seek. A 200-only
+    // HTTP source is forward-only; expose that before the async seek queue so
+    // callers do not receive a false Success for a seek that cannot be honored.
+    std::atomic<bool> seekSupported_{true};
     // These objects belong exclusively to the session worker.  FFmpeg permits
     // reuse after av_packet_unref/av_frame_unref, avoiding per-packet heap churn
     // on both the audio and video decode paths.
@@ -660,6 +812,9 @@ private:
     AVFrame* externalAudioDecodeFrame_;
     AVCodecContext* videoDecoder_;
     AVCodecContext* audioDecoder_;
+    // Single-route pause released the software decoder and left format_ alive;
+    // Play/seek must reopen it before touching the decode path.
+    bool videoDecoderReleasedForPause_ = false;
     // Set when the audio track is IAMF and the AOM reference decoder took over
     // from FFmpeg. Null for every other codec, which keeps the ordinary path
     // byte-for-byte unchanged.
@@ -778,10 +933,14 @@ private:
     std::uint64_t ladderWindowConvert100ns_ = 0;
     std::uint64_t ladderWindowDropped_ = 0;
     // Current rung of the software look-ahead pool ladder: indexes SoftwarePoolBudgets
-    // / SoftwarePoolFrameCaps (128 MB / 4 frames at the floor, 2048 MB / 24 at the top).
-    // Climbs one rung per window the pool gate finds pool-starved; like the thread
-    // ladder it never descends, and it resets per media (see DoClose).
+    // (128 MB / 4 frames at the floor, 2048 MB / 24 at the top). It climbs one rung per
+    // pool-starved window and descends one rung after a run of healthy windows; the
+    // descent is admission-only and never reopens the decoder. It resets per media
+    // (see DoClose).
     std::uint8_t softwarePoolRung_ = 0;
+    // Consecutive healthy windows since the last pool-rung move. Three are required
+    // before a descent, so one lucky two-second sample cannot undo a real climb.
+    std::uint32_t softwarePoolHealthyWindows_ = 0;
     // Frames dropped by ClearVideoQueue (seek, rung reopen, fallback, close). They have
     // no drop counter of their own; the trace line reports them.
     std::uint64_t clearedVideoFrames_ = 0;
@@ -880,6 +1039,9 @@ private:
     mutable std::atomic<double> playbackClockRate_{1.0};
     mutable std::atomic<std::int64_t> playbackClockIdentityUntil_{0};
     PlayerVideoRenderer videoRenderer_;
+    // Destroyed before videoRenderer_ (members die in reverse declaration order),
+    // so a still-running prewarm cannot outlive the renderer it touches.
+    std::future<void> devicePrewarm_;
     std::wstring audioEndpointId_;
     bool audioExclusive_;
     float volume_;
@@ -897,12 +1059,16 @@ private:
     bool inputReadBlocked_ = false;
     std::int64_t inputRetryTick_ = 0;
     std::atomic<ULONGLONG> inputDeadlineTick_{0};
+    FFFPlayer::Io::IoOptions ioOptions_{};
+    bool ioOptionsConfigured_ = false;
     // Close/Stop cancel immediately on the API thread, ahead of worker commands.
     std::atomic<std::uint64_t> inputCancelGeneration_{1};
     std::atomic<std::uint64_t> activeInputGeneration_{1};
     // Set by OpenNetwork for the whole life of this file. It only selects the
     // bounded network I/O/seek policy; path validation still happens in OpenApi.
     bool networkInput_ = false;
+    bool realtimeInput_ = false;
+    bool realtimeUdp_ = false;
     std::int64_t inputResumePosition100ns_ = 0;
     std::int32_t decodedSurfaceFormat_ = -1;
     AVCodecContext* decodedSurfaceDecoder_ = nullptr;
@@ -967,6 +1133,31 @@ private:
     std::int64_t lastSeekStartedMs_ = 0;
     // Diagnostic-only anchor for FFF_SEEK_PROFILE; zero when no seek is in flight.
     std::uint64_t seekProfileStartTick_ = 0;
+    // Wall-clock start of the current direct seek read. A time-sliced seek must
+    // not reset its EAGAIN budget on every 250 ms pass; this survives the slices.
+    std::uint64_t seekReadRetryStartMs_ = 0;
+    // The demuxer hit EOF before the requested frame/keyframe was produced.
+    // The seek must report an incomplete result, not a successful landing.
+    bool seekTargetUnresolved_ = false;
+    // A sidecar preview consumes one packet from an AVIO read offset that is not
+    // the demuxer's playback position. Play cannot simply restart the input pump
+    // from the stale demuxer: it must re-run a real seek first. This flag is
+    // consumed and cleared by the next successful DoSeek().
+    bool demuxerNeedsResync_ = false;
+    // Optional sidecar keyframe map. It is deliberately an external file: a
+    // remote container cannot be indexed without reading its cues, and a
+    // sidecar lets a preview jump straight to a packet byte range. The map is
+    // keyed to the selected video stream and is never used for exact seeks.
+    struct KeyframeSidecarEntry {
+        std::int64_t position = 0;
+        std::int64_t timestamp = 0;
+        std::int32_t size = 0;
+        std::uint32_t flags = 0;
+    };
+    std::vector<KeyframeSidecarEntry> keyframeSidecar_;
+    std::int32_t keyframeSidecarStream_ = -1;
+    std::int32_t keyframeSidecarPayloadOffset_ = 0;
+    bool keyframeSidecarLoaded_ = false;
     bool seekPreviewPresented_ = false;
     std::int64_t seekPreviewMargin100ns_ = 0;
     // Pictures decoded and offered to the presenter while a seek is outstanding.
@@ -1004,7 +1195,10 @@ private:
     std::uint64_t skipWindowDecoded_ = 0;
     std::uint64_t skipWindowPresented_ = 0;
     std::int64_t skipWindowStart100ns_ = 0;
+    std::int64_t skipWindowMaxEmpty100ns_ = 0;
+    std::int64_t skipEmptySince100ns_ = 0;
     std::uint32_t skipDeficitWindows_ = 0;
+    std::uint32_t skipHealthyWindows_ = 0;
     // --- Adaptive presentation pacing (see the late branch of PresentVideoFrame) ---
     // Worker-thread-only. When the pipeline falls behind the media clock the classic
     // answer is to discard late pictures; the pacer instead holds every picture at a
@@ -1047,7 +1241,15 @@ private:
     std::int64_t nextUntimedVideoPosition100ns_;
     std::deque<std::int64_t> framePtsIndex_;
     std::int64_t framePtsIndexBase_;
+    // First video keyframe PTS of the active seek. Kept across the time-sliced
+    // DecodeUntilSeekTarget batches so a batch that starts mid-GOP still anchors
+    // the packet-side index instead of dropping every later packet timestamp.
+    std::int64_t seekIndexKeyframePts_;
     bool rebuildingFrameIndex_;
+    // True while an out-of-window SeekFrame rebuild indexes video packets as it
+    // decodes them. Packet ordinals then carry the absolute frame number even
+    // when AVDISCARD_NONREF drops pictures that never reach PresentVideoFrame.
+    bool rebuildPacketIndex_;
     bool audioBlockedUntilVideoFrame_;
     bool playbackPreroll_;
     std::uint64_t audioUnblockVideoGeneration_;
@@ -1063,12 +1265,56 @@ private:
     // parameter ring, which the API thread writes.
     std::int32_t auxStream_ = -1;
     AVCodecContext* auxDecoder_ = nullptr;
+    // True when auxDecoder_ was opened on the GPU. The layer exists to supply side
+    // data, which a hardware surface carries just as well as a software frame; only
+    // a composition request needs the samples, and that path transfers the surface
+    // back once (PresentVideoFrame). Recorded so the queue depth and the transfer
+    // decision do not have to re-inspect every frame.
+    bool auxDecoderIsHardware_ = false;
     AVFrame* auxDecodeFrame_ = nullptr;
     std::deque<std::pair<std::int64_t, AVFrame*>> auxFrameQueue_;  // aux-stream PTS -> owned frame
     std::deque<AuxCompositionRequest> auxCompositionRing_;
     mutable std::mutex auxMutex_;
     std::atomic<bool> auxLayerRequested_{ false };
+    // Independent from the composition flag: a reader may need the auxiliary
+    // layer's side data before it can produce the composition request that
+    // would otherwise be the only reason to open this stream. Deliberately not
+    // reset by CloseAuxiliaryLayer -- it is a session-level request, while
+    // auxOpenAttempted_ is what makes a reopened file open the stream again.
+    std::atomic<bool> auxMetadataRequested_{ false };
     bool auxOpenAttempted_ = false;
+    // After a seek the auxiliary decoder was re-fed alongside the base decoder
+    // through the target, so it is already aligned. The four-packets-per-tick
+    // catch-up would then run it hundreds of frames ahead of the base timeline;
+    // suspend that catch-up until the next open/track switch.
+    bool auxCatchUpSuspended_ = false;
+    // Presentation hold while waiting for the paired EL frame. Bounded so a
+    // damaged auxiliary track cannot freeze the base layer indefinitely.
+    std::uint64_t auxPairWaitStartMs_ = 0;
+    // Consecutive pair-wait timeouts. A track that stops delivering auxiliary
+    // pictures (damaged EL, EL shorter than BL) would otherwise pay one timeout
+    // per presented frame; after a few in a row the hold is dropped for the rest
+    // of the session so playback returns to the plain base-layer path.
+    std::int32_t auxPairTimeouts_ = 0;
+    bool auxPairWaitAbandoned_ = false;
+    // Frames this auxiliary track has produced since the stream was opened. The
+    // presentation hold only engages after the first one: before that the queue
+    // is empty because decoding has not started, not because a pair is late, and
+    // waiting there would stall the base layer for a full timeout per frame.
+    std::uint64_t auxFramesDecoded_ = 0;
+    // Diagnostics only (FFF3FP_AUX_TRACE): how many presentations found their
+    // paired auxiliary frame, and how many did not. A stall shows up as a frozen
+    // decode counter with rising misses; a wrong timeline shows up as both
+    // counters climbing; a healthy layer shows roughly one hit per presentation.
+    std::uint64_t auxPairHits_ = 0;
+    std::uint64_t auxPairMisses_ = 0;
+    // Temporary cost split (FFF3FP_AUX_COST): the auxiliary layer is decoded,
+    // read back, repacked and uploaded on every composed frame, and the four
+    // stages are indistinguishable in the process-wide CPU number. These
+    // accumulate 100 ns ticks per stage so the split is measured, not guessed.
+    std::uint64_t auxCostDecode100ns_ = 0;
+    std::uint64_t auxCostTransfer100ns_ = 0;
+    std::uint64_t auxCostRepack100ns_ = 0;
     // --- Frame side-data ring (see CopyFrameSideDataAfter) ---
     // Written on the worker thread as frames are presented, read on the API
     // thread; sideDataMutex_ is the only synchronisation between them. Entries
@@ -1139,9 +1385,13 @@ private:
     std::uint32_t audioQuietBufferedTicks_ = 0;
     std::uint32_t audioRollbackCount_ = 0;
     std::uint64_t audioWatermarkUnderrunBaseline_ = 0;
-    std::size_t VideoFrameCapTier() const noexcept;
+    std::size_t VideoLookAheadFrames() const noexcept;
     std::uint64_t AudioBytesPerSecond() const noexcept;
     bool memoryBudgetAttached_ = false;
+    // Token returned by the process-wide ledger's AttachSession. Non-owner sessions
+    // get 0 and fall back to their own software-pool table instead of clearing the
+    // owner's claims.
+    std::uint64_t memoryBudgetToken_ = 0;
     // Verdict of the open-time Σfloor precheck (docs/108 §4.3), as DegradeStep.
     // 0 = no degradation, 1 = video floor 2 frames, 2 = decode 4 threads, 3 = refused.
     // The video claim below reads it so the degraded floor is the one actually claimed.
@@ -1150,17 +1400,30 @@ private:
     std::uint32_t lastMemoryBudgetMask_ = 0;
     std::uint32_t memoryBudgetInvariantSeen_ = 0;
     mutable std::uint64_t videoBudgetFloorBytes_ = 0;
+    // Target the current frame size + source frame rate actually need. Claim replaces
+    // the old fixed 256 MiB target; the field also lets EnsureVideoBudgetClaim skip
+    // the expensive Claim call when nothing changed.
+    mutable std::uint64_t videoBudgetTargetBytes_ = 0;
     // Borrowed audio headroom (docs/111 D-04) and the deadline that caps it.
     std::uint64_t audioBorrowedBytes_ = 0;
     std::int64_t audioBorrowDeadline100ns_ = 0;      // 100ns
     std::uint32_t audioBorrowHits_ = 0;
     std::uint32_t audioBorrowMisses_ = 0;
     mutable std::uint64_t videoBudgetCeilingBytes_ = 0;
+    mutable std::uint64_t hardwareQueueClaimBytes_ = 0;
+    mutable std::size_t hardwareQueueClaimedCap_ = 0;
     mutable std::uint64_t arbiterVideoGrantSeenBytes_ = 0;
     mutable std::size_t arbiterVideoLimitFrames_ = 0;
     mutable std::int64_t arbiterVideoLimitStamp100ns_ = 0;   // 100ns
     mutable std::uint32_t arbiterVideoRecomputeCount_ = 0;
     mutable std::uint32_t arbiterVideoSuppressCount_ = 0;
+    // Admission context the cached limit was derived under. The cached value is only
+    // valid while this context holds: an empty queue admits the single-route opening
+    // frame count, and the single-route profile attaching/detaching changes the cap.
+    // A discrete context change invalidates the cache immediately; the 2 s interval
+    // and grant dead-zone gate still govern ordinary steady-state replans.
+    mutable bool arbiterVideoCacheEmptySource_ = true;
+    mutable bool arbiterVideoCacheSingleRoute_ = false;
     std::atomic<bool> interactiveMove_{false};
     // Last-seen values of the renderer's warning counters. Any growth since the
     // previous pump buys one step of target headroom -- underruns are the hard
@@ -1252,6 +1515,20 @@ private:
     std::uint32_t sessionWrapFailures_;
     bool hardwareFallbackPending_;
     std::string pendingHardwareFallbackReason_;
+    // Hardware reference-chain recovery. After a seek, or after a GPU packet
+    // rejection, non-key video packets are dropped until the next keyframe instead
+    // of being handed to a decoder whose reference chain is no longer continuous.
+    // The packet counter is a safety valve for containers that fail to set
+    // AV_PKT_FLAG_KEY; it must never turn a malformed index into an endless seek.
+    bool hardwareKeyframeGate_ = false;
+    std::uint32_t hardwareKeyframeGatePackets_ = 0;
+    std::uint32_t hardwarePacketErrorStreak_ = 0;
+    std::uint32_t hardwareDecoderRecoveryAttempts_ = 0;
+    std::uint64_t hardwarePacketErrorWindowStartMs_ = 0;
+    // Set while DecodeUntilSeekTarget owns the demuxer read. A CPU fallback in
+    // that pass must not recursively enter DoSeek: the outer seek still owns the
+    // read position and the target flags.
+    bool inSeekDecode_ = false;
     // Streams whose hardware route has already been refused this session, keyed by
     // codec + profile + pixel format + frame size. A handful of entries at most, so a
     // linear scan beats a hash table here.

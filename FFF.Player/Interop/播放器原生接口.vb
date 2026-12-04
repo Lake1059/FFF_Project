@@ -149,12 +149,12 @@ Friend Structure 原生播放器快照
     Public HDR格式 As UInteger
     Public 兼容HDR格式 As UInteger
     Public HDR处理路径 As UInteger
-    ' DEPRECATED ABI slots: layout must match FFF3FPSnapshot; always zero.
-    Public HDRdp配置档次 As UInteger
-    Public HDRdp级别 As UInteger
-    Public 有HDRdp元数据 As UInteger
-    Public 有HDRdp增强层 As UInteger
-    Public HDRdp增强层类型 As UInteger
+    ' 保留的旧 ABI 槽位：布局必须与 FFF3FPSnapshot 一致，恒为 0。
+    Public 保留HDR配置档次 As UInteger
+    Public 保留HDR级别 As UInteger
+    Public 有保留HDR元数据 As UInteger
+    Public 有保留增强层 As UInteger
+    Public 保留增强层类型 As UInteger
     Public 动态HDR元数据有效 As UInteger
     Public HDR回退有效 As UInteger
     Public 显示器最小亮度毫尼特 As UInteger
@@ -886,7 +886,82 @@ Friend Module 播放器原生接口
     End Function
 
 
-    ''' <summary>内核是否提供 ASR 音频 tap（旧内核缺席 → AI 字幕静默降级）。</summary>
+    ''' <summary>I/O 2.0 打开选项，逐字段对齐内核 FFF3FPIoOptions（32 字节，LayoutKind.Sequential）。
+    ''' 字段类型/顺序不得调整：内核按 size/version 校验，缺字段或错位会被判 InvalidArgument。</summary>
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生IO选项
+        ''' <summary>sizeof(FFF3FPIoOptions)，由宿主填实际字节数。</summary>
+        Public 大小 As UInteger
+        ''' <summary>结构版本，当前为 1。</summary>
+        Public 版本 As UInteger
+        ''' <summary>FFF3FPIoOptionsFlags 位掩码。</summary>
+        Public 标志 As UInteger
+        ''' <summary>空闲读取超时毫秒；0 = 由内核按测得 RTT 推导。</summary>
+        Public 空闲读取超时Ms As UInteger
+        ''' <summary>打开期限毫秒。</summary>
+        Public 打开期限Ms As UInteger
+        ''' <summary>定位期限毫秒。</summary>
+        Public 定位期限Ms As UInteger
+        ''' <summary>在途最大字节数；0 = 内核默认。</summary>
+        Public 飞行最大字节数 As ULong
+    End Structure
+
+    Friend Const IO选项版本 As UInteger = 1UI
+    ' 与内核 FFF3FPIoOptionsFlags 逐位对齐。
+    Friend Const IO选项允许网络 As UInteger = 1UI << 0
+    Friend Const IO选项正确性优先 As UInteger = 1UI << 1
+    Friend Const IO选项允许重连 As UInteger = 1UI << 2
+    Friend Const IO选项允许降级 As UInteger = 1UI << 3
+    Friend Const IO选项允许RTSP_UDP回退 As UInteger = 1UI << 4
+    ' FFF3FPIoRealtime：显式开启实时优先调度；不置位保持默认正确性优先。
+    Friend Const IO选项实时优先 As UInteger = 1UI << 5
+    ' FFF3FPIoDisableReconnect：显式关闭重连/重试；不置位保持默认重连。
+    Friend Const IO选项禁用重连 As UInteger = 1UI << 6
+
+    ' FFF3FP_OpenEx 是追加导出：与其它追加面同走动态解析，旧内核缺席时 支持打开扩展 = False，
+    ' 宿主回退旧 FFF3FP_Open / FFF3FP_OpenNetwork，不在载入期抛 EntryPointNotFoundException。
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 打开扩展原型(播放器 As 播放器原生句柄, 路径UTF8 As IntPtr,
+        ByRef 选项 As 原生IO选项) As 原生播放器结果
+
+    Private ReadOnly 打开扩展函数 As 打开扩展原型 =
+        解析可选导出(Of 打开扩展原型)("FFF3FP_OpenEx")
+
+    ''' <summary>当前内核是否提供 I/O 2.0 的 FFF3FP_OpenEx（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持打开扩展 As Boolean
+        Get
+            Return 打开扩展函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>经 OpenEx 打开；选项由调用方按本地/网络路径填好。内核缺席时返回 不支持。</summary>
+    Friend Function 打开扩展(播放器 As 播放器原生句柄, 路径UTF8 As IntPtr,
+        ByRef 选项 As 原生IO选项) As 原生播放器结果
+        Dim 函数 = 打开扩展函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 路径UTF8, 选项)
+    End Function
+
+    ''' <summary>内核是否提供 FFF3FP_RequestAuxiliaryMetadata（追加导出，旧内核返回 False）。
+    ''' 当前宿主没有调用方：仅完成互操作接线，待后续双流 UI/策略接入后再调用。</summary>
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 请求辅助元数据原型(播放器 As 播放器原生句柄, 启用 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 请求辅助元数据函数 As 请求辅助元数据原型 =
+        解析可选导出(Of 请求辅助元数据原型)("FFF3FP_RequestAuxiliaryMetadata")
+
+    Friend ReadOnly Property 支持辅助元数据 As Boolean
+        Get
+            Return 请求辅助元数据函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>请求/关闭双流辅层元数据。当前无调用方；内核缺席时返回 不支持。</summary>
+    Friend Function 请求辅助元数据(播放器 As 播放器原生句柄, 启用 As Boolean) As 原生播放器结果
+        Dim 函数 = 请求辅助元数据函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, If(启用, 1UI, 0UI))
+    End Function
 
     <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
     Friend Function FFF3FP_Open(播放器 As 播放器原生句柄, 路径UTF8 As IntPtr) As 原生播放器结果
@@ -1306,6 +1381,59 @@ Friend Module 播放器原生接口
         End Try
     End Function
 
+    ' 实际解码适配器读取：内核 FFF3FP_GetDecodeAdapterInfo（追加 ABI，见
+    ' FFF.Native/3FP/Api/FFF.Player.DecodeAdapter.h）。
+    '
+    ' ⚠ 同款动态解析：这是"同版本号（20）内的追加导出"，静态导入会让一个还不含它的
+    '   20 版内核在载入期抛 EntryPointNotFoundException。缺失时 支持解码适配器查询 = False，
+    '   信息层退回只显示"GPU"，不显示显卡名。
+    '
+    ' 结构必须与内核 FFF3FPDecodeAdapterInfo 逐字段同宽同序：2×UInteger + Integer + UInteger
+    '   = 16 字节。版本门是内核自己的 1（FFF3FP_DECODE_ADAPTER_VERSION），不是 PlayerApiVersion。
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生解码适配器信息
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        ' DXGI EnumAdapters1 下标（与设置页 GPU 下拉同一索引空间）；-1 = 未知
+        Public 适配器索引 As Integer
+        ' 1 = 当前媒体正在用硬件解码；0 = 软解 / 没有视频
+        Public 硬件解码 As UInteger
+    End Structure
+
+    Private Const 解码适配器版本 As UInteger = 1UI
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 读取解码适配器原型(播放器 As 播放器原生句柄,
+        ByRef 信息 As 原生解码适配器信息) As 原生播放器结果
+
+    Private ReadOnly 读取解码适配器函数 As 读取解码适配器原型 =
+        解析可选导出(Of 读取解码适配器原型)("FFF3FP_GetDecodeAdapterInfo")
+
+    ''' <summary>当前内核是否导出实际解码适配器读取（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持解码适配器查询 As Boolean
+        Get
+            Return 读取解码适配器函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>读取内核当前实际解码所在的适配器。取不到（旧内核 / 句柄无效 / 调用失败）返回 Nothing。
+    ''' 调用前由本方法填好 大小 与 版本，调用方不碰 ABI 头字段。</summary>
+    Friend Function 读取解码适配器(播放器 As 播放器原生句柄) As 原生解码适配器信息?
+        Dim 函数 = 读取解码适配器函数
+        If 函数 Is Nothing OrElse 播放器 Is Nothing OrElse 播放器.IsInvalid OrElse 播放器.IsClosed Then Return Nothing
+        Dim 信息 As New 原生解码适配器信息 With {
+            .大小 = CUInt(Marshal.SizeOf(Of 原生解码适配器信息)()),
+            .版本 = 解码适配器版本
+        }
+        Try
+            If 函数(播放器, 信息) <> 原生播放器结果.成功 Then Return Nothing
+            Return 信息
+        Catch ex As Exception
+            Return Nothing
+        End Try
+    End Function
+
+
     ' 呈现策略（VRR / G-SYNC / FreeSync 低时延路径）：内核 FFF3FP_SetPresentConfig。
     '
     ' ⚠ 与视图旋转/VSR 同款，必须动态解析：同版本号内的新增导出，静态导入会让一个
@@ -1338,6 +1466,43 @@ Friend Module 播放器原生接口
         If 函数 Is Nothing Then Return False
         Try
             Return 函数(播放器, If(启用撕裂, 1UI, 0UI)) = 原生播放器结果.成功
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
+    ' 显式 VRR（G-SYNC / FreeSync）策略：内核 FFF3FP_SetVrrConfig。
+    '
+    ' ⚠ 与 SetPresentConfig 同款，必须动态解析：同版本号内追加的导出，静态导入会让尚未
+    '   含它的旧内核在载入期抛 EntryPointNotFoundException —— 把"这台内核没这能力"
+    '   升级成"整个播放器起不来"。动态解析让其退化为能力不可用。
+    '
+    ' 已知限制：DXGI 没有可靠的"所接面板是否真为可变刷新率"查询，这里不做显示端 VRR
+    ' 能力探测，也不在面板不支持时自动回退 Present(1,0)；固定刷新率面板上误开可见撕裂，
+    ' 是否开启须由宿主/用户确认显示器处于 VRR 模式后决定。
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设置VRR配置原型(播放器 As 播放器原生句柄,
+        启用VRR As UInteger) As 原生播放器结果
+
+    Private ReadOnly 设置VRR配置函数 As 设置VRR配置原型 =
+        解析可选导出(Of 设置VRR配置原型)("FFF3FP_SetVrrConfig")
+
+    ''' <summary>当前内核是否提供显式 VRR 策略入口（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持VRR配置 As Boolean
+        Get
+            Return 设置VRR配置函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>请求显式 VRR 低时延路径（True = 宿主/用户已确认显示器处于 VRR 模式）。
+    ''' 旧内核导出缺失、句柄无效或调用失败一律返回 False，不抛异常——与 设置呈现配置 同分工。
+    ''' <para>限制：不探测面板是否真为 VRR，也不做"面板不支持则回退 Present(1,0)"；
+    ''' 固定刷新率面板误开会撕裂（DXGI 无可靠显示侧查询）。</para></summary>
+    Friend Function 设置VRR配置(播放器 As 播放器原生句柄, 启用VRR As Boolean) As Boolean
+        Dim 函数 = 设置VRR配置函数
+        If 函数 Is Nothing Then Return False
+        Try
+            Return 函数(播放器, If(启用VRR, 1UI, 0UI)) = 原生播放器结果.成功
         Catch ex As Exception
             Return False
         End Try

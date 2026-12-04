@@ -77,9 +77,9 @@ LibRaw 以 DLL 形式独立分发，用户可用同版本或兼容构建替换�
 | opus | BSD-3-Clause（Xiph）；免版税公开授权；含专利许可说明 | `licenses/opus-BSD-3-Clause.txt` |
 | pffft | FFTPACK/UCAR 条款（Julien Pommier 2013 + Hayati Ayguen 2020 修改） | `licenses/pffft-license-header.txt` |
 | abseil-cpp（59 件） | Apache-2.0 | `licenses/abseil-cpp-LICENSE` |
-| fdk-aac | 上游许可原文未随 libiamf 仓提供；当前链接闭包对其符号为零引用，**代码未进包** | `licenses/fdk-aac-NOTICE.txt`（说明，不是许可文本） |
+| fdk-aac | 未链接。2026-11-30 起 `FFF.Native.vcxproj` 删除 `fdk-aac.lib`，AAC-in-IAMF 由本仓 `FdkAacStub.cpp` 拒绝；成品 `FFF.Native.dll` 对 fdk 符号零引用 | `licenses/fdk-aac-NOTICE.txt`（说明，不是许可文本） |
 
-若未来链接闭包变化使 fdk-aac 代码被抽取，必须先收原文、重新评估再发布；不要把“当前零进包”当成永久豁免。
+`iamf.lib` 的 AAC 适配对象仍存在，但不再拉入 fdk-aac 实现；公开本体不支持 AAC-in-IAMF，Opus/FLAC/PCM IAMF 不受影响。若未来重新引入 AAC，必须先取得并随包附上上游许可原文，重新评估分发条件。
 
 ## 4. LakeUI
 

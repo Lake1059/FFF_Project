@@ -1,10 +1,12 @@
 #pragma once
 
 #include "3FP/Render/VideoShaderSettings.h"
+#include "3FP/Render/D3D12/NvidiaD3D12VideoBridge.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <utility>
 #include <d3d11on12.h>
@@ -32,6 +34,7 @@ struct FFF3FPD3D12Picture {
     float backdropRadius = 0;
     UINT backdropPasses = 0, backdropDownsample = 0;
     bool allowScale = true;
+    bool fastScale = false;
     bool coverBackdrop = false;
 };
 
@@ -39,7 +42,11 @@ struct FFF3FPD3D12Picture {
 // lazily for Direct2D/DirectWrite; it does not participate in video rendering.
 class D3D12VideoRenderer final {
 public:
-    static constexpr UINT BufferCount = 3;
+    // 4K and below keep a third back buffer so DWM/present can overlap the next
+    // draw; 8K stays at two because one extra 16F frame is 265 MB. The actual
+    // count is selected before the swap chain is created and is never changed
+    // while buffers are alive.
+    static constexpr UINT MaxBufferCount = 3;
     static constexpr UINT OverlayCount = 5;
     static constexpr UINT VideoPlaneCount = 3;
     static constexpr UINT ResourceCount = 8; // shader t0..t7
@@ -68,11 +75,25 @@ public:
     ID3D12CommandQueue* Queue() const noexcept { return queue_.Get(); }
     HRESULT DeviceStatus() const noexcept;
     HRESULT PrepareBuffers(IDXGISwapChain4* chain) noexcept;
+    // Must be called before PrepareBuffers()/swap-chain creation. 2 = minimum
+    // latency/memory, 3 = one extra present overlap. Values outside 2..3 clamp.
+    void SetSwapChainBufferCount(UINT count) noexcept;
+    UINT SwapChainBufferCount() const noexcept { return bufferCount_; }
     HRESULT ReleaseBuffers() noexcept;
     HRESULT ResetVideo() noexcept;
+    // Pause-only residency trim: waits for queued work, drops the NVIDIA bridge
+    // (its output ring and D3D11 device), scale chains, upload/readback staging
+    // and retired overlays, while keeping the visible decoded/software frame.
+    void TrimCachesForPause() noexcept;
     bool CanImport(const AVFrame* frame) const noexcept;
+    // Same question for the enhancement layer, which is stricter: the packed shader
+    // recovers ten-bit codes out of the top of each 16-bit word, so only a P010
+    // surface can be read. NV12 imports fine as a base picture and must not be
+    // mistaken for a composable layer.
+    bool CanImportAuxiliary(const AVFrame* frame) const noexcept;
     HRESULT UploadPicture(std::span<const UploadPlane, ResourceCount> planes,
-        const AVFrame* decoded, UINT64& bytes) noexcept;
+        const AVFrame* decoded, UINT64& bytes,
+        const AVFrame* elDecoded = nullptr, bool directDecodeAllowed = false) noexcept;
     HRESULT UpdateColorResources(std::span<const UploadPlane, ResourceCount> planes) noexcept;
     void InvalidateBackdrop() noexcept { backdropGeneration_ = 0; }
     HRESULT Submit(IDXGISwapChain4* chain, const Picture* picture,
@@ -93,12 +114,37 @@ public:
     Stats GetStats() noexcept;
     std::pair<UINT64, UINT64> ScaleStats() const noexcept { return {stats_.scalePasses, stats_.scaleCpu100ns}; }
 
+    // NVIDIA VSR / TrueHDR request for the next frame. The actual state is
+    // reported only after the bridge's VideoProcessorBlt succeeded.
+    void SetNvidiaRequests(const NvidiaD3D12VideoBridge::Request& request) noexcept;
+    // true = force on, false = force off, otherwise follow the caller's
+    // quality-appropriate request.
+    bool BaselineVpEnabled(bool requested) noexcept;
+    bool HdrVpEnabled() noexcept;
+    // Size gate for the auto mode. The video processor's RGB path costs one
+    // full-resolution intermediate (16F for HDR) plus a Blt/Flush per frame;
+    // above 1440p the three-plane shader is cheaper on the measured 4K path.
+    // Explicit FFF3FP_D3D12_BASELINE_VP/HDR_VP force-on still bypasses this.
+    bool BaselineVpSizeEligible(UINT width, UINT height) noexcept;
+    bool HdrVpSizeEligible(UINT width, UINT height) noexcept;
+    const NvidiaD3D12VideoBridge::Status& NvidiaStatus() const noexcept { return nvidiaStatus_; }
+    void ResetNvidiaFailures() noexcept;
+    // Clears active/yield/upscale flags for a frame that never entered the
+    // bridge (cover/360/non-NV12/rotation), so the host status block cannot keep
+    // claiming the previous frame's enhancement.
+    void MarkNvidiaBridgeSkipped() noexcept;
+    // Clears the same fields when the D3D12 submission itself failed, so a
+    // rejected present cannot leave the previous frame's VSR/HDR active.
+    void MarkNvidiaBridgeFailed(HRESULT hr) noexcept;
+
 private:
     template<class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     struct Texture {
         ComPtr<ID3D12Resource> resource;
         D3D12_RESOURCE_DESC desc{};
         UINT64 bytes = 0;
+        HANDLE sharedHandle = nullptr;
+        bool sharedHeap = false;
     };
     struct Buffer {
         ComPtr<ID3D12Resource> resource;
@@ -109,6 +155,10 @@ private:
         ComPtr<ID3D12CommandAllocator> allocator;
         Buffer buffer;
         AVBufferRef* decoded = nullptr;
+        // Held for the same reason as `decoded`: the decoder may hand the surface
+        // back to its pool as soon as the AVFrame dies, while the copy that reads it
+        // is still queued. Released once this slot's fence completes.
+        AVBufferRef* elDecoded = nullptr;
         UINT64 fence = 0;
         bool timestamp = false;
     };
@@ -116,6 +166,19 @@ private:
         ID3D12Resource* resource = nullptr;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         UINT plane = 0;
+        UINT arraySlice = 0;
+        // D3D12 native decode surfaces are texture arrays. A direct source view
+        // selects one DPB slice; ordinary renderer textures keep the 2D view.
+        bool textureArray = false;
+    };
+    struct ViewCacheEntry {
+        ID3D12Resource* resource = nullptr;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        UINT plane = 0;
+        UINT arraySlice = 0;
+        bool textureArray = false;
+        bool texture3d = false;
+        UINT64 epoch = 0;
     };
     struct ScalePass {
         Texture texture;
@@ -128,9 +191,14 @@ private:
         UINT width = 0, height = 0, destWidth = 0, destHeight = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     };
-    static constexpr UINT ReadSlot = BufferCount;
-    static constexpr UINT DrawSlots = BufferCount + 1;
-    static constexpr UINT UploadSlots = 2;
+    static constexpr UINT ReadSlot = MaxBufferCount;
+    static constexpr UINT DrawSlots = MaxBufferCount + 1;
+    // Three upload slots keep the CPU from waiting on the copy that produced
+    // the frame two presents ago. At 4K60 the direct queue is normally still
+    // executing that older draw; two slots turned the wait into a multi-ms
+    // stall inside UploadPicture(), three gives it a full present interval of
+    // slack without changing the GPU-side copy cost.
+    static constexpr UINT UploadSlots = 3;
     static constexpr UINT DescriptorsPerDraw = ResourceCount + OverlayCount +
         VideoPlaneCount * MaxScalePasses + ResourceCount + 3;
     static constexpr UINT RtvsPerDraw = VideoPlaneCount * MaxScalePasses + 5;
@@ -142,17 +210,35 @@ private:
     HRESULT Begin(Slot& slot) noexcept;
     HRESULT Execute(Slot& slot) noexcept;
     HRESULT EnsureTexture(Texture& texture, const D3D12_RESOURCE_DESC& desc,
-        D3D12_RESOURCE_STATES initial) noexcept;
+        D3D12_RESOURCE_STATES initial, bool shared = false) noexcept;
     void Release(Texture& texture) noexcept;
     HRESULT EnsureBuffer(Buffer& buffer, UINT64 size, D3D12_HEAP_TYPE type) noexcept;
     void Release(Buffer& buffer) noexcept;
     HRESULT Upload(std::span<const UploadPlane, ResourceCount> planes,
-        const AVFrame* decoded, bool replacePicture, UINT64& bytes) noexcept;
+        const AVFrame* decoded, bool replacePicture, UINT64& bytes,
+        const AVFrame* elDecoded = nullptr, bool directDecodeAllowed = false) noexcept;
+    // 零拷贝导入唯一的假设是"拷进来的就是软件路径会看到的那份样本"。
+    // FFF3FP_EL_VERIFY=1 时把导入面读回 CPU，与同一帧的 av_hwframe_transfer_data
+    // 结果逐字节比对，并在 stderr 上按帧记账；默认关闭，关闭时零成本。
+    bool ElVerifyEnabled() noexcept;
+    bool FastScaleEnabled(bool requested) noexcept;
+    bool SkipPictureEnabled() noexcept;
+    bool SkipClearEnabled() noexcept;
+    bool DirectDecodeEnabled() noexcept;
+    HRESULT RecordDirectFallbackCopy() noexcept;
+    bool NeedsNvidiaBridgeSource() const noexcept {
+        return nvidiaRequest_.vsrRequested || nvidiaRequest_.hdrRequested ||
+            nvidiaRequest_.rgbRequested || nvidiaRequest_.hdrRgbRequested;
+    }
+    HRESULT RecordElReadback() noexcept;
+    HRESULT VerifyElImport(const AVFrame* elDecoded) noexcept;
     HRESULT PreparePipelines(DXGI_FORMAT format) noexcept;
     HRESULT CreatePipeline(ID3D12RootSignature* root, D3D12_SHADER_BYTECODE ps,
         DXGI_FORMAT format, bool blend, ID3D12PipelineState** pipeline) noexcept;
     HRESULT PrepareScale(const Picture& picture, std::array<View, VideoPlaneCount>& inputs,
         bool& runScale) noexcept;
+    HRESULT TryNvidiaBridge(const Picture* picture, std::array<View, VideoPlaneCount>& source,
+        Picture& bridgePicture, bool& active) noexcept;
     void RecordScale(UINT drawIndex, UINT& viewOffset, UINT& rtvOffset,
         const Picture& picture, std::array<View, VideoPlaneCount>& inputs, bool runScale) noexcept;
     HRESULT PrepareBackdrop(const Picture* picture) noexcept;
@@ -179,14 +265,52 @@ private:
     ComPtr<ID3D12Fence> fence_;
     ComPtr<ID3D12DescriptorHeap> views_, targets_;
     ComPtr<ID3D12RootSignature> pictureRoot_, overlayRoot_;
-    std::array<ComPtr<ID3D12PipelineState>, 3> picturePipelines_, overlayPipelines_, backdropPipelines_;
+    std::array<ComPtr<ID3D12PipelineState>, 3> picturePipelines_, overlayPipelines_, backdropPipelines_,
+        elPackedPipelines_, directPipelines_;
     std::array<ComPtr<ID3D12PipelineState>, 4> scalePipelines_;
     ComPtr<ID3D12PipelineState> blurPipeline_;
     std::array<Slot, DrawSlots> draws_;
     std::array<Slot, UploadSlots> uploads_;
-    std::array<ComPtr<ID3D12Resource>, BufferCount> backBuffers_;
+    std::array<ComPtr<ID3D12Resource>, MaxBufferCount> backBuffers_;
     std::array<Texture, ResourceCount> textures_;
     Texture decodedTexture_, readTarget_;
+    // Direct D3D12VA sampling (FFF3FP_D3D12_DIRECT_DECODE=1). The decoder's
+    // texture array is borrowed for the draw instead of copied into
+    // decodedTexture_. directFrameRef_ keeps the AVFrame alive until the draw
+    // slot signals; the copy fallback uses decodedTexture_ when scaling or a
+    // feature needs a 2D source.
+    ComPtr<ID3D12Resource> directDecoded_;
+    ComPtr<ID3D12Fence> directFence_;
+    AVBufferRef* directFrameRef_ = nullptr;
+    UINT64 directFenceValue_ = 0;
+    UINT directSlice_ = 0, directWidth_ = 0, directHeight_ = 0;
+    DXGI_FORMAT directFormat_ = DXGI_FORMAT_UNKNOWN;
+    bool directDecodeActive_ = false;
+    bool directFallbackPending_ = false;
+    int directDecodeSetting_ = -1;
+    // Auxiliary layer straight off the decoder's surface (see UploadPicture's
+    // elDecoded): a P010 copy of the enhancement slice, sampled as two plane views.
+    // `ElPacked_` says the resident picture's layer came in that way, which is what
+    // selects the packed pipeline and the plane-slice views at t5/t6.
+    Texture elTexture_;
+    bool elPacked_ = false;
+    // 诊断状态（见 ElVerifyEnabled）：读回缓冲与按帧记账。
+    struct ElVerify {
+        Buffer buffer;
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 2> footprints{};
+        UINT rows[2] = {0, 0};
+        UINT64 total = 0;
+        UINT64 frames = 0;
+        UINT64 mismatchedFrames = 0;
+        int enabled = -1;   // -1 = 未查询，0/1 = 环境变量结果
+    };
+    ElVerify elVerify_;
+    int fastScale_ = -1;   // -1 = 未查询，0/1/2 = 强制关/开/自动
+    bool scaleFastMode_ = false;
+    int skipPicture_ = -1;
+    int skipClear_ = -1;
+    int baselineVp_ = -1;
+    int hdrVp_ = -1;
     std::array<ScaleChain, VideoPlaneCount> scales_;
     std::array<Texture, 2> backdrop_;
     Buffer readback_;
@@ -201,9 +325,34 @@ private:
     ComPtr<ID3D11DeviceContext> textContext_;
     ComPtr<ID3D12QueryHeap> timestamps_;
     Buffer timestampReadback_;
+    std::array<std::array<ViewCacheEntry, DescriptorsPerDraw>, DrawSlots> viewCache_{};
+    std::array<std::array<ID3D12Resource*, RtvsPerDraw>, DrawSlots> rtvCache_{};
+    std::array<std::array<UINT64, RtvsPerDraw>, DrawSlots> rtvEpoch_{};
+    UINT64 descriptorEpoch_ = 1;
     UINT viewStride_ = 0, targetStride_ = 0, uploadIndex_ = 0;
     HANDLE event_ = nullptr;
+
+    // Shared source/ready/consumed fences for the NVIDIA bridge. The source
+    // fence is created with the renderer so every upload is visible to a
+    // bridge that may be created later (first frame after the host toggles VSR).
+    ComPtr<ID3D12Fence> nvidiaSourceFence_;
+    HANDLE nvidiaSourceFenceHandle_ = nullptr;
+    UINT64 nvidiaSourceFenceValue_ = 0;
+    UINT64 nvidiaReadyValue_ = 0;
+    std::unique_ptr<NvidiaD3D12VideoBridge> nvidiaBridge_;
+    UINT nvidiaBridgeRetryCountdown_ = 0;
+    UINT nvidiaBridgeFailures_ = 0;
+    bool nvidiaBridgeDisabled_ = false;
+    bool nvidiaBridgeVendorChecked_ = false;
+    bool nvidiaBridgeVendorNvidia_ = false;
+    NvidiaD3D12VideoBridge::Request nvidiaRequest_{};
+    NvidiaD3D12VideoBridge::Status nvidiaStatus_{};
+    bool nvidiaDrawActive_ = false;
+    UINT nvidiaOutputSlot_ = UINT_MAX;
+    ID3D12Resource* nvidiaOutput_ = nullptr;
+
     UINT64 value_ = 0, timestampHz_ = 0, backBufferBytes_ = 0;
+    UINT bufferCount_ = 2;
     UINT64 pictureGeneration_ = 0, scaledGeneration_ = 0, backdropGeneration_ = 0;
     UINT scaledFilter_ = 0, backdropPasses_ = 0, backdropColorMode_ = UINT_MAX;
     float backdropSigma_ = 0;

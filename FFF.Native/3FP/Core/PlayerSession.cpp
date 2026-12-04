@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string_view>
+#include <emmintrin.h>
 #include "3FP/Core/AvifIlocShim.h"
 #include "3FP/Core/GainMapProbe.h"
 #include "3FP/Core/IccProfileParser.h"
@@ -18,7 +19,9 @@
 #include "3FP/Core/MemoryBudgetMath.h"
 #include "3FP/Render/CicpSupport.h"
 #include "3FP/Api/FFF.Player.CpuPlacement.h"
+#include "3FP/Api/FFF.Player.DecodeAdapter.h"
 #include "3FP/Prefetch/PrefetchService.h"
+
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -48,6 +51,7 @@ extern "C" {
 }
 
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -88,6 +92,56 @@ bool SeekProfileEnabled() noexcept {
         return length > 0 && length < 8 && !(text[0] == L'0' && text[1] == L'\0');
     }();
     return enabled;
+}
+
+// Seek-time AVDISCARD_NONREF is a decoder-side optimization, not a container
+// flag. Only codecs whose decoder implements the reference-frame predicate can
+// use it; AV1/VVC are deliberately absent. libdav1d commits its decode-frame
+// type at init, so changing avctx->skip_frame per packet does not reach it, and
+// FFmpeg's native AV1 decoder ignores NONREF; FFmpeg's VVC decoder has no
+// AVDISCARD branch and does not yet expose reliable key/reference flags.
+bool SeekSkipCodecSupported(const AVCodecID codec) noexcept {
+    return codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC;
+}
+
+// Hardware decoders are not required to implement skip_frame; some drivers
+// ignore it, and VA-API has shown seek-time stutter when it is forced. D3D11VA
+// is the route this kernel ships on Windows and its wrapper does honour
+// skip_frame (measured on 4K H.264/HEVC: same target PTS, 46->26 decoded
+// pictures), so it is enabled by default there. Other hardware routes stay
+// opt-in via FFF_SEEK_SKIP_HW=1; FFF_SEEK_SKIP_HW=0 still forces them off.
+bool SeekSkipHardwareDisabled() noexcept {
+    static const bool disabled = []() noexcept {
+        wchar_t text[4]{};
+        const auto length = GetEnvironmentVariableW(L"FFF_SEEK_SKIP_HW", text, 4);
+        return length > 0 && text[0] == L'0';
+    }();
+    return disabled;
+}
+
+bool SeekSkipHardwareOptIn() noexcept {
+    static const bool enabled = []() noexcept {
+        wchar_t text[4]{};
+        const auto length = GetEnvironmentVariableW(L"FFF_SEEK_SKIP_HW", text, 4);
+        return length > 0 && text[0] == L'1';
+    }();
+    return enabled;
+}
+
+bool SeekSkipRouteSupported(const AVCodecContext* decoder) noexcept {
+    if (decoder == nullptr) return false;
+    if (decoder->hw_device_ctx == nullptr) return true;
+    if (SeekSkipHardwareDisabled()) return false;
+    if (SeekSkipHardwareOptIn()) return true;
+    const auto* device = reinterpret_cast<const AVHWDeviceContext*>(decoder->hw_device_ctx->data);
+    // D3D12VA is the renderer-bound hardware route on Windows 10/11. It uses the
+    // same FFmpeg skip_frame path as D3D11VA; measured on the 1080p H.264 and
+    // 4K H.264/HEVC fixtures, non-reference pictures drop while the target
+    // frameIndex/framePts stay identical. Keep both DXVA routes default-on;
+    // CUDA still needs the explicit opt-in because its cuvid wrapper has not
+    // been measured here.
+    return device != nullptr &&
+        (device->type == AV_HWDEVICE_TYPE_D3D11VA || device->type == AV_HWDEVICE_TYPE_D3D12VA);
 }
 
 inline double ElapsedMs(const std::chrono::steady_clock::time_point& begin,
@@ -134,8 +188,8 @@ constexpr std::int64_t MaximumSeekPrerollPackets = 2'000'000;
 // Network seeks get one wall-clock budget across av_seek_frame, fragmented
 // preroll, a demux reopen, and the decode-to-target loop. Local seeks keep the
 // existing unbounded behavior; a slow local disk is still allowed to finish.
-constexpr ULONGLONG NetworkSeekDeadlineMs = 6000;
-constexpr ULONGLONG NetworkOpenDeadlineMs = 15000;
+constexpr ULONGLONG NetworkSeekDeadlineMs = 30000;
+constexpr ULONGLONG NetworkOpenDeadlineMs = 60000;
 // Pre-roll is additionally capped by bytes for network inputs: packet count
 // alone can still read gigabytes before the packet fuse trips.
 constexpr std::int64_t MaximumNetworkSeekPrerollBytes = 64LL * 1024 * 1024;
@@ -157,7 +211,145 @@ constexpr std::int64_t SeekPrerollInterruptInterval = 1024;
 constexpr std::size_t MaxQueuedVideoFrames = 8;
 constexpr std::size_t MinimumQueuedVideoFrames = 3;
 constexpr std::size_t MinimumMemoryBoundVideoFrames = 2;
+// Low-memory pool prototype: keep the default behavior unchanged, but let the
+// diagnostic host shrink the queue floor to 1..4 frames. The product mapping can
+// later reuse the same numbers from a low-resource profile instead of an env var.
+bool LowMemoryPoolEnabled() noexcept {
+    static const bool enabled = [] {
+        wchar_t value[8] = {};
+        const auto length = GetEnvironmentVariableW(L"FFF3FP_POOL_LOW_MEM", value, 8);
+        return length > 0 && value[0] != L'0';
+    }();
+    return enabled;
+}
+std::size_t LowMemoryPoolFrames() noexcept {
+    static const std::size_t frames = [] {
+        wchar_t value[8] = {};
+        const auto length = GetEnvironmentVariableW(L"FFF3FP_POOL_LOW_FRAMES", value, 8);
+        const auto requested = length > 0 && length < 8 ? _wtoi(value) : 2;
+        return static_cast<std::size_t>(std::clamp(requested, 1, 4));
+    }();
+    return frames;
+}
+std::size_t MinimumQueueFrames() noexcept {
+    return LowMemoryPoolEnabled() ? LowMemoryPoolFrames() : MinimumQueuedVideoFrames;
+}
+std::size_t MinimumQueueMemoryFrames() noexcept {
+    return LowMemoryPoolEnabled() ? std::size_t{1} : MinimumMemoryBoundVideoFrames;
+}
+std::size_t LowMemoryPoolFallbackBudgetBytes() noexcept {
+    static const std::size_t bytes = [] {
+        wchar_t value[16] = {};
+        const auto length = GetEnvironmentVariableW(L"FFF3FP_POOL_LOW_BUDGET_MB", value, 16);
+        const auto parsed = length > 0 && length < 16 ? _wtoi(value) : 0;
+        const auto mib = parsed >= 8 && parsed <= 128 ? parsed : 32;
+        return static_cast<std::size_t>(mib) * 1024 * 1024;
+    }();
+    return bytes;
+}
+// The old resolution tier capped software look-ahead at 8/12/16 frames. The new
+// policy derives the cap from source fps and VideoLookAhead100ns instead; 16 is
+// only a hard stop for a pathological 240 fps / 8K combination.
+constexpr std::size_t MaximumSoftwareLookAheadFrames = 16;
 constexpr std::size_t DecodedVideoQueueBudgetBytes = 128 * 1024 * 1024;
+// Single-route profile: a lone session must not inherit the whole machine budget
+// (which can reach 8 GiB and let the pool ladder climb to 2 GiB). The caps below
+// are admission ceilings, not preallocation: the first frame still opens at three
+// frames, then the real frame size decides how far the queue may grow.
+constexpr std::size_t SingleRouteSoftwareBudgetCapBytes = 640 * 1024 * 1024;
+constexpr std::size_t SingleRouteHardwareBudgetCapBytes = 256 * 1024 * 1024;
+constexpr std::size_t SingleRouteEmptyQueueFrames = 3;
+constexpr std::size_t SingleRouteFrameCap(std::size_t bytesPerFrame) noexcept {
+    if (bytesPerFrame <= 16 * 1024 * 1024) return 8;
+    if (bytesPerFrame <= 32 * 1024 * 1024) return 5;
+    if (bytesPerFrame <= 64 * 1024 * 1024) return 3;
+    return 2;
+}
+// Hardware decode does not need the software path's deep look-ahead: the GPU
+// already holds its own DPB, and every queued picture is a full VRAM surface.
+// Four 4K NV12 / three 4K P010 / two 8K pictures cover the bounded queue and
+// one copy in flight; the hardware budget below still enforces the byte cap.
+std::size_t SingleRouteHardwareFrameCap(std::size_t bytesPerFrame) noexcept {
+    if (bytesPerFrame <= 16 * 1024 * 1024) return 4;
+    if (bytesPerFrame <= 32 * 1024 * 1024) return 3;
+    if (bytesPerFrame <= 64 * 1024 * 1024) return 2;
+    return 2;
+}
+bool SingleRouteProfileEnabled() noexcept {
+    static const bool enabled = [] {
+        wchar_t value[8] = {};
+        const auto length = GetEnvironmentVariableW(L"FFF3FP_SINGLE_ROUTE", value, 8);
+        return length == 0 || value[0] != L'0';
+    }();
+    return enabled;
+}
+bool PauseDeepReclaimEnabled() noexcept {
+    static const bool enabled = [] {
+        wchar_t value[8] = {};
+        const auto length = GetEnvironmentVariableW(L"FFF3FP_PAUSE_DEEP", value, 8);
+        return length == 0 || value[0] != L'0';
+    }();
+    return enabled;
+}
+// The auxiliary layer decodes on the GPU whenever the base layer does, because a
+// hardware surface carries the same frame side data while costing no CPU. That
+// path is new, so it keeps an explicit way back: FFF3FP_AUX_SOFTWARE=1 pins the
+// layer to the software decoder it always used, which is both the A/B control and
+// the escape hatch for a machine where the second hardware session misbehaves.
+bool AuxiliarySoftwareDecodeForced() noexcept {
+    static const bool forced = [] {
+        wchar_t value[8] = {};
+        const auto length = GetEnvironmentVariableW(L"FFF3FP_AUX_SOFTWARE", value, 8);
+        return length > 0 && value[0] != L'0';
+    }();
+    return forced;
+}
+bool AuxiliaryTraceEnabled() noexcept {
+    static const bool enabled = [] {
+        wchar_t value[8] = {};
+        const auto length = GetEnvironmentVariableW(L"FFF3FP_AUX_TRACE", value, 8);
+        return length > 0 && value[0] != L'0';
+    }();
+    return enabled;
+}
+// P1: nine hardware sessions share one VRAM queue budget. The old fixed
+// 128 MB/8-frame per session multiplied to 1.15 GB before any decoder-internal
+// reference surface was counted. The claim is resized as the real surface size
+// becomes known and released in DoClose.
+std::mutex HardwareQueueMutex;
+std::uint64_t HardwareQueueUsedBytes = 0;
+std::atomic<std::uint64_t> HardwareQueueCapacityBytes{0};
+
+std::uint64_t HardwareQueueCapacity() noexcept {
+    auto capacity = HardwareQueueCapacityBytes.load(std::memory_order_acquire);
+    if (capacity != 0) return capacity;
+    wchar_t value[16] = {};
+    const auto length = GetEnvironmentVariableW(L"FFF_HWDEC_TOTAL_MB", value, 16);
+    std::uint64_t mib = 2048;
+    if (length > 0 && length < 16) {
+        const auto parsed = _wtoi(value);
+        if (parsed >= 256 && parsed <= 16384) mib = static_cast<std::uint64_t>(parsed);
+    }
+    capacity = mib * 1024 * 1024;
+    HardwareQueueCapacityBytes.store(capacity, std::memory_order_release);
+    return capacity;
+}
+
+bool ResizeHardwareQueueClaim(const std::uint64_t oldBytes, const std::uint64_t newBytes,
+    std::uint64_t& grantedBytes) noexcept {
+    std::lock_guard lock(HardwareQueueMutex);
+    const auto capacity = HardwareQueueCapacity();
+    if (oldBytes > HardwareQueueUsedBytes) return false;
+    const auto base = HardwareQueueUsedBytes - oldBytes;
+    const auto bounded = (std::min)(newBytes, capacity > base ? capacity - base : 0);
+    if (bounded < 16ull * 1024 * 1024 && newBytes >= 16ull * 1024 * 1024) {
+        grantedBytes = 0;
+        return false;
+    }
+    HardwareQueueUsedBytes = base + bounded;
+    grantedBytes = bounded;
+    return true;
+}
 // The software decoding look-ahead pool, staged like the thread ladder. A rung is
 // only a wider admission bound -- it never pre-allocates -- so the floor is pure
 // declared headroom: 128 MB already holds the four-frame look-ahead for anything up
@@ -256,8 +448,9 @@ constexpr double PaceWindowLateShare = 0.40;                // late share inside
 // EvaluateVideoSkipRung.
 constexpr std::uint32_t SkipMaxRung = 2;                 // 0 = decode all, 1 = non-reference frames, 2 = keyframes only
 constexpr std::int64_t SkipWindow100ns = 20'000'000;     // 2 s, the same window the thread ladder uses
-constexpr double SkipStarvedShare = 0.50;                // queue starved in >= 50% of the ticks: decode supply deficit
 constexpr double SkipWasteShare = 0.50;                  // decoded and then discarded: > 50% of the decode is wasted
+constexpr std::int64_t SkipStarvationGrace100ns = 80'000'000; // 80 ms: a real queue hole, not the normal 1-frame cadence gap
+constexpr std::uint32_t SkipRecoverWindows = 3;          // healthy windows before one rung is given back
 constexpr double SkipKeyframeRateFloor = 4.0;            // NONKEY is a slideshow; only where that is the expected look
 constexpr std::uint32_t SkipEscalateWindows = 2;         // consecutive deficit windows that earn a rung
 constexpr std::uint32_t MaximumSoftwareDecoderThreads = 8;
@@ -271,7 +464,6 @@ constexpr std::uint32_t SchedulerHeadroomThreads = 1;    // one core left for th
 // A hardware decoder is driven from the calling thread and never runs a worker pool,
 // so its decode part is exactly one thread.
 constexpr std::uint32_t HardwareDecoderThreads = 1;
-constexpr std::int64_t TargetVideoLookAhead100ns = 1'500'000;
 // Buffered100ns includes both application PCM and samples already submitted to
 // WASAPI.  Keep the complete audible queue short so seek, stream/volume changes
 // and the information overlay reflect a low-latency local playback pipeline.
@@ -299,6 +491,23 @@ constexpr std::size_t MaximumSideDataRingBytes = 1024 * 1024; // hard stop
 // reorder plus PTS jitter between the two tracks; the request ring mirrors the
 // side-data ring's horizon so a host polling at the same rate cannot outrun it.
 constexpr std::size_t MaximumAuxiliaryQueuedFrames = 12;
+// The same queue on a hardware decoder. Every queued frame holds one GPU surface,
+// so the depth is what the extra_hw_frames request above has to cover; it only has
+// to span decoder reorder plus the PTS jitter between the two tracks, which eight
+// frames does with room to spare. Software keeps the twelve-frame horizon.
+constexpr std::size_t MaximumAuxiliaryHardwareQueuedFrames = 8;
+// A dual-layer file interleaves BL and EL packets 1:1. The presentation queue
+// can emit a base frame every tick, but the EL decoder only advances when this
+// worker pops its packet; one packet per tick halves the EL rate and builds a
+// fixed lag. This bound lets a tick catch up without giving the auxiliary
+// track an unlimited share of the demuxer.
+constexpr int MaximumAuxiliaryPacketsPerTick = 4;
+// How long one base frame may wait for its auxiliary counterpart. The wait is
+// for demux and decode of the paired packet, not for media time, so the real
+// figure is a few milliseconds; this is a bound, not a target. Keeping it short
+// also bounds the damage when the second video stream is not an enhancement
+// layer at all (the hold then costs one budget per frame until it gives up).
+constexpr std::uint64_t AuxiliaryPairWaitBudgetMs = 250;
 constexpr std::size_t MaximumAuxiliaryCompositionRequests = 256;
 // Stream-level side-data cache (CopyStreamSideData). A container configuration
 // record is a one-shot, stream-level constant, so the bounds are much smaller
@@ -359,6 +568,26 @@ std::int64_t SessionQpcNow100ns() noexcept {
         ((now.QuadPart % frequency) * 10'000'000) / frequency;
 }
 
+// Source frame rate used by the queue target. av_guess_frame_rate covers VFR
+// streams whose average rate is not a useful divisor; the fallbacks are only for
+// containers that do not expose a usable rate at all, where 30 fps is the safest
+// neutral assumption.
+double SourceVideoFrameRate(const AVFormatContext* format, int streamIndex) noexcept {
+    if (format == nullptr || streamIndex < 0 ||
+        static_cast<std::size_t>(streamIndex) >= format->nb_streams)
+        return 30.0;
+    const auto* stream = format->streams[streamIndex];
+    if (stream == nullptr) return 30.0;
+    AVRational rate = av_guess_frame_rate(const_cast<AVFormatContext*>(format),
+        const_cast<AVStream*>(stream), nullptr);
+    if (rate.num <= 0 || rate.den <= 0) rate = stream->avg_frame_rate;
+    if (rate.num <= 0 || rate.den <= 0) rate = stream->r_frame_rate;
+    if (rate.num <= 0 || rate.den <= 0) return 30.0;
+    const double fps = static_cast<double>(rate.num) / rate.den;
+    if (!std::isfinite(fps) || fps < 1.0) return 30.0;
+    return (std::min)(fps, 240.0);
+}
+
 // `pipelineFrames` is how many decoded pictures the decoder itself is holding
 // before it can hand one out. A frame-threaded decoder keeps up to thread_count
 // of them in flight, and those are charged to the same budget as the queue, so
@@ -367,20 +596,30 @@ std::int64_t SessionQpcNow100ns() noexcept {
 // under-counted the real peak by exactly the depth of the pipeline.
 std::size_t VideoFrameQueueLimit(const std::deque<AVFrame*>& queue,
     const std::size_t pipelineFrames, const bool softwareVideo,
-    const std::size_t softwarePoolBudgetBytes,
-    const std::size_t softwarePoolFrameCap) noexcept {
-    if (queue.empty()) return MaxQueuedVideoFrames;
+    const std::size_t softwareBudgetBytes,
+    const std::size_t softwareFrameCap,
+    const std::size_t hardwareBudgetBytes,
+    const std::size_t hardwareFrameCap,
+    const bool singleRoute) noexcept {
+    if (queue.empty()) {
+        const auto emptyFrames = LowMemoryPoolEnabled()
+            ? LowMemoryPoolFrames() : SingleRouteEmptyQueueFrames;
+        return singleRoute
+            ? (std::min)(hardwareFrameCap, emptyFrames)
+            : hardwareFrameCap;
+    }
     const auto bytesPerFrame = EstimateDecodedFrameBytes(queue.back());
-    if (bytesPerFrame == 0) return MaxQueuedVideoFrames;
-    // Software decoding needs look-ahead while the session feeds audio and uploads; its
-    // budget and frame cap are the pool ladder's current rung (SoftwarePoolBudgets).
-    // The hardware and animated-image paths keep the fixed 128 MB / 8 frames split.
+    if (bytesPerFrame == 0) return hardwareFrameCap;
+    // Software decoding needs look-ahead while the session feeds audio and uploads;
+    // its budget is the arbiter grant (or the pool fallback), and its frame cap is
+    // the time/fps target computed by VideoLookAheadFrames. Hardware uses the
+    // session's VRAM-derived budget instead of the old fixed 128 MB / 8 frames.
     const auto software = softwareVideo && queue.back()->hw_frames_ctx == nullptr;
-    const auto budget = software ? softwarePoolBudgetBytes : DecodedVideoQueueBudgetBytes;
-    const auto cap = software ? softwarePoolFrameCap : MaxQueuedVideoFrames;
+    const auto budget = software ? softwareBudgetBytes : hardwareBudgetBytes;
+    const auto cap = software ? softwareFrameCap : hardwareFrameCap;
     const auto memoryBound = static_cast<std::size_t>(budget / bytesPerFrame);
     const auto queueBound = memoryBound > pipelineFrames ? memoryBound - pipelineFrames : 0;
-    return std::clamp(queueBound, MinimumMemoryBoundVideoFrames, cap);
+    return std::clamp(queueBound, MinimumQueueMemoryFrames(), cap);
 }
 
 // Classification comes from the STREAM declaration (container tags + coded side
@@ -403,9 +642,11 @@ void ApplyHdrState(FFF3FPSnapshot& snapshot, const HdrFrameState& stream,
     // processing path and can only be reported while the renderer uses one.
     const bool externalTransform = frame.dynamic.externalTransform;
     snapshot.hdrProcessingPath = externalTransform ? frame.processingPath : stream.processingPath;
-    snapshot.hdrDpProfile = 0;  // deprecated: no longer classified
-    snapshot.hdrDpLevel = 0;  // deprecated: no longer classified
-    snapshot.hasHdrDpMetadata = 0;  // deprecated: no longer classified
+    snapshot.reservedHdrProfile = 0;  // reserved legacy slot
+    snapshot.reservedHdrLevel = 0;  // reserved legacy slot
+    snapshot.hasReservedHdrMetadata = 0;  // reserved legacy slot
+    snapshot.hasReservedEnhancementLayer = 0;  // reserved legacy slot
+    snapshot.reservedEnhancementLayer = FFF3FPReservedEnhancementLayer::None;
     snapshot.dynamicHdrMetadataActive = (stream.dynamicMetadata || externalTransform) ? 1u : 0u;
     snapshot.hdrFallbackActive = stream.fallback ? 1u : 0u;
     snapshot.displayMinLuminanceMilliNits = toUnsigned(stream.display.minimumNits, 1000.0f);
@@ -531,7 +772,94 @@ std::string ToUtf8(const wchar_t* value) {
     if (length <= 1) return {};
     std::string result(length, '\0');
     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, result.data(), length, nullptr, nullptr);
-    result.resize(length - 1); return result;
+    result.resize(length - 1);
+    return result;
+}
+
+bool IsHttpMediaUrl(const std::wstring& path) noexcept {
+    return path.size() >= 7 && _wcsnicmp(path.c_str(), L"http://", 7) == 0 ||
+        path.size() >= 8 && _wcsnicmp(path.c_str(), L"https://", 8) == 0;
+}
+
+bool IsRealtimeMediaUrl(const std::wstring& path) noexcept {
+    static constexpr const wchar_t* schemes[] = {
+        L"rtsp://", L"rtsps://", L"rtmp://", L"rtmps://", L"ftp://", L"ftps://" };
+    for (const auto scheme : schemes) {
+        const auto length = std::wcslen(scheme);
+        if (path.size() >= length && _wcsnicmp(path.c_str(), scheme, length) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool IsRealtimeMediaUrlUtf8(const std::string& path) noexcept {
+    return IsRealtimeMediaUrl(FFFText::FromUtf8(path.c_str()));
+}
+
+// FFmpeg's dash demuxer reads the MPD through its own AVIO and does not honor
+// a caller-installed custom pb. A .mpd HTTP URL therefore takes the native
+// protocol path; HLS keeps the custom byte source and the two share the same
+// PlayerSession admission/deadline policy. Query strings are ignored because
+// signed CDN URLs commonly append them after the extension.
+bool IsDashManifestUrl(const std::string& path) noexcept {
+    const auto query = path.find_first_of("?#");
+    const std::string_view clean = query == std::string::npos
+        ? std::string_view(path) : std::string_view(path).substr(0, query);
+    if (clean.size() < 4) return false;
+    const std::string_view tail = clean.substr(clean.size() - 4);
+    return _stricmp(std::string(tail).c_str(), ".mpd") == 0;
+}
+
+bool IsHlsManifestUrl(const std::string& path) noexcept {
+    const auto query = path.find_first_of("?#");
+    const std::string_view clean = query == std::string::npos
+        ? std::string_view(path) : std::string_view(path).substr(0, query);
+    if (clean.size() < 5) return false;
+    const std::string_view tail = clean.substr(clean.size() - 5);
+    return _stricmp(std::string(tail).c_str(), ".m3u8") == 0;
+}
+
+// P6 route pool: a fixed byte pool divided into per-route slices. Defaults
+// preserve the nine-route comparison contract; deployments can set
+// FFF_IO_ROUTE_CAPACITY_MB / FFF_IO_ROUTE_BYTES_MB before the first open to fit
+// a smaller machine or a larger 4K batch. Admission happens before the first
+// packet, so an over-capacity host call gets a synchronous ResourceExhausted.
+constexpr std::uint64_t DefaultRouteReservationBytes = 64ull * 1024 * 1024;
+std::uint64_t EnvMegabytes(const wchar_t* name, const std::uint64_t fallbackMiB,
+    const std::uint64_t minimumMiB, const std::uint64_t maximumMiB) noexcept {
+    wchar_t value[32] = {};
+    const auto length = GetEnvironmentVariableW(name, value, 32);
+    if (length == 0 || length >= 32) return fallbackMiB * 1024ull * 1024ull;
+    wchar_t* end = nullptr;
+    const auto parsed = _wcstoui64(value, &end, 10);
+    if (end == value || *end != L'\0') return fallbackMiB * 1024ull * 1024ull;
+    const auto clamped = std::clamp<std::uint64_t>(
+        parsed, minimumMiB, maximumMiB);
+    return clamped * 1024ull * 1024ull;
+}
+std::uint64_t RouteReservationBytes() noexcept {
+    return EnvMegabytes(L"FFF_IO_ROUTE_BYTES_MB", 64, 16, 512);
+}
+std::uint64_t RoutePoolCapacityBytes() noexcept {
+    const auto reservation = RouteReservationBytes();
+    return EnvMegabytes(L"FFF_IO_ROUTE_CAPACITY_MB", 9 * 64, 16, 4096);
+}
+std::uint64_t NowMs() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+FFFPlayer::Io::RouteBudgetArbiter& SessionRouteBudget() noexcept {
+    static FFFPlayer::Io::RouteBudgetArbiter budget(RoutePoolCapacityBytes());
+    return budget;
+}
+
+// P1 compatibility switch. The custom Range/ledger source is the default;
+// FFF_IO_V2=0 routes HTTP through FFmpeg's native protocol stack so a host can
+// reproduce the pre-P1 path without rebuilding. Parsing is intentionally
+// strict ("0" only) so an empty or typo value cannot silently disable it.
+bool IoV2Enabled() noexcept {
+    const char* value = std::getenv("FFF_IO_V2");
+    return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
 using FFFText::FromUtf8;
@@ -560,6 +888,16 @@ bool HardwareTrialDecodeEnabled() noexcept {
     wchar_t value[8]{};
     if (GetEnvironmentVariableW(L"FFF3FP_HWCAP_TRIAL", value, 8) == 0) return true;
     return !(value[0] == L'0' && value[1] == L'\0');
+}
+
+// The trial opens the same media a second time. For a high-RTT HLS manifest
+// that is two extra serial round trips before the first picture, so the startup
+// gate opts out and relies on DecodePacket's existing runtime fallback. Local
+// files and progressive HTTP keep the trial: their reopen is cheap.
+bool HardwareTrialDecodeEnabledFor(const char* url) noexcept {
+    if (!HardwareTrialDecodeEnabled()) return false;
+    if (url == nullptr || url[0] == '\0') return true;
+    return !IsHlsManifestUrl(url);
 }
 
 // Remembering a refused hardware route skips the second attempt. On by default
@@ -659,6 +997,73 @@ std::uint64_t HardwareRouteKey(const AVCodecParameters* parameters, const bool d
     key = mix(static_cast<std::uint32_t>(parameters->width), key);
     key = mix(static_cast<std::uint32_t>(parameters->height), key);
     return d3d12 ? mix(12, key) : key;
+}
+
+// A hardware decode of the auxiliary track always comes back as P010: chroma is
+// interleaved in one plane, at the same 10-bit depth as the software decoder's
+// output. Both renderer EL paths index three separate 10-bit planes, and the
+// D3D12 one requires AV_PIX_FMT_YUV420P10LE exactly, so the samples are repacked
+// here -- same values, only the chroma layout changes. Skipping this is not a
+// cosmetic loss: a composition request the renderer cannot honour also withholds
+// the caller's colour table (cachedElTransformBlocked_), which disables the whole
+// injection for as long as the layer is requested.
+AVFrame* RepackP010ToPlanar(const AVFrame* source) noexcept {
+    if (source == nullptr || source->format != AV_PIX_FMT_P010LE ||
+        source->width <= 0 || source->height <= 0 ||
+        source->data[0] == nullptr || source->data[1] == nullptr)
+        return nullptr;
+    AVFrame* planar = av_frame_alloc();
+    if (planar == nullptr) return nullptr;
+    planar->format = AV_PIX_FMT_YUV420P10LE;
+    planar->width = source->width;
+    planar->height = source->height;
+    if (av_frame_get_buffer(planar, 32) < 0) {
+        av_frame_free(&planar);
+        return nullptr;
+    }
+    // Side data, timestamps and colour tags travel with the repack; the pairing
+    // and the side-data ring both read them off this frame.
+    av_frame_copy_props(planar, source);
+    const int width = source->width;
+    const int height = source->height;
+    // BOTH planes need a shift, not just a re-layout. P010 keeps its ten valid bits in
+    // the TOP of each 16-bit word (word == code << 6); YUV420P10LE stores the code
+    // itself. The renderer's planar path uploads the plane as R16_UINT and the shader
+    // reads the texel as a code, so a plain memcpy hands it 32896 where it expects 514
+    // -- measured exactly that way ([elprobe] sw code=32896 for a layer whose word was
+    // the round 0x8080). The residual then evaluates to (32896 - 512) >> 2 and every
+    // pixel clamps, which is why the picture went uniformly magenta instead of merely
+    // looking soft. Keep this next to the surface path's ElSampleCode, which applies
+    // the same >> 6 on the GPU.
+    const auto shiftPlane = [](const std::uint16_t* in, std::uint16_t* out,
+        const int words) noexcept {
+        int x = 0;
+        for (; x + 8 <= words; x += 8) {
+            const auto batch = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + x));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), _mm_srli_epi16(batch, 6));
+        }
+        for (; x < words; ++x) out[x] = in[x] >> 6;
+    };
+    for (int y = 0; y < height; ++y)
+        shiftPlane(reinterpret_cast<const std::uint16_t*>(
+                source->data[0] + static_cast<std::ptrdiff_t>(y) * source->linesize[0]),
+            reinterpret_cast<std::uint16_t*>(
+                planar->data[0] + static_cast<std::ptrdiff_t>(y) * planar->linesize[0]),
+            width);
+    const int chromaWidth = width / 2;
+    for (int y = 0; y < height / 2; ++y) {
+        const auto* interleaved = reinterpret_cast<const std::uint16_t*>(
+            source->data[1] + static_cast<std::ptrdiff_t>(y) * source->linesize[1]);
+        auto* u = reinterpret_cast<std::uint16_t*>(
+            planar->data[1] + static_cast<std::ptrdiff_t>(y) * planar->linesize[1]);
+        auto* v = reinterpret_cast<std::uint16_t*>(
+            planar->data[2] + static_cast<std::ptrdiff_t>(y) * planar->linesize[2]);
+        for (int x = 0; x < chromaWidth; ++x) {
+            u[x] = interleaved[2 * x] >> 6;
+            v[x] = interleaved[2 * x + 1] >> 6;
+        }
+    }
+    return planar;
 }
 
 AVPixelFormat FindHardwareFormat(const AVCodec* codec, const AVHWDeviceType deviceType) noexcept {
@@ -1094,7 +1499,9 @@ PlayerSession::PlayerSession(const FFF3FPConfiguration& configuration)
       state_(FFF3FPState::Idle), qpcFrequency_(0), seekTarget100ns_(-1), seekTargetFrame_(-1),
       keyframeSeekPending_(false), lastVideoFrameDuration100ns_(0), nextUntimedVideoPosition100ns_(0),
       framePtsIndexBase_(0),
+      seekIndexKeyframePts_(AV_NOPTS_VALUE),
       rebuildingFrameIndex_(false),
+      rebuildPacketIndex_(false),
       audioBlockedUntilVideoFrame_(false),
       playbackPreroll_(false),
       audioUnblockVideoGeneration_(0), audioResumePendingAfterVideoFrame_(false),
@@ -1293,6 +1700,12 @@ void PlayerSession::ArmAudioUntilVideoFrame() noexcept {
         audioRenderer_->SetPaused(true);
 }
 
+bool PlayerSession::SingleRouteProfileActive() const noexcept {
+    if (!SingleRouteProfileEnabled()) return false;
+    const auto& arbiter = FFFPlayer::MemoryBudgetArbiter::Instance();
+    return memoryBudgetAttached_ && arbiter.Active() && arbiter.LiveSessions() == 1;
+}
+
 std::size_t PlayerSession::VideoQueuePipelineReservation() const noexcept {
     // Scoped to animated images: this accounting can only ever shorten the queue,
     // and the video path's pacing has its own large regression body behind it. The
@@ -1309,23 +1722,92 @@ std::size_t PlayerSession::VideoQueuePipelineReservation() const noexcept {
 
 std::size_t PlayerSession::VideoQueueLimit() const noexcept {
     const auto pipelineFrames = VideoQueuePipelineReservation();
+    const auto singleRoute = SingleRouteProfileActive();
     // docs/108 V-01: while the ledger is live it owns the budget. With
     // FFF3FP_MEMARB=0 nothing is attached, grantBytes stays 0 and this function
     // is bit-identical to the rung-table build.
     const auto& arbiter = FFFPlayer::MemoryBudgetArbiter::Instance();
-    const std::uint64_t grantBytes = arbiter.Active() && memoryBudgetAttached_
+    std::uint64_t grantBytes = arbiter.Active() && memoryBudgetAttached_
         ? arbiter.Granted(FFFPlayer::MemConsumer::VideoFrameQueue) : 0ull;
-    if (grantBytes == 0 && memoryBudgetAttached_ && !videoFrameQueue_.empty()) {
-        // First frame of the media: the floor is 3 x bytesPerFrame, which cannot be
-        // known before a frame exists, so the claim is placed here exactly once.
-        EnsureVideoBudgetClaim(0);
+    if (memoryBudgetAttached_ && !videoFrameQueue_.empty()) {
+        // The claim is a function of frame size and source fps; refresh it here so a
+        // profile change or a late-resolved frame rate cannot leave the old 256 MB
+        // target in place. EnsureVideoBudgetClaim returns without a Claim when the
+        // floor and target are unchanged.
+        EnsureVideoBudgetClaim(grantBytes);
+        grantBytes = arbiter.Granted(FFFPlayer::MemConsumer::VideoFrameQueue);
     }
-    const auto budgetBytes = grantBytes != 0
+    const auto bytesPerFrame = videoFrameQueue_.empty()
+        ? std::size_t{0} : EstimateDecodedFrameBytes(videoFrameQueue_.back());
+    const auto baseFrameCap = VideoLookAheadFrames();
+    // A single route gets a frame-size-aware cap instead of the multi-route time
+    // look-ahead alone. 4K 10-bit (24.9 MB) lands at five frames, 8K P010 at two;
+    // the empty-queue arm below opens at three regardless, then grows once the
+    // first real frame is known.
+    const auto frameCap = singleRoute && bytesPerFrame != 0
+        ? (std::min)(baseFrameCap, SingleRouteFrameCap(bytesPerFrame))
+        : baseFrameCap;
+    // GPU pictures are also the renderer's input surface; keep a shallower queue
+    // than the software path even when the time-based look-ahead would allow more.
+    const auto hardwareFrameCap = singleRoute && bytesPerFrame != 0
+        ? (std::min)(baseFrameCap, SingleRouteHardwareFrameCap(bytesPerFrame))
+        : frameCap;
+    auto budgetBytes = grantBytes != 0
         ? static_cast<std::size_t>(grantBytes) : SoftwarePoolBudgets[softwarePoolRung_];
-    const auto frameCap = grantBytes != 0 ? VideoFrameCapTier() : SoftwarePoolFrameCaps[softwarePoolRung_];
+    if (LowMemoryPoolEnabled())
+        budgetBytes = (std::min)(budgetBytes, LowMemoryPoolFallbackBudgetBytes());
+    if (singleRoute) budgetBytes = (std::min)(budgetBytes, SingleRouteSoftwareBudgetCapBytes);
+    // Hardware decode used to be pinned at 128 MB / 8 frames regardless of whether
+    // the surface was a 640x360 NV12 texture or a 4K 10-bit P010 one. Derive the
+    // per-session VRAM queue from the actual frame and the same time-based look-
+    // ahead, with FFF_HWDEC_BUDGET_MB as an explicit global cap. The 1.5x factor
+    // reserves decoder-internal reference surfaces that are not in this queue.
+    std::size_t hardwareBudget = DecodedVideoQueueBudgetBytes;
+    std::size_t hardwareCap = hardwareFrameCap;
+    if (!videoFrameQueue_.empty()) {
+        // Process-wide test override. Reading the environment on every
+        // saturation check is pure syscall overhead; the value cannot change
+        // while the process owns the session.
+        static const std::size_t configuredHwBudget = [] {
+            wchar_t hwEnv[16]{};
+            const auto hwLength = GetEnvironmentVariableW(L"FFF_HWDEC_BUDGET_MB", hwEnv, 16);
+            return hwLength > 0 && hwLength < 16
+                ? static_cast<std::size_t>(std::max(0, _wtoi(hwEnv))) * 1024 * 1024 : 0;
+        }();
+        const auto derived = bytesPerFrame == 0 ? DecodedVideoQueueBudgetBytes :
+            bytesPerFrame * (hardwareFrameCap + 2) * 3 / 2;
+        hardwareBudget = configuredHwBudget != 0
+            ? configuredHwBudget : std::clamp<std::size_t>(derived, 32ull * 1024 * 1024,
+                512ull * 1024 * 1024);
+        hardwareBudget = std::min(hardwareBudget, 512ull * 1024 * 1024);
+        if (singleRoute)
+            hardwareBudget = (std::min)(hardwareBudget, SingleRouteHardwareBudgetCapBytes);
+        // P1: claim this session's share of the process VRAM queue. A failed
+        // resize keeps the previously granted budget; a session that never got
+        // a claim falls back to three real surfaces, never the old 128 MB.
+        if (hardwareBudget != hardwareQueueClaimBytes_) {
+            std::uint64_t granted = hardwareQueueClaimBytes_;
+            if (ResizeHardwareQueueClaim(hardwareQueueClaimBytes_, hardwareBudget, granted)) {
+                hardwareQueueClaimBytes_ = granted;
+            }
+        }
+        if (hardwareQueueClaimBytes_ != 0) {
+            hardwareBudget = static_cast<std::size_t>(hardwareQueueClaimBytes_);
+            if (bytesPerFrame != 0) {
+                hardwareCap = std::clamp<std::size_t>(
+                    hardwareBudget / bytesPerFrame > 2 ? hardwareBudget / bytesPerFrame - 2 : 1,
+                    MinimumQueueMemoryFrames(), hardwareFrameCap);
+            }
+        } else {
+            hardwareBudget = bytesPerFrame == 0 ? 32ull * 1024 * 1024 :
+                std::min<std::size_t>(bytesPerFrame * 3, 32ull * 1024 * 1024);
+            hardwareCap = MinimumQueueMemoryFrames();
+        }
+    }
     const auto originalLimit = VideoFrameQueueLimit(videoFrameQueue_, pipelineFrames,
-        !staticImage_ && !animatedImage_, budgetBytes, frameCap);
-    const auto limit = std::max(MinimumMemoryBoundVideoFrames,
+        !staticImage_ && !animatedImage_, budgetBytes, frameCap,
+        hardwareBudget, hardwareCap, singleRoute);
+    const auto limit = std::max(MinimumQueueMemoryFrames(),
         originalLimit - std::min(originalLimit - 1, static_cast<std::size_t>(softwareVideoOutputLimit_ - 1)));
     if (grantBytes == 0) return limit;
     // docs/108 V-03: the limit is what the queue may hold, so recomputing it on
@@ -1334,17 +1816,40 @@ std::size_t PlayerSession::VideoQueueLimit() const noexcept {
     // is the defect being fixed); growing must clear both the dead zone and the
     // 2 s interval, otherwise the same 8 frames would flap between two values.
     const auto now100ns = SessionQpcNow100ns();
+    const bool queueEmpty = videoFrameQueue_.empty();
+    const bool contextChanged = queueEmpty != arbiterVideoCacheEmptySource_ ||
+        singleRoute != arbiterVideoCacheSingleRoute_;
     std::size_t effectiveLimit = limit;
     if (arbiterVideoLimitFrames_ == 0) {
         arbiterVideoLimitFrames_ = limit;
         arbiterVideoLimitStamp100ns_ = now100ns;
         arbiterVideoGrantSeenBytes_ = grantBytes;
+        arbiterVideoCacheEmptySource_ = queueEmpty;
+        arbiterVideoCacheSingleRoute_ = singleRoute;
+    } else if (contextChanged) {
+        // The cached number was derived under a different admission context: the queue
+        // went empty<->non-empty, or the single-route profile attached/detached. The
+        // opening three-frame count is an admission seed for an empty queue, not a
+        // steady-state bound: once real frames exist the seed must not stay pinned
+        // behind the grant-movement growth gate (a static grant never crosses the dead
+        // zone, so a seed left here would never climb back to the real cap). Readopt
+        // the freshly computed limit on this discrete transition. Steady-state
+        // grant/memory-noise replans still go through the shrink/equal/growth branches
+        // below, so this adds no per-frame syscall or QPC beyond the context compare.
+        ++arbiterVideoRecomputeCount_;
+        arbiterVideoLimitFrames_ = limit;
+        arbiterVideoLimitStamp100ns_ = now100ns;
+        arbiterVideoGrantSeenBytes_ = grantBytes;
+        arbiterVideoCacheEmptySource_ = queueEmpty;
+        arbiterVideoCacheSingleRoute_ = singleRoute;
     } else if (limit < arbiterVideoLimitFrames_) {
         if (arbiterVideoLimitFrames_ - limit >= 1) {
             ++arbiterVideoRecomputeCount_;
             arbiterVideoLimitFrames_ = limit;
             arbiterVideoLimitStamp100ns_ = now100ns;
             arbiterVideoGrantSeenBytes_ = grantBytes;
+            arbiterVideoCacheEmptySource_ = queueEmpty;
+            arbiterVideoCacheSingleRoute_ = singleRoute;
         } else {
             effectiveLimit = arbiterVideoLimitFrames_;
         }
@@ -1364,6 +1869,8 @@ std::size_t PlayerSession::VideoQueueLimit() const noexcept {
             arbiterVideoLimitFrames_ = limit;
             arbiterVideoLimitStamp100ns_ = now100ns;
             arbiterVideoGrantSeenBytes_ = grantBytes;
+            arbiterVideoCacheEmptySource_ = queueEmpty;
+            arbiterVideoCacheSingleRoute_ = singleRoute;
         } else {
             ++arbiterVideoSuppressCount_;
             // A growth replan this tick WOULD have run, but the grant delta stayed inside
@@ -1396,21 +1903,27 @@ std::uint64_t PlayerSession::AudioBytesPerSecond() const noexcept {
     return static_cast<std::uint64_t>(sampleRate) * channels * 4ull;
 }
 
-std::size_t PlayerSession::VideoFrameCapTier() const noexcept {
-    // docs/108 V-02: the frame cap follows the media resolution, not the rung.
-    // Hardware decoding keeps its own fixed 8 elsewhere; this is the software path.
-    const AVFrame* frame = videoFrameQueue_.empty() ? nullptr : videoFrameQueue_.back();
-    if (frame == nullptr) return MaxQueuedVideoFrames;
-    const auto pixels = static_cast<std::uint64_t>(frame->width) * frame->height;
-    if (pixels <= 1920ull * 1088ull) return 8;
-    if (pixels <= 3840ull * 2176ull) return 12;
-    return 16;
+std::size_t PlayerSession::VideoLookAheadFrames() const noexcept {
+    const auto fps = SourceVideoFrameRate(format_, videoStream_);
+    // 150 ms default, 75 ms in the low-resource profile, 300 ms in the deep profile.
+    // Two extra frames absorb decode/present jitter; the hard bounds keep a bad
+    // frame-rate guess from turning into an unbounded queue.
+    const auto lookAheadSeconds =
+        static_cast<double>(performance_.VideoLookAhead100ns()) / 10'000'000.0;
+    const auto frames = static_cast<std::size_t>(std::ceil(fps * lookAheadSeconds)) + 2;
+    if (LowMemoryPoolEnabled())
+        return (std::min)(frames, LowMemoryPoolFrames());
+    return std::clamp(frames, MinimumQueuedVideoFrames, MaximumSoftwareLookAheadFrames);
 }
 
 void PlayerSession::AttachMemoryBudgetLedger() noexcept {
     auto& arbiter = FFFPlayer::MemoryBudgetArbiter::Instance();
     if (!arbiter.Active()) return;
-    if (memoryBudgetAttached_) arbiter.DetachSession();
+    if (memoryBudgetAttached_) {
+        arbiter.DetachSession(memoryBudgetToken_);
+        memoryBudgetAttached_ = false;
+        memoryBudgetToken_ = 0;
+    }
 
     FFFPlayer::SessionBudgetContext context{};
     MEMORYSTATUSEX status{};
@@ -1425,7 +1938,13 @@ void PlayerSession::AttachMemoryBudgetLedger() noexcept {
     }
     context.profileVideo = performance_.video;
     context.profileAudio = performance_.audio;
-    arbiter.AttachSession(context);
+    memoryBudgetToken_ = arbiter.AttachSession(context);
+    if (memoryBudgetToken_ == 0) {
+        // Another live session owns the process ledger. Do not overwrite its claims;
+        // this session keeps the software-pool fallback and the route/byte budget.
+        memoryBudgetAttached_ = false;
+        return;
+    }
 
     // Audio: floor = 1 x AudioMaximum (240 ms at profile 0), ceiling = 2 x floor.
     // That is the same 90/180 KiB the scheme quotes for stereo float32.
@@ -1464,25 +1983,32 @@ void PlayerSession::AttachMemoryBudgetLedger() noexcept {
     lastMemoryBudgetMask_ = 0;
     memoryBudgetInvariantSeen_ = 0;
     videoBudgetFloorBytes_ = 0;
+    videoBudgetTargetBytes_ = 0;
     videoBudgetCeilingBytes_ = 0;
     arbiterVideoGrantSeenBytes_ = 0;
     arbiterVideoLimitFrames_ = 0;
     arbiterVideoLimitStamp100ns_ = 0;
     arbiterVideoRecomputeCount_ = 0;
     arbiterVideoSuppressCount_ = 0;
+    arbiterVideoCacheEmptySource_ = true;
+    arbiterVideoCacheSingleRoute_ = false;
     lastMemoryBudgetMask_ = arbiter.Evaluate();
 }
 
 void PlayerSession::DetachMemoryBudgetLedger() noexcept {
     if (!memoryBudgetAttached_) return;
-    FFFPlayer::MemoryBudgetArbiter::Instance().DetachSession();
+    FFFPlayer::MemoryBudgetArbiter::Instance().DetachSession(memoryBudgetToken_);
     memoryBudgetAttached_ = false;
+    memoryBudgetToken_ = 0;
     // A borrow cannot outlive the session that took it.
     audioBorrowedBytes_ = 0;
     audioBorrowDeadline100ns_ = 0;
     arbiterVideoLimitFrames_ = 0;
     arbiterVideoGrantSeenBytes_ = 0;
+    arbiterVideoCacheEmptySource_ = true;
+    arbiterVideoCacheSingleRoute_ = false;
     videoBudgetFloorBytes_ = 0;
+    videoBudgetTargetBytes_ = 0;
     videoBudgetCeilingBytes_ = 0;
     nextMemoryBudgetSample100ns_ = 0;
     // The audio cap goes back to "unlimited" so a re-open starts from the old
@@ -1619,17 +2145,35 @@ void PlayerSession::EnsureVideoBudgetClaim(std::uint64_t grantedBytes) const noe
     const auto* frame = videoFrameQueue_.back();
     const std::size_t bytesPerFrame = EstimateDecodedFrameBytes(frame);
     if (bytesPerFrame == 0) return;
-    // Re-claim only when the frame size moved: Claim replaces, so a resolution
-    // change must refresh the floor instead of stacking on the previous one.
-    // A degraded precheck (docs/108 §4.3 step 1) claims the 2-frame floor it promised.
-    const std::uint64_t videoFloorFrames = precheckFloorStep_ >= 1 ? 2ull : 3ull;
-    if (grantedBytes != 0 && videoBudgetFloorBytes_ == videoFloorFrames * bytesPerFrame) return;
+    // The target is the actual look-ahead need, not a fixed 256 MiB reservation:
+    // look-ahead frames = ceil(source fps * profile look-ahead) + jitter slack.
+    // Profile 2 halves the profile look-ahead; profile 1 doubles it.
+    const std::uint64_t desiredBytes = static_cast<std::uint64_t>(VideoLookAheadFrames()) *
+        bytesPerFrame;
+    // Re-claim only when the frame size or the target moved: Claim replaces, so a
+    // resolution/profile change must refresh the floor instead of stacking on the
+    // previous one. A degraded precheck (docs/108 §4.3 step 1) claims the 2-frame floor.
+    std::uint64_t videoFloorFrames = precheckFloorStep_ >= 1 ? 2ull : 3ull;
+    if (LowMemoryPoolEnabled())
+        videoFloorFrames = (std::min)(videoFloorFrames,
+            static_cast<std::uint64_t>(LowMemoryPoolFrames()));
+    const std::uint64_t floorBytes = videoFloorFrames * bytesPerFrame;
+    auto ceilingBytes = (std::max)(floorBytes,
+        static_cast<std::uint64_t>(performance_.VideoBudget(1024ull * 1024 * 1024)));
+    if (SingleRouteProfileActive())
+        ceilingBytes = (std::min)(ceilingBytes,
+            static_cast<std::uint64_t>(SingleRouteSoftwareBudgetCapBytes));
+    const std::uint64_t targetBytes = (std::max)(floorBytes, (std::min)(desiredBytes, ceilingBytes));
+    if (grantedBytes != 0 && videoBudgetFloorBytes_ == floorBytes &&
+        videoBudgetTargetBytes_ == targetBytes && videoBudgetCeilingBytes_ == ceilingBytes)
+        return;
     FFFPlayer::MemClaim claim{};
-    claim.floorBytes = videoFloorFrames * bytesPerFrame;  // docs/108 M-16: 3 frames, not 128 MiB
-    claim.targetBytes = (std::max)(claim.floorBytes, 256ull * 1024 * 1024);
-    claim.ceilingBytes = (std::max)(claim.targetBytes, 1024ull * 1024 * 1024);
+    claim.floorBytes = floorBytes;                    // docs/108 M-16: 3 frames, not 128 MiB
+    claim.targetBytes = targetBytes;
+    claim.ceilingBytes = ceilingBytes;
     claim.priority = 2;
     videoBudgetFloorBytes_ = claim.floorBytes;
+    videoBudgetTargetBytes_ = claim.targetBytes;
     videoBudgetCeilingBytes_ = claim.ceilingBytes;
     arbiter.Claim(FFFPlayer::MemConsumer::VideoFrameQueue, claim);
 
@@ -1684,11 +2228,11 @@ void PlayerSession::ApplyMemoryBudgetMask(std::uint32_t changedMask) noexcept {
     lastMemoryBudgetMask_ = changedMask;
 }
 
-// Test-only pressure switch (docs/109 A-02): FFF_AUDIO_CAP_KB forces a smaller PCM hard
-// cap, in whole KiB, so a real playback can drive audioRejectedFrames up on the pressure
-// side. Read once per process. 0 / unset / non-numeric / absurdly large = off; the
-// switch may only SHRINK the derived hard cap, never widen it (ApplyAudioMemoryCap mins
-// it against the grant). The advisory target buffer is deliberately left untouched.
+// Test-only pressure switch (docs/109 A-02): FFF_AUDIO_CAP_KB caps the dynamic PCM
+// pool ceiling, in whole KiB, so a real playback can drive pool compaction on the
+// pressure side. Read once per process. 0 / unset / non-numeric / absurdly large =
+// off; the switch may only SHRINK the derived ceiling, never widen it. It no longer
+// rejects decoded frames: the renderer compacts old PCM to logical silence instead.
 static std::uint64_t ReadAudioCapTestKib() noexcept {
     wchar_t buf[16] = {};
     constexpr std::size_t kBufs = sizeof(buf) / sizeof(buf[0]);
@@ -1715,18 +2259,23 @@ void PlayerSession::ApplyAudioMemoryCap() noexcept {
     const std::uint64_t bytesPerSecond = AudioBytesPerSecond();
     const std::uint64_t targetBytes = bytesPerSecond == 0 ? 0
         : static_cast<std::uint64_t>(audioTargetBuffer100ns_) * bytesPerSecond / 10'000'000ull;
-    auto hardCapBytes = grantBytes + audioBorrowedBytes_;
-    // FFF_AUDIO_CAP_KB test switch: min the derived hard cap down so enqueue blocks start
-    // tripping the WasapiRenderer hard-cap gate (BufferTooSmall -> audioRejectedFrames).
-    // There is no rigid lower bound on the hard cap itself -- the only floor in the
-    // derivation lives on audioTargetBuffer100ns_ (>= 2x device buffer / 120 ms), which
-    // feeds the *advisory* targetBytes the queue logic never reads -- so this min()
-    // reaches the enforced cap directly, on the test path only.
+    // Dynamic PCM pool: the grant is the steady-state allowance, but it must not
+    // squeeze a low-load queue. Keep an elastic floor of four adaptive watermarks
+    // or 1 MiB, whichever is larger, and let the renderer compact only beyond it.
+    // A 4-second TrueHD timestamp gap is logical silence and consumes no pool
+    // bytes at all, so it can no longer trip a cap or deadlock the producer.
+    auto poolLimitBytes = grantBytes + audioBorrowedBytes_;
+    const auto elasticFloor = (std::max)(targetBytes * 4,
+        static_cast<std::uint64_t>(1ull << 20));
+    poolLimitBytes = (std::max)(poolLimitBytes, elasticFloor);
+    // FFF_AUDIO_CAP_KB test switch: min the derived ceiling down so a real playback
+    // can exercise the dynamic pool's compaction path. This is still a ceiling, not
+    // an enqueue rejection: the timeline advances and old PCM becomes silence.
     static const std::uint64_t testCapKib = ReadAudioCapTestKib();
     if (testCapKib != 0) {
-        hardCapBytes = (std::min)(hardCapBytes, testCapKib * 1024ull);
+        poolLimitBytes = (std::min)(poolLimitBytes, testCapKib * 1024ull);
     }
-    audioRenderer_->SetPcmBudgetBytes(hardCapBytes, targetBytes);
+    audioRenderer_->SetPcmBudgetBytes(poolLimitBytes, targetBytes);
 }
 
 void PlayerSession::TryAudioHeadroomBorrow() noexcept {
@@ -1794,8 +2343,8 @@ bool PlayerSession::VideoQueueSaturated() const noexcept {
     const auto lookAhead = VideoFramePosition(videoFrameQueue_.back()) - ClockPosition();
     const auto queueLimit = VideoQueueLimit();
     return videoFrameQueue_.size() >= std::max<std::size_t>(1, queueLimit - 1) ||
-        (videoFrameQueue_.size() >= MinimumQueuedVideoFrames &&
-            lookAhead >= TargetVideoLookAhead100ns);
+        (videoFrameQueue_.size() >= MinimumQueueFrames() &&
+            lookAhead >= performance_.VideoLookAhead100ns());
 }
 
 void PlayerSession::TryCompletePlaybackPreroll() noexcept {
@@ -1962,11 +2511,20 @@ FFFResult PlayerSession::ConfigurePlaybackPerformance(
 }
 
 FFFResult PlayerSession::Open(const char* path) noexcept {
+    ioOptionsConfigured_ = false;
     return OpenWithPolicy(path, false);
 }
 
 FFFResult PlayerSession::OpenNetwork(const char* path) noexcept {
+    ioOptionsConfigured_ = false;
     return OpenWithPolicy(path, true);
+}
+
+FFFResult PlayerSession::OpenEx(const char* path, const FFFPlayer::Io::IoOptions& options,
+    const bool allowNetwork) noexcept {
+    ioOptions_ = options;
+    ioOptionsConfigured_ = true;
+    return OpenWithPolicy(path, allowNetwork);
 }
 
 FFFResult PlayerSession::OpenWithPolicy(const char* path, bool allowNetwork) noexcept {
@@ -1976,14 +2534,33 @@ FFFResult PlayerSession::OpenWithPolicy(const char* path, bool allowNetwork) noe
         return FFFResult::InvalidArgument;
     }
     if (state_.exchange(FFF3FPState::Opening) == FFF3FPState::Opening) return FFFResult::InvalidState;
+    if (!routeLease_.Active()) {
+        std::uint64_t leaseBytes = 0;
+        const auto reservation = ioOptionsConfigured_
+            ? std::clamp<std::uint64_t>(ioOptions_.maxBytesInFlight,
+                16ull * 1024 * 1024, 512ull * 1024 * 1024)
+            : RouteReservationBytes();
+        if (!SessionRouteBudget().TryAcquireLease(reservation, leaseBytes)) {
+            state_.store(FFF3FPState::Failed, std::memory_order_release);
+            { std::lock_guard lock(snapshotMutex_); publishedSnapshot_.state = FFF3FPState::Failed; }
+            ReportError(FFFResult::ResourceExhausted,
+                "The route I/O budget is full; close another session or raise FFF_IO_ROUTE_CAPACITY_MB.",
+                "open", true);
+            return FFFResult::ResourceExhausted;
+        }
+        routeLease_ = FFFPlayer::Io::RouteBudgetLease(SessionRouteBudget(), leaseBytes);
+    }
     { std::lock_guard lock(snapshotMutex_); publishedSnapshot_.state = FFF3FPState::Opening; }
-    bool networkInput = normalized.starts_with("\\\\");
+    bool networkInput = normalized.starts_with("\\\\") ||
+        IsHttpMediaUrl(FromUtf8(normalized.c_str())) ||
+        IsRealtimeMediaUrl(FromUtf8(normalized.c_str()));
     if (!networkInput && normalized.size() >= 2 && normalized[1] == ':') {
         const wchar_t root[] = {static_cast<wchar_t>(normalized[0]), L':', L'\\', L'\0'};
         networkInput = GetDriveTypeW(root) == DRIVE_REMOTE;
     }
     // Interrupt any old media read promptly; the queued open owns its teardown.
     const auto generation = inputCancelGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    closeRequested_.store(false, std::memory_order_release);
     discCancel_.store(false);
     firstFramePresentedEmitted_.store(false, std::memory_order_release);
     Emit(FFF3FPEvent::StateChanged, "{\"state\":1}");
@@ -1995,6 +2572,10 @@ FFFResult PlayerSession::OpenWithPolicy(const char* path, bool allowNetwork) noe
     }
     state_.store(FFF3FPState::Failed, std::memory_order_release);
     { std::lock_guard lock(snapshotMutex_); publishedSnapshot_.state = FFF3FPState::Failed; }
+    // Failed open must return the route lease immediately: otherwise it stays
+    // held until Close/teardown and other sessions cannot spend the budget.
+    // Release is idempotent (Active()/Release() guard on the arbiter pointer).
+    routeLease_.Release();
     ReportError(FFFResult::NativeFailure, "Could not queue the media open request.", "open", true);
     return FFFResult::NativeFailure;
 }
@@ -2008,10 +2589,25 @@ FFFResult PlayerSession::Play() noexcept {
     Enqueue([this] {
         const auto current = state_.load();
         if (current == FFF3FPState::Ended) DoSeek(0);
+        const bool resumeFromDeepPause = videoDecoderReleasedForPause_;
+        const bool resumeFromSidecarPreview = demuxerNeedsResync_;
+        if (!RestoreSoftwareVideoDecoderAfterPause()) {
+            ReportError(FFFResult::NativeFailure,
+                "Could not reopen the software video decoder after pause.", "play");
+            return;
+        }
+        if ((resumeFromDeepPause || resumeFromSidecarPreview) &&
+            DoSeek(snapshot_.position100ns, -1, false) != FFFResult::Success) {
+            ReportError(FFFResult::NativeFailure,
+                "Could not re-prime the timeline after the paused preview.", "play");
+            return;
+        }
         if (ResumeAudioRenderer() != FFFResult::Success) return;
         if (videoStream_ >= 0 && !staticImage_) playbackPreroll_ = true;
         ResetClock(snapshot_.position100ns);
         ApplyAudioPlaybackPause(true);
+        progressWatchdog_.SetPaused(false, NowMs());
+        progressWatchdog_.MarkPlaying();
         SetState(FFF3FPState::Playing, "play");
     });
     return FFFResult::Success;
@@ -2020,6 +2616,15 @@ FFFResult PlayerSession::Pause() noexcept {
     if (state_.load() != FFF3FPState::Playing) return FFFResult::InvalidState;
     Enqueue([this] {
         snapshot_.position100ns = ClockPosition();
+        // A pause leaves the current texture on screen. Future decoded pictures are
+        // pure residency until resume; keep only the next frame so resume is cheap
+        // while an 8K 10-bit session stops holding several 50-100 MB pictures.
+        TrimQueuedVideoForPause();
+        // The visible queue is only half the residency. A single-route software
+        // decoder also pins its DPB (8 frame threads × ~25 MB on 4K10), so release
+        // that context once the queue is trimmed; resume reopens it locally and
+        // re-primes the current GOP with a seek.
+        ReleaseSoftwareVideoDecoderForPause();
         // PumpPlayback only runs in Playing, so while paused the audio borrow's 5 s expiry
         // is never reconciled (it would otherwise wait until the first tick after resume).
         // Settle any expired/drained borrow here, before the renderer suspends, so the
@@ -2027,6 +2632,7 @@ FFFResult PlayerSession::Pause() noexcept {
         ReconcileAudioHeadroomBorrow();
         SuspendAudioRenderer(true);
         audioResumePendingAfterVideoFrame_ = false;
+        progressWatchdog_.SetPaused(true, NowMs());
         SetState(FFF3FPState::Paused, "pause");
     });
     return FFFResult::Success;
@@ -2102,19 +2708,36 @@ FFFResult PlayerSession::Stop() noexcept {
         state != FFF3FPState::Playing && state != FFF3FPState::Paused &&
         state != FFF3FPState::Ended) return FFFResult::InvalidState;
     inputCancelGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    closeRequested_.store(true, std::memory_order_release);
     discCancel_.store(true, std::memory_order_release);
+    // Abort the top-level reader from the caller thread too: the worker may be
+    // blocked inside av_seek_frame/av_read_frame on the retained formatIo_ after
+    // DoSeek already stopped the pump, so the queued DoClose cannot run to cancel
+    // it. Abort is idempotent and ClearAbort runs when the next pump/seek starts.
+    if (formatIo_) formatIo_->Abort();
+    SharedFileInput::AbortNestedIo(this);
     return Enqueue([this] { DoClose(FFF3FPState::Idle); })
         ? FFFResult::Success : FFFResult::NativeFailure;
 }
 FFFResult PlayerSession::Close() noexcept {
     inputCancelGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    closeRequested_.store(true, std::memory_order_release);
     discCancel_.store(true, std::memory_order_release);
+    // The worker may be inside a blocked HTTP/WebDAV read or a slow seek.
+    // Abort the top-level reader and the registered nested readers from the
+    // caller thread before queueing DoClose: the queued command cannot run until
+    // that read returns, so without this a stalled origin keeps Close behind
+    // its full receive timeout. AbortNestedIo takes the registry lock itself,
+    // so this does not race with the worker installing or removing formatIo_.
+    if (formatIo_) formatIo_->Abort();
+    SharedFileInput::AbortNestedIo(this);
     return Enqueue([this] { DoClose(); }) ? FFFResult::Success : FFFResult::NativeFailure;
 }
 FFFResult PlayerSession::Seek(const std::int64_t value) noexcept {
     if (value < 0) return FFFResult::InvalidArgument;
     const auto state = state_.load();
     if (state != FFF3FPState::Ready && state != FFF3FPState::Playing && state != FFF3FPState::Paused && state != FFF3FPState::Ended) return FFFResult::InvalidState;
+    if (!seekSupported_.load(std::memory_order_acquire)) return FFFResult::NotSupported;
     if (rawStill_ != nullptr) { Enqueue([this] { Emit(FFF3FPEvent::OperationCompleted, "{\"operation\":\"seek\",\"position100ns\":0}"); }); return FFFResult::Success; }
     {
         std::lock_guard lock(seekRequestMutex_);
@@ -2159,10 +2782,29 @@ bool PlayerSession::CoalescedSeekSuperseded() const noexcept {
 }
 
 void PlayerSession::RunSeekPump() noexcept {
+    auto cancelForClose = [this] {
+        {
+            std::lock_guard lock(seekRequestMutex_);
+            seekRequestPending_ = false;
+            seekPumpQueued_ = false;
+            coalescedSeekActive_.store(false, std::memory_order_release);
+            activeSeekTarget100ns_.store(-1, std::memory_order_release);
+        }
+        cachedSeekPackets_.clear();
+        cachedSeekPacketIndex_ = 0;
+        seekTarget100ns_ = -1;
+        seekTargetFrame_ = -1;
+        keyframeSeekPending_ = false;
+    };
+    if (closeRequested_.load(std::memory_order_acquire)) {
+        cancelForClose();
+        return;
+    }
     // This is the only queued "seek" command. Every Seek() call updates the
     // pending target instead of enqueueing another command; the worker always
     // takes the newest target and abandons work for a superseded one.
-    while (!terminate_.load(std::memory_order_acquire)) {
+    while (!terminate_.load(std::memory_order_acquire) &&
+        !closeRequested_.load(std::memory_order_acquire)) {
         std::int64_t target = 0;
         std::uint64_t generation = 0;
         {
@@ -2200,6 +2842,10 @@ void PlayerSession::RunSeekPump() noexcept {
                 activeSeekTarget100ns_.store(target, std::memory_order_release);
             }
         }
+        if (closeRequested_.load(std::memory_order_acquire)) {
+            cancelForClose();
+            return;
+        }
         // DoSeek clears the old video queue, flushes both decoders and installs
         // target; if a newer request arrives during DoSeek, the decode pass below
         // is skipped and the loop immediately installs the newer target.
@@ -2217,6 +2863,10 @@ void PlayerSession::RunSeekPump() noexcept {
             }
         }
         const auto seeked = DoSeek(target, -1, true, true);
+        if (closeRequested_.load(std::memory_order_acquire)) {
+            cancelForClose();
+            return;
+        }
         if (seeked != FFFResult::Success) {
             bool hasPending = false;
             {
@@ -2233,6 +2883,7 @@ void PlayerSession::RunSeekPump() noexcept {
         }
         if (state_.load() != FFF3FPState::Playing && rawStill_ == nullptr)
             DecodeUntilSeekTarget();
+        if (state_.load() == FFF3FPState::Failed) return;
         if (CoalescedSeekSuperseded()) {
             std::int64_t nextTarget = -1;
             {
@@ -2258,6 +2909,13 @@ void PlayerSession::RunSeekPump() noexcept {
                 target / 10'000.0, static_cast<unsigned long long>(generation),
                 static_cast<double>(GetTickCount64() - pumpStartTick));
         seekProfileStartTick_ = 0;
+        if (state_.load() != FFF3FPState::Playing &&
+            (seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 || keyframeSeekPending_ ||
+             seekTargetUnresolved_)) {
+            ReportError(FFFResult::FfmpegFailure,
+                "Seek did not reach its target before EOF.", "seek", false);
+            return;
+        }
         Emit(FFF3FPEvent::OperationCompleted,
             "{\"operation\":\"seek\",\"position100ns\":" +
             std::to_string(snapshot_.position100ns) + "}");
@@ -2274,12 +2932,52 @@ FFFResult PlayerSession::SeekKeyframe(const std::int64_t value) noexcept {
     const auto state = state_.load();
     if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
         state != FFF3FPState::Paused && state != FFF3FPState::Ended) return FFFResult::InvalidState;
+    if (!seekSupported_.load(std::memory_order_acquire)) return FFFResult::NotSupported;
     Enqueue([this, value] {
-        const auto hasVideo = videoStream_ >= 0 && videoDecoder_ != nullptr;
-        const auto seeked = DoSeek(value, -1, !hasVideo, true);
+        // Pause may release the software decoder; DoSeek restores it. Do not
+        // decide "no video" from a temporarily null decoder, or a keyframe seek
+        // silently degrades to an exact time seek with no decoded picture.
+        const auto hasVideo = videoStream_ >= 0;
+        if (hasVideo && format_ != nullptr && videoStream_ >= 0 &&
+            format_->streams[videoStream_] != nullptr &&
+            GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
+            auto* stream = format_->streams[videoStream_];
+            const auto idx = av_index_search_timestamp(stream, value, AVSEEK_FLAG_BACKWARD);
+            const auto* entry = idx >= 0 ? avformat_index_get_entry(stream, idx) : nullptr;
+            std::fwprintf(stderr,
+                L"[seek] keyframe index count=%d idx=%d pos=%lld ts=%lld flags=0x%x\n",
+                avformat_index_get_entries_count(stream), idx,
+                entry != nullptr ? static_cast<long long>(entry->pos) : -1LL,
+                entry != nullptr ? static_cast<long long>(entry->timestamp) : -1LL,
+                entry != nullptr ? entry->flags : 0);
+        }
+        if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+            std::fwprintf(stderr, L"[seek] keyframe request hasVideo=%d stream=%d decoder=%p state=%d\n",
+                hasVideo ? 1 : 0, videoStream_, static_cast<void*>(videoDecoder_),
+                static_cast<int>(state_.load()));
+        // A paused preview can consume the keyframe packet itself. This is the
+        // only path that avoids asking the demuxer to rebuild its cluster state
+        // from a remote index; exact playback seeks never enter it.
+        if (hasVideo && state_.load() != FFF3FPState::Playing &&
+            TryDirectKeyframePreview(value)) {
+            Emit(FFF3FPEvent::OperationCompleted,
+                "{\"operation\":\"seek-keyframe\",\"position100ns\":" +
+                std::to_string(snapshot_.position100ns) + "}");
+            return;
+        }
+        const auto seeked = DoSeek(value, -1, !hasVideo, true, true);
         if (seeked != FFFResult::Success) return;
         if (hasVideo && state_.load() != FFF3FPState::Playing)
             DecodeUntilSeekTarget();
+        if (state_.load() == FFF3FPState::Failed) return;
+        if (hasVideo && state_.load() != FFF3FPState::Playing &&
+            (keyframeSeekPending_ || seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 ||
+             seekTargetUnresolved_)) {
+            // Do not turn an unresolved keyframe landing into a completed seek.
+            ReportError(FFFResult::FfmpegFailure,
+                "Keyframe seek did not produce a keyframe before EOF.", "seek", false);
+            return;
+        }
         Emit(FFF3FPEvent::OperationCompleted, "{\"operation\":\"seek-keyframe\",\"position100ns\":" +
             std::to_string(snapshot_.position100ns) + "}");
     });
@@ -2290,6 +2988,7 @@ FFFResult PlayerSession::SeekFrame(const std::int64_t value) noexcept {
     if (value < 0) return FFFResult::InvalidArgument;
     const auto state = state_.load();
     { std::lock_guard lock(snapshotMutex_); if ((state != FFF3FPState::Ready && state != FFF3FPState::Playing && state != FFF3FPState::Paused && state != FFF3FPState::Ended) || publishedSnapshot_.selectedVideoStream < 0) return FFFResult::InvalidState; }
+    if (!seekSupported_.load(std::memory_order_acquire)) return FFFResult::NotSupported;
     if (rawStill_ != nullptr) {
         Enqueue([this] {
             Emit(FFF3FPEvent::OperationCompleted,
@@ -2307,6 +3006,7 @@ FFFResult PlayerSession::SeekFrame(const std::int64_t value) noexcept {
             // Preserve exact frame navigation outside the bounded index window.
             // Rebuild the sparse rolling index from the stream start while decoding.
             framePtsIndex_.clear(); framePtsIndexBase_ = 0; rebuildingFrameIndex_ = true;
+            seekIndexKeyframePts_ = AV_NOPTS_VALUE; rebuildPacketIndex_ = false;
             const auto seeked = DoSeek(0, value, true, true);
             if (seeked != FFFResult::Success) return;
             // DoSeek stores targetFrame-1 so a normal exact frame seek can
@@ -2316,6 +3016,14 @@ FFFResult PlayerSession::SeekFrame(const std::int64_t value) noexcept {
             PublishSnapshot();
         }
         if (state_.load() != FFF3FPState::Playing) DecodeUntilSeekTarget();
+        if (state_.load() == FFF3FPState::Failed) return;
+        if (state_.load() != FFF3FPState::Playing &&
+            (seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 || keyframeSeekPending_ ||
+             seekTargetUnresolved_)) {
+            ReportError(FFFResult::FfmpegFailure,
+                "Seek did not reach the requested frame before EOF.", "seek", false);
+            return;
+        }
         Emit(FFF3FPEvent::OperationCompleted, "{\"operation\":\"seek-frame\",\"frame\":" +
             std::to_string(snapshot_.frameIndex) + "}");
     });
@@ -2458,6 +3166,7 @@ void PlayerSession::DoStepFrame(const std::int32_t direction) {
     targetPosition = std::max<std::int64_t>(0, std::min(targetPosition, stepUpperBound));
     DoSeek(targetPosition);
     DecodeUntilSeekTarget();
+    if (state_.load() == FFF3FPState::Failed) return;
 
     // Rounding a VFR timestamp to 100 ns can select the original frame again.
     // The first decode has populated the local PTS index, so retry its strict
@@ -2470,6 +3179,7 @@ void PlayerSession::DoStepFrame(const std::int32_t direction) {
                 StreamTimestampPosition100ns(format_, videoStream_, strictPreviousPts));
             DoSeek(strictPreviousPosition);
             DecodeUntilSeekTarget();
+            if (state_.load() == FFF3FPState::Failed) return;
         }
     }
 
@@ -2560,6 +3270,7 @@ void PlayerSession::DoStepKeyframe(const std::int32_t direction) {
                     return;
                 }
                 DecodeUntilSeekTarget();
+                if (state_.load() == FFF3FPState::Failed) return;
                 SetState(FFF3FPState::Paused, "step-keyframe");
                 Emit(FFF3FPEvent::OperationCompleted,
                     "{\"operation\":\"step-keyframe\",\"direction\":" +
@@ -2643,8 +3354,15 @@ void PlayerSession::DoStepKeyframe(const std::int32_t direction) {
             return;
         }
         ClearVideoQueue();
+        if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
+        if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
         avcodec_flush_buffers(videoDecoder_);
         if (audioDecoder_) avcodec_flush_buffers(audioDecoder_);
+        hardwareKeyframeGate_ = videoStream_ >= 0 && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu;
+        hardwareKeyframeGatePackets_ = 0;
+        hardwarePacketErrorStreak_ = 0;
+        hardwareDecoderRecoveryAttempts_ = 0;
+        hardwarePacketErrorWindowStartMs_ = 0;
         seekTarget100ns_ = -1;
         seekTargetFrame_ = -1;
         keyframeSeekPending_ = true;
@@ -2658,6 +3376,7 @@ void PlayerSession::DoStepKeyframe(const std::int32_t direction) {
         PublishSnapshot();
     }
     DecodeUntilSeekTarget();
+    if (state_.load() == FFF3FPState::Failed) return;
     SetState(FFF3FPState::Paused, "step-keyframe");
     Emit(FFF3FPEvent::OperationCompleted,
         "{\"operation\":\"step-keyframe\",\"direction\":" +
@@ -2732,6 +3451,12 @@ FFFResult PlayerSession::SetPresentConfig(const bool enableTearing) noexcept {
     // Pacing preference: safe in any state; the renderer applies it on the next
     // present and remembers the request across device/chain re-creation.
     Enqueue([this, enableTearing] { videoRenderer_.SetPresentConfig(enableTearing); });
+    return FFFResult::Success;
+}
+FFFResult PlayerSession::SetVrrEnabled(const bool enable) noexcept {
+    // Same lifetime as SetPresentConfig: a presentation preference, not a
+    // playback-state transition. The renderer applies it on its next frame.
+    Enqueue([this, enable] { videoRenderer_.SetVrrEnabled(enable); });
     return FFFResult::Success;
 }
 FFFResult PlayerSession::GetPresentPacingStatus(
@@ -3988,7 +4713,8 @@ FFFResult PlayerSession::SetVideoSuperResolution(
     if (mode != FFF3FPVideoSuperResolution::Off &&
         mode != FFF3FPVideoSuperResolution::Auto)
         return FFFResult::InvalidArgument;
-    if (mode == FFF3FPVideoSuperResolution::Auto && comparisonModeActive_)
+    if (mode == FFF3FPVideoSuperResolution::Auto &&
+        comparisonModeActive_.load(std::memory_order_acquire))
         return FFFResult::InvalidState;
     const auto result = videoRenderer_.SetVideoSuperResolution(mode);
     if (result != FFFResult::Success)
@@ -3997,7 +4723,8 @@ FFFResult PlayerSession::SetVideoSuperResolution(
 }
 
 FFFResult PlayerSession::SetComparisonMode(const bool active) noexcept {
-    comparisonModeActive_ = active;
+    comparisonModeActive_.store(active, std::memory_order_release);
+    videoRenderer_.SetComparisonModeActive(active);
     // Entering comparison mode forces VSR off rather than merely blocking the
     // next enable: a host that flips the flag mid-playback would otherwise keep
     // presenting AI-altered frames into a diff view. Automatic HDR gets the
@@ -4011,7 +4738,7 @@ FFFResult PlayerSession::SetComparisonMode(const bool active) noexcept {
         // Declared locally for the same reason as in ReportError below: the
         // sink lives in PlayerApi.cpp and is not part of any public header.
     }
-    if (active && videoRenderer_.RequestedVideoAutoHdr() != FFF3FPVideoAutoHdr::Off) {
+    if (active) {
         const auto result = videoRenderer_.SetVideoAutoHdr(FFF3FPVideoAutoHdr::Off);
         if (result != FFFResult::Success) return result;
     }
@@ -4032,7 +4759,8 @@ FFFResult PlayerSession::SetVideoAutoHdr(const FFF3FPVideoAutoHdr mode) noexcept
     // comparison surface must never see them. Off is always allowed.
     if (mode != FFF3FPVideoAutoHdr::Off && mode != FFF3FPVideoAutoHdr::Auto)
         return FFFResult::InvalidArgument;
-    if (mode == FFF3FPVideoAutoHdr::Auto && comparisonModeActive_)
+    if (mode == FFF3FPVideoAutoHdr::Auto &&
+        comparisonModeActive_.load(std::memory_order_acquire))
         return FFFResult::InvalidState;
     const auto result = videoRenderer_.SetVideoAutoHdr(mode);
     if (result != FFFResult::Success)
@@ -4064,7 +4792,7 @@ FFFResult PlayerSession::GetLyricsStatus(FFF3FPTimedTextStatus& status) noexcept
     return videoRenderer_.GetTimedTextStatus(status, TimedTextLayerSlot::Lyrics);
 }
 
-// Forward to the renderer (RTInfo under deviceMutex_).
+// Forward to the renderer (lock-free published geometry).
 FFFResult PlayerSession::GetRenderTargetInfo(FFF3FPRenderTargetInfo& info) noexcept {
     // Declared version 20 makes origins signed; size alone cannot distinguish the older
     // v1 layout. Same contract as GetSnapshot: the caller declares the size and version of
@@ -4321,11 +5049,35 @@ FFFResult PlayerSession::GetCpuPlacementSnapshot(
     return FFFResult::Success;
 }
 
-std::uint64_t PlayerSession::PresentationCounter() const noexcept {
-    return videoRenderer_.SwapChainPresents();
+FFFResult PlayerSession::GetDecodeAdapterInfo(FFF3FPDecodeAdapterInfo& info) const noexcept {
+    // Same shape as the CPU-placement snapshot: zero fill, then describe the caller's
+    // buffer. The export validates the incoming size/version before this runs.
+    std::memset(&info, 0, sizeof(info));
+    info.size = sizeof(FFF3FPDecodeAdapterInfo);
+    info.version = FFF3FP_DECODE_ADAPTER_VERSION;
+    // Contract: -1 means unknown, including the software route. The zero fill above
+    // would otherwise leak 0 (a valid DXGI index) to a host that reads the field
+    // without first checking `hardware`.
+    info.adapterIndex = -1;
+    // "Hardware in use" is the route the published snapshot reports, never the host's
+    // request: a GPU-mode session that fell back to the software decoder must answer
+    // hardware = 0 instead of naming a GPU it is not decoding on. The index itself is
+    // worker-owned and read through its atomic, so no session lock is taken.
+    FFF3FPDecodeMode published = FFF3FPDecodeMode::Cpu;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        published = publishedSnapshot_.decodeMode;
+    }
+    if (published != FFF3FPDecodeMode::Cpu && published != FFF3FPDecodeMode::Unspecified) {
+        info.hardware = 1;
+        info.adapterIndex = decodeAdapterActive_.load(std::memory_order_acquire);
+    }
+    return FFFResult::Success;
 }
 
-FFFResult PlayerSession::GetSnapshot(void* destination) const noexcept {
+std::uint64_t PlayerSession::PresentationCounter() const noexcept {
+    return videoRenderer_.SwapChainPresents();
+}FFFResult PlayerSession::GetSnapshot(void* destination) const noexcept {
     // v21 consumers may provide only the original prefix, so read just the
     // common header before treating the buffer as the current structure.
     std::uint32_t header[2];
@@ -4483,7 +5235,175 @@ void PlayerSession::Worker() noexcept {
         else if (!RecoverVideoDevice() && !RecoverAudioDevice() &&
             state_.load() == FFF3FPState::Playing) PumpPlayback();
     }
+    StopInputPump();
     DoClose(FFF3FPState::Closed);
+}
+
+bool PlayerSession::ThreadedInputEnabled() const noexcept {
+    if (format_ == nullptr || staticImage_ || disc_) return false;
+    wchar_t value[8] = {};
+    const auto length = GetEnvironmentVariableW(L"FFF_IO_THREAD", value, 8);
+    // The switch is an explicit kill switch; absent or any value other than a
+    // leading '0' keeps the input thread enabled.
+    if (length > 0 && value[0] == L'0') return false;
+    // P0: HTTP/HLS/DASH are now safe to move off the session worker because
+    // child opens are routed through SharedFileInput's abortable nested AVIO.
+    // FFF_IO_NETTHREAD=0 keeps the pre-P0 direct path for a single-session
+    // compatibility fallback; it is not a correctness requirement.
+    wchar_t networkValue[8] = {};
+    const auto networkLength = GetEnvironmentVariableW(L"FFF_IO_NETTHREAD", networkValue, 8);
+    if (networkLength > 0 && networkValue[0] == L'0') return false;
+    // The DASH demuxer owns a tree of child AVIO contexts and retries child reads
+    // after AVERROR_EXIT; moving it off the worker makes StopInputPump wait for a
+    // retry loop that cannot be cancelled from outside. Keep DASH on the direct
+    // path until its child-open loop has an explicit cancellation contract.
+    if (format_->iformat != nullptr && format_->iformat->name != nullptr &&
+        std::string_view(format_->iformat->name).find("dash") != std::string_view::npos)
+        return false;
+    return true;
+}
+
+bool PlayerSession::StartInputPump() noexcept {
+    if (inputPump_) {
+        // A pump that reached EOF has already banked everything it read. Starting
+        // a fresh pump here would destroy that queue and re-read from the demuxer's
+        // current (EOF) position, which is exactly the post-cache-seek jump: the
+        // replay lands at the target, then playback skips from the cached tail
+        // straight to the end of the file. Keep the retired pump until its queue
+        // has been drained; a real seek stops and replaces it explicitly.
+        if (inputPump_->Running() || inputPump_->EndOfStream() ||
+            inputPump_->QueuedPackets() > 0)
+            return true;
+    }
+    if (!ThreadedInputEnabled()) return false;
+    if (formatIo_) formatIo_->ClearAbort();
+    SharedFileInput::ClearNestedAbortIo(this);
+    networkSegmented_ = false;
+    if (format_ != nullptr && format_->iformat != nullptr && format_->iformat->name != nullptr) {
+        const std::string_view name(format_->iformat->name);
+        networkSegmented_ = name.find("hls") != std::string_view::npos ||
+            name.find("dash") != std::string_view::npos;
+    }
+    RefreshVbrBudget(true);
+    try { inputPump_ = std::make_unique<FFFPlayer::Io::InputPacketPump>(); }
+    catch (...) { inputPump_.reset(); return false; }
+    const auto queueBytes = vbrBudget_.packetForwardBytes != 0
+        ? static_cast<std::size_t>(vbrBudget_.packetForwardBytes)
+        : 12ull * 1024ull * 1024ull;
+    if (!inputPump_->Start(format_, queueBytes,
+            [this] { return ProbeInterrupt(this); },
+            networkInput_ || (formatIo_ && formatIo_->IsHttp()))) {
+        inputPump_.reset();
+        return false;
+    }
+    if (packetCache_.Generation() != snapshot_.timelineGeneration)
+        packetCache_.Reset(snapshot_.timelineGeneration);
+    packetCache_.SetCapacity(vbrBudget_.packetCacheBytes);
+    inputPumpFaultReported_ = false;
+    return true;
+}
+
+void PlayerSession::RefreshVbrBudget(const bool force) noexcept {
+    const auto now = GetTickCount64();
+    if (!force && now < nextVbrUpdateTickMs_) return;
+    nextVbrUpdateTickMs_ = now + 1000;
+    FFFPlayer::Io::VbrInputs in{};
+    if (format_ != nullptr) {
+        in.declaredAverageBps = format_->bit_rate > 0
+            ? static_cast<std::uint64_t>(format_->bit_rate) : 0;
+        in.declaredPeakBps = in.declaredAverageBps;
+        for (unsigned i = 0; i < format_->nb_streams; ++i) {
+            const auto* stream = format_->streams[i];
+            if (stream == nullptr || stream->codecpar == nullptr) continue;
+            const auto bps = stream->codecpar->bit_rate > 0
+                ? static_cast<std::uint64_t>(stream->codecpar->bit_rate) : 0;
+            in.declaredAverageBps = (std::max)(in.declaredAverageBps, bps);
+            in.declaredPeakBps = (std::max)(in.declaredPeakBps, bps);
+        }
+    }
+    if (inputPump_) {
+        in.measuredAverageBps = inputPump_->MeasuredBps();
+        in.measuredP95Bps = inputPump_->PeakBps();
+    }
+    in.goodputBps = formatIo_ ? formatIo_->NetworkGoodputBps() : 0;
+    in.rttMs = formatIo_ ? formatIo_->NetworkRttMs() : 0;
+    in.segmentDurationMs = networkSegmented_ ? 2000u : 0u;
+    in.gopDurationMs = 2000u;
+    in.segmented = networkSegmented_;
+    in.lookAheadMs = static_cast<std::uint32_t>(
+        (std::min)(vbrBudget_.cacheBytes == 0 ? 6000ull : 12000ull, 12000ull));
+    auto next = FFFPlayer::Io::ComputeVbrBudget(in);
+    if (routeLease_.Active() && next.routeBytes != vbrBudget_.routeBytes &&
+        !routeLease_.Resize(next.routeBytes)) {
+        // The route pool cannot hold this stream at its measured peak. Keep the
+        // old lease and expose the shortfall; never clamp the formula to a
+        // number that would look safe but under-buffer the stream.
+        next.routeBudgetInsufficient = true;
+        next.routeBytes = routeLease_.Bytes();
+    }
+    const bool changed = next.routeBytes != vbrBudget_.routeBytes ||
+        next.packetForwardBytes != vbrBudget_.packetForwardBytes ||
+        next.packetCacheBytes != vbrBudget_.packetCacheBytes;
+    vbrBudget_ = next;
+    if (inputPump_) {
+        inputPump_->SetMaxBytes(static_cast<std::size_t>(vbrBudget_.packetForwardBytes));
+        packetCache_.SetCapacity(vbrBudget_.packetCacheBytes);
+    }
+    if ((changed || force || vbrBudget_.levelViolation || vbrBudget_.manifestMismatch) &&
+        GetEnvironmentVariableW(L"FFF_BUDGET_TRACE", nullptr, 0)) {
+        std::fwprintf(stderr,
+            L"[budget] vbr declared=%llu peak=%llu measuredAvg=%llu measuredP95=%llu "
+            L"admit=%llu steady=%llu burst=%llu cache=%llu pump=%llu pktCache=%llu route=%llu "
+            L"parallel=%u mismatch=%d level=%d insufficient=%d rtt=%u goodput=%llu\n",
+            static_cast<unsigned long long>(in.declaredAverageBps),
+            static_cast<unsigned long long>(in.declaredPeakBps),
+            static_cast<unsigned long long>(in.measuredAverageBps),
+            static_cast<unsigned long long>(in.measuredP95Bps),
+            static_cast<unsigned long long>(vbrBudget_.admissionPeakBps),
+            static_cast<unsigned long long>(vbrBudget_.steadyPeakBps),
+            static_cast<unsigned long long>(vbrBudget_.burstBytes),
+            static_cast<unsigned long long>(vbrBudget_.cacheBytes),
+            static_cast<unsigned long long>(vbrBudget_.packetForwardBytes),
+            static_cast<unsigned long long>(vbrBudget_.packetCacheBytes),
+            static_cast<unsigned long long>(vbrBudget_.routeBytes),
+            vbrBudget_.requiredParallel,
+            vbrBudget_.manifestMismatch ? 1 : 0,
+            vbrBudget_.levelViolation ? 1 : 0,
+            vbrBudget_.routeBudgetInsufficient ? 1 : 0,
+            in.rttMs,
+            static_cast<unsigned long long>(in.goodputBps));
+    }
+}
+
+void PlayerSession::StopInputPump() noexcept {
+    // Abort the custom HTTP reader first: WinHTTP's blocking read does not
+    // observe the AVIO interrupt callback until it returns, while closing the
+    // request unblocks it immediately. The interrupt callback remains the
+    // fallback for local/file AVIO. This must run even when the pump was already
+    // stopped by a seek: the retained formatIo_ reader can still have an
+    // in-flight blocked read that only a later teardown would otherwise cancel.
+    if (formatIo_) formatIo_->Abort();
+    SharedFileInput::AbortNestedIo(this);
+    if (!inputPump_) return;
+    inputPump_->Stop();
+    inputPump_.reset();
+}
+
+bool PlayerSession::PopInputPumpPacket(AVPacket* packet, int& readResult) noexcept {
+    if (!inputPump_) return false;
+    // Drain the queue even after the reader has reached EOF: the last packets
+    // must reach the decoder before the session publishes its end boundary.
+    if (inputPump_->TryPop(*packet)) {
+        readResult = 0;
+        return true;
+    }
+    if (inputPump_->EndOfStream()) {
+        readResult = inputPump_->ErrorCode() != 0 ? inputPump_->ErrorCode() : AVERROR_EOF;
+        return true;
+    }
+    if (!inputPump_->Running()) return false;
+    readResult = AVERROR(EAGAIN);
+    return true;
 }
 
 FFFResult PlayerSession::OpenFormat(const std::string& path, AVFormatContext** output,
@@ -4522,9 +5442,23 @@ FFFResult PlayerSession::OpenFormat(const std::string& path, AVFormatContext** o
             return FFFResult::Success;
         }
     }
+    // P0-2: one manifest fetch feeds both the top-level HLS open and FFmpeg's
+    // immediate nested playlist reload. The reload was a third serial RTT on a
+    // high-latency link (manifest -> first segment -> reload). Best effort:
+    // a failed prefetch falls back to the ordinary streaming open.
+    if (networkInput_ && IsHlsManifestUrl(path)) {
+        std::string prefetchError;
+        SharedFileInput::PrefetchHttpManifest(path.c_str(), prefetchError,
+            !ioOptionsConfigured_ || ioOptions_.allowReconnect);
+    }
     const auto openResult = OpenLocalDemuxer(path, output, io, error, false, mergedExtents, avifInfo);
     if (openResult != FFFResult::Success) return openResult;
     const auto result = avformat_find_stream_info(*output, nullptr);
+    if (GetEnvironmentVariableW(L"FFF_OPEN_TRACE", nullptr, 0))
+        std::fprintf(stderr, "[open] find_stream_info result=%d pos=%lld probesize=%lld max_analyze=%lld\n",
+            result, static_cast<long long>(avio_tell((*output)->pb)),
+            static_cast<long long>((*output)->probesize),
+            static_cast<long long>((*output)->max_analyze_duration));
     if (result < 0) { CloseFormat(output, io); error = "Could not read media streams: " + FfmpegError(result); return FFFResult::FfmpegFailure; }
     if (rawFallback && (IsStaticImageDemuxer((*output)->iformat) || HasOnlyStillImageStreams(*output))) {
         CloseFormat(output, io);
@@ -4540,9 +5474,190 @@ FFFResult PlayerSession::OpenLocalDemuxer(const std::string& path, AVFormatConte
     std::unique_ptr<SharedFileInput>& io, std::string& error, bool trial,
     std::int32_t* mergedExtents, AvifItemInfo* avifInfo) noexcept {
     const AVIOInterruptCB inputInterrupt{&PlayerSession::ProbeInterrupt, this};
+    // P0: make every child open of a virtual demuxer use the same abortable
+    // source. `opaque` is inherited by FFmpeg's nested AVFormatContexts, so a
+    // segment blocked in WinHTTP can be aborted by StopInputPump immediately.
+    const auto installNestedIo = [this](AVFormatContext* context) noexcept {
+        if (context == nullptr) return;
+        context->opaque = this;
+        context->io_open = &PlayerSession::NestedIoOpen;
+        context->io_close2 = &PlayerSession::NestedIoClose;
+    };
+
     if (ProbeInterrupt(this)) {
         error = "Media input open was cancelled or its deadline expired.";
         return FFFResult::NativeFailure;
+    }
+    // P5 realtime adapters: RTSP/RTP, RTMP and FTP are FFmpeg protocol inputs,
+    // not byte-range sources. Keeping them on the native demuxer path avoids
+    // pretending a live socket has a seekable byte window. RTSP is forced to
+    // TCP interleaving first; UDP remains available only if the server rejects
+    // it and the caller explicitly permits degradation. No custom AVIO is
+    // installed, so formatIo_ stays null and seek/reopen paths must not assume
+    // byte access.
+    if (IsRealtimeMediaUrlUtf8(path)) {
+        auto* context = avformat_alloc_context();
+        if (context == nullptr) {
+            error = "Could not allocate the realtime demuxer context.";
+            return FFFResult::NativeFailure;
+        }
+        context->interrupt_callback = inputInterrupt;
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "protocol_whitelist",
+            "rtsp,rtsps,rtp,srtp,rtmp,rtmps,ftp,ftps,tcp,tls,udp,http,https", 0);
+        av_dict_set(&options, "stimeout", "15000000", 0);
+        // RTSP starts on TCP interleaving. A server that rejects TCP can still
+        // be reached over UDP, but only when the caller marked the session as
+        // degradation-tolerant; the fallback is explicit, never silent.
+        const bool rtspUrl = path.rfind("rtsp://", 0) == 0 ||
+            path.rfind("rtsps://", 0) == 0;
+        const auto openRealtime = [&](const char* transport, AVFormatContext*& out,
+            std::string& openError) -> int {
+            av_dict_set(&options, "rtsp_transport", transport, 0);
+            auto* candidate = avformat_alloc_context();
+            if (candidate == nullptr) {
+                openError = "Could not allocate the realtime demuxer context.";
+                return AVERROR(ENOMEM);
+            }
+            candidate->interrupt_callback = inputInterrupt;
+            const auto openResult = avformat_open_input(&candidate, path.c_str(),
+                nullptr, &options);
+            if (openResult < 0) {
+                if (candidate != nullptr) avformat_free_context(candidate);
+                openError = FfmpegError(openResult);
+                return openResult;
+            }
+            out = candidate;
+            return 0;
+        };
+        std::string openError;
+        int result = openRealtime("tcp", context, openError);
+        bool usedUdp = false;
+        if (result < 0 && rtspUrl && ioOptions_.allowRealtimeUdpFallback) {
+            context = nullptr;
+            result = openRealtime("udp", context, openError);
+            usedUdp = result == 0;
+        }
+        av_dict_free(&options);
+        if (result < 0) {
+            if (context != nullptr) avformat_free_context(context);
+            *output = nullptr;
+            io.reset();
+            error = std::move(openError);
+            if (!trial) error.insert(0, "Could not open realtime media: ");
+            return FFFResult::FfmpegFailure;
+        }
+        realtimeUdp_ = usedUdp;
+        if (usedUdp) {
+            Emit(FFF3FPEvent::OperationCompleted,
+                "{\"operation\":\"realtime-udp-fallback\",\"transport\":\"udp\"}");
+        }
+        *output = context;
+        io.reset();
+        const auto* demuxer = context->iformat;
+        const std::string_view demuxerName = demuxer != nullptr && demuxer->name != nullptr
+            ? demuxer->name : "";
+        if (demuxer == nullptr || demuxerName.find("hls") != std::string_view::npos ||
+            demuxerName.find("dash") != std::string_view::npos) {
+            CloseFormat(output, io);
+            error = "Virtual-device demuxers are disabled for realtime URLs.";
+            return FFFResult::NotSupported;
+        }
+        if (!ApplyLoopingOptions(*output, demuxerName)) {
+            CloseFormat(output, io);
+            error = "The realtime demuxer could not be configured.";
+            return FFFResult::FfmpegFailure;
+        }
+        return FFFResult::Success;
+    }
+    if (IsDashManifestUrl(path)) {
+        // P4: the FFmpeg dash demuxer owns its manifest AVIO, so a custom pb
+        // cannot feed it. Keep the same admission and timeout contract but let
+        // the native protocol open the MPD and its child segments.
+        auto* context = avformat_alloc_context();
+        if (context == nullptr) {
+            error = "Could not allocate the DASH demuxer context.";
+            return FFFResult::NativeFailure;
+        }
+        context->interrupt_callback = inputInterrupt;
+        AVDictionary* options = nullptr;
+        // A local .mpd may only reference local child files; only an HTTP MPD
+        // gets the network protocols. This keeps OpenLocal's policy intact.
+        const bool remoteDash = IsHttpMediaUrl(FromUtf8(path.c_str()));
+        av_dict_set(&options, "protocol_whitelist",
+            remoteDash ? "file,crypto,data,http,https,tcp,tls" : "file,crypto,data", 0);
+        av_dict_set(&options, "protocol_blacklist",
+            remoteDash ? "udp,rtp,rtsp,srt,rist,ftp,ssh"
+                       : "http,https,tcp,tls,udp,rtp,rtsp,srt,rist,ftp,ssh", 0);
+        // DASH stays on FFmpeg's native child-open path. Its demuxer retries child
+        // reads after AVERROR_EXIT, so a custom io_open can turn a stop request into
+        // a retry loop; the session keeps DASH on the direct input path instead.
+        const auto result = avformat_open_input(&context, path.c_str(), nullptr, &options);
+        av_dict_free(&options);
+        if (result < 0) {
+            if (context != nullptr) avformat_free_context(context);
+            *output = nullptr;
+            io.reset();
+            error = FfmpegError(result);
+            if (!trial) error.insert(0, "Could not open DASH media: ");
+            return FFFResult::FfmpegFailure;
+        }
+        *output = context;
+        io.reset();
+        const auto* demuxer = context->iformat;
+        const std::string_view demuxerName = demuxer != nullptr && demuxer->name != nullptr
+            ? demuxer->name : "";
+        if (demuxer == nullptr || demuxerName.find("dash") == std::string_view::npos) {
+            CloseFormat(output, io);
+            error = "The DASH URL was not recognized as a DASH manifest.";
+            return FFFResult::NotSupported;
+        }
+        if (!ApplyLoopingOptions(*output, demuxerName)) {
+            CloseFormat(output, io);
+            error = "The DASH demuxer could not be configured.";
+            return FFFResult::FfmpegFailure;
+        }
+        return FFFResult::Success;
+    }
+    if (IsHttpMediaUrl(FromUtf8(path.c_str())) && !IoV2Enabled()) {
+        // P1 fallback: FFF_IO_V2=0 restores FFmpeg's native HTTP protocol,
+        // including native HLS/DASH child opens. No custom AVIO is installed.
+        auto* context = avformat_alloc_context();
+        if (context == nullptr) {
+            error = "Could not allocate the native HTTP demuxer context.";
+            return FFFResult::NativeFailure;
+        }
+        context->interrupt_callback = inputInterrupt;
+        AVDictionary* options = nullptr;
+        av_dict_set(&options, "protocol_whitelist",
+            "file,crypto,data,http,https,tcp,tls", 0);
+        av_dict_set(&options, "protocol_blacklist",
+            "udp,rtp,rtsp,srt,rist,ftp,ssh", 0);
+        const auto result = avformat_open_input(&context, path.c_str(), nullptr, &options);
+        av_dict_free(&options);
+        if (result < 0) {
+            if (context != nullptr) avformat_free_context(context);
+            *output = nullptr;
+            io.reset();
+            error = FfmpegError(result);
+            if (!trial) error.insert(0, "Could not open native HTTP media: ");
+            return FFFResult::FfmpegFailure;
+        }        *output = context;
+        io.reset();
+        const auto* demuxer = context->iformat;
+        const std::string_view demuxerName = demuxer != nullptr && demuxer->name != nullptr
+            ? demuxer->name : "";
+        if (demuxer == nullptr) {
+            CloseFormat(output, io);
+            error = "The native HTTP media demuxer was not recognized.";
+            return FFFResult::NotSupported;
+        }
+        if (!ApplyLoopingOptions(*output, demuxerName)) {
+            CloseFormat(output, io);
+            error = "The native HTTP demuxer could not be configured.";
+            return FFFResult::FfmpegFailure;
+        }
+        return FFFResult::Success;
     }
     // A layered ("progressive") AVIF stores its primary item as several extents,
     // and the mov demuxer refuses those before any decoder runs. Repairing the box
@@ -4579,8 +5694,12 @@ FFFResult PlayerSession::OpenLocalDemuxer(const std::string& path, AVFormatConte
         *mergedExtents = repaired ? repairedExtents : 0;
     io = repaired ? SharedFileInput::OpenMemory(repairedBytes.data(), repairedBytes.size(), error)
                   : SharedFileInput::Open(path.c_str(), error, inputDeadlineTick_.load(),
-                      trial, &inputInterrupt);
+                      trial, &inputInterrupt,
+                      !ioOptionsConfigured_ || ioOptions_.allowReconnect);
     if (io == nullptr) return FFFResult::NativeFailure;
+    if (ioOptionsConfigured_) {
+        io->SetHttpTimeouts(ioOptions_.readIdleTimeoutMs, ioOptions_.seekDeadlineMs);
+    }
     auto* context = avformat_alloc_context();
     if (context == nullptr) {
         io.reset();
@@ -4604,9 +5723,53 @@ FFFResult PlayerSession::OpenLocalDemuxer(const std::string& path, AVFormatConte
         context->max_analyze_duration = 2 * 1000 * 1000;
     }
     AVDictionary* options = nullptr;
-    av_dict_set(&options, "protocol_whitelist", "file,crypto,data", 0);
-    av_dict_set(&options, "protocol_blacklist", "http,https,tcp,tls,udp,rtp,rtsp,srt,rist,ftp,ssh", 0);
+    const bool httpInput = io->IsHttp();
+    if (httpInput) {
+        av_dict_set(&options, "protocol_whitelist",
+            "file,crypto,data,http,https,tcp,tls", 0);
+        av_dict_set(&options, "protocol_blacklist",
+            "udp,rtp,rtsp,srt,rist,ftp,ssh", 0);
+        if (!trial) installNestedIo(context);
+        // Diagnostic/prototype cap for HTTP open. Default 0 keeps the demuxer's
+        // normal probe window; a positive value lets the keyframe-preview work
+        // measure how much startup traffic is analysis rather than media.
+        wchar_t probeEnv[32] = {};
+        const auto probeEnvLength = GetEnvironmentVariableW(
+            L"FFF_HTTP_PROBE_BYTES", probeEnv, static_cast<DWORD>(std::size(probeEnv)));
+        if (probeEnvLength > 0) {
+            const auto probeBytes = wcstoull(probeEnv, nullptr, 10);
+            if (probeBytes > 0) {
+                context->probesize = static_cast<int64_t>(std::min<unsigned long long>(
+                    probeBytes, 64ull * 1024ull * 1024ull));
+                context->max_analyze_duration = 500000;
+            }
+        }
+        // HLS passes the parent's probe window down to the child segment
+        // (FFmpeg hls.c: child probesize = parent probesize or 4 KiB). The
+        // default 5 MiB therefore downloaded most of a 2 s 4K segment just to
+        // learn its codec. 1 MiB covers the TS/PMT/SPS/PPS prefix and 0.5 s
+        // bounds the startup analysis; the demuxer still reads as many child
+        // packets as it needs for stream parameters.
+        if (IsHlsManifestUrl(path)) {
+            context->probesize = 1 * 1024 * 1024;
+            context->max_analyze_duration = 500000;
+        }
+    } else {
+        av_dict_set(&options, "protocol_whitelist", "file,crypto,data", 0);
+        av_dict_set(&options, "protocol_blacklist",
+            "http,https,tcp,tls,udp,rtp,rtsp,srt,rist,ftp,ssh", 0);
+    }
+    if (GetEnvironmentVariableW(L"FFF_OPEN_TRACE", nullptr, 0))
+        std::fprintf(stderr, "[open] avformat_open_input begin pos=%lld probesize=%lld format_probesize=%d trial=%d\n",
+            static_cast<long long>(avio_tell(context->pb)),
+            static_cast<long long>(context->probesize),
+            context->format_probesize, trial ? 1 : 0);
     const auto result = avformat_open_input(output, path.c_str(), nullptr, &options);
+    if (GetEnvironmentVariableW(L"FFF_OPEN_TRACE", nullptr, 0))
+        std::fprintf(stderr, "[open] avformat_open_input result=%d pos=%lld probesize=%lld trial=%d\n",
+            result, *output != nullptr ? static_cast<long long>(avio_tell((*output)->pb)) : -1,
+            *output != nullptr ? static_cast<long long>((*output)->probesize) : -1,
+            trial ? 1 : 0);
     av_dict_free(&options);
     if (result < 0) {
         if (*output != nullptr) avformat_free_context(*output);
@@ -4617,11 +5780,37 @@ FFFResult PlayerSession::OpenLocalDemuxer(const std::string& path, AVFormatConte
         return FFFResult::FfmpegFailure;
     }
     const auto* demuxer = (*output)->iformat;
+    // avformat_open_input initializes/replaces the analyze fields, so the
+    // pre-open assignment above is not enough: set them again on the live
+    // context before the caller runs avformat_find_stream_info.
+    if (httpInput && IsHlsManifestUrl(path)) {
+        (*output)->probesize = 1 * 1024 * 1024;
+        (*output)->max_analyze_duration = 500000;
+    }
+    if (httpInput) {
+        wchar_t probeEnv[32] = {};
+        const auto probeEnvLength = GetEnvironmentVariableW(
+            L"FFF_HTTP_PROBE_BYTES", probeEnv, static_cast<DWORD>(std::size(probeEnv)));
+        if (probeEnvLength > 0) {
+            const auto probeBytes = wcstoull(probeEnv, nullptr, 10);
+            if (probeBytes > 0) {
+                (*output)->probesize = static_cast<int64_t>(std::min<unsigned long long>(
+                    probeBytes, 64ull * 1024ull * 1024ull));
+                (*output)->max_analyze_duration = 500000;
+            }
+        }
+    }
     const std::string_view demuxerName = demuxer != nullptr && demuxer->name != nullptr ? demuxer->name : "";
-    if (demuxer == nullptr || demuxerName.find("hls") != std::string_view::npos ||
-        demuxerName.find("dash") != std::string_view::npos) {
+    // HTTP media can itself be an HLS/DASH manifest. FFmpeg's virtual demuxers
+    // read the manifest through the custom AVIO above and open child segment
+    // URLs through the protocol whitelist; the local-only path must keep them
+    // rejected so a local .m3u8 cannot silently fetch network content.
+    const bool virtualDemuxer = demuxerName.find("hls") != std::string_view::npos ||
+        demuxerName.find("dash") != std::string_view::npos;
+    if (demuxer == nullptr || (virtualDemuxer && !httpInput)) {
         CloseFormat(output, io);
-        error = "Network and virtual-device demuxers are disabled.";
+        error = httpInput ? "The HTTP media demuxer was not recognized."
+                          : "Network and virtual-device demuxers are disabled.";
         return FFFResult::NotSupported;
     }
     if (!trial && demuxerName.find("matroska") != std::string_view::npos &&
@@ -4632,6 +5821,8 @@ FFFResult PlayerSession::OpenLocalDemuxer(const std::string& path, AVFormatConte
         error = "The image demuxer could not be configured.";
         return FFFResult::FfmpegFailure;
     }
+    seekSupported_.store(!(io && io->IsHttp() && !io->HttpSeekable()),
+        std::memory_order_release);
     return FFFResult::Success;
 }
 
@@ -4649,6 +5840,11 @@ void PlayerSession::CloseFormat(AVFormatContext** format,
             avformat_close_input(format);
         }
     }
+    // A DASH demuxer has no top-level AVIO (formatIo_ is null), but its child
+    // segment opens are registered in the nested table. Clear those before a
+    // reopen so the new demuxer cannot inherit the old abort latch. Formats that
+    // own a top-level SharedFileInput keep their nested entries until DoClose.
+    if (io == nullptr) SharedFileInput::CloseAllNestedIo(this);
     io.reset();
 }
 
@@ -4656,10 +5852,48 @@ int PlayerSession::ProbeInterrupt(void* opaque) noexcept {
     const auto* self = static_cast<const PlayerSession*>(opaque);
     if (self == nullptr) return 0;
     const auto deadline = self->inputDeadlineTick_.load(std::memory_order_acquire);
-    return self->terminate_.load(std::memory_order_acquire) ||
+    const bool interrupted = self->terminate_.load(std::memory_order_acquire) ||
         self->inputCancelGeneration_.load(std::memory_order_acquire) !=
             self->activeInputGeneration_.load(std::memory_order_acquire) ||
-        (deadline != 0 && GetTickCount64() >= deadline) ? 1 : 0;
+        (deadline != 0 && GetTickCount64() >= deadline);
+    if (interrupted && GetEnvironmentVariableW(L"FFF_HTTP_TRACE", nullptr, 0))
+        std::fwprintf(stderr, L"[http] interrupt terminate=%d cancel=%llu active=%llu deadline=%llu now=%llu\n",
+            self->terminate_.load(std::memory_order_acquire) ? 1 : 0,
+            static_cast<unsigned long long>(self->inputCancelGeneration_.load(std::memory_order_acquire)),
+            static_cast<unsigned long long>(self->activeInputGeneration_.load(std::memory_order_acquire)),
+            static_cast<unsigned long long>(deadline),
+            static_cast<unsigned long long>(GetTickCount64()));
+    return interrupted ? 1 : 0;
+}
+
+int PlayerSession::NestedIoOpen(AVFormatContext* format, AVIOContext** context,
+    const char* url, int flags, AVDictionary** options) noexcept {
+    (void)options;
+    if (context == nullptr) return AVERROR(EINVAL);
+    *context = nullptr;
+    if (format == nullptr || format->opaque == nullptr || url == nullptr) return AVERROR(EINVAL);
+    if ((flags & AVIO_FLAG_WRITE) != 0) return AVERROR(EINVAL);
+    auto* self = static_cast<PlayerSession*>(format->opaque);
+    std::string error;
+    auto* nested = SharedFileInput::OpenNestedIo(self, url, format->interrupt_callback, error,
+        !self->ioOptionsConfigured_ || self->ioOptions_.allowReconnect);
+    if (nested == nullptr) {
+        if (GetEnvironmentVariableW(L"FFF_IO_TRACE", nullptr, 0))
+            std::fprintf(stderr, "[nested-io] open failed url=%s error=%s\n",
+                url, error.c_str());
+        return AVERROR(ENOENT);
+    }
+    *context = nested;
+    if (GetEnvironmentVariableW(L"FFF_IO_TRACE", nullptr, 0))
+        std::fprintf(stderr, "[nested-io] open url=%s pb=%p\n", url,
+            static_cast<void*>(nested));
+    return 0;
+}
+
+int PlayerSession::NestedIoClose(AVFormatContext* format, AVIOContext* context) noexcept {
+    (void)format;
+    SharedFileInput::CloseNestedIo(context);
+    return 0;
 }
 
 // Reads how many clockwise quarter turns the source asks to be displayed with.
@@ -4825,7 +6059,10 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         // MinimumPoolLookAheadFrames frames plus one frame of accounting slack;
         // smaller-frame classes still open at the floor rung.
         if (bytesPerFrame > 0) {
-            const auto floorBytes = (MinimumPoolLookAheadFrames + 1) * bytesPerFrame;
+            const auto minimumFloor = (LowMemoryPoolEnabled()
+                ? LowMemoryPoolFrames() : (MinimumPoolLookAheadFrames + 1)) * bytesPerFrame;
+            const auto dynamicFloor = static_cast<std::size_t>(VideoLookAheadFrames()) * bytesPerFrame;
+            const auto floorBytes = (std::max)(minimumFloor, dynamicFloor);
             std::size_t opening = 0;
             while (opening + 1 < SoftwarePoolRungCount &&
                    SoftwarePoolBudgets[opening] < floorBytes)
@@ -4911,8 +6148,46 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         // flight, without the large fixed surplus. A decoder that needs more will still
         // request it: extra_hw_frames is a request on top of the codec's own DPB, and
         // FFmpeg raises it if the DPB requirement exceeds what was asked for.
-        constexpr int ExtraHardwareFrames = 3;
-        context->extra_hw_frames = std::max(context->extra_hw_frames, ExtraHardwareFrames);
+        //
+        // On the tested H.264 4K30 and HEVC 4K10 streams the DPB alone is already
+        // 20 surfaces while the presentation queue is capped at 2-4. A single
+        // surplus surface used to buy nothing; the decoder still needs one
+        // surface for the copy in flight and one for the next receive, and 10-bit
+        // HEVC additionally benefits from a deeper reorder window. The policy
+        // below is deliberately small: 1 for 4K H.264, 2 for 4K HEVC 8-bit and
+        // 8K, 3 for 4K HEVC 10-bit, still keeping the old three-frame cushion for
+        // smaller frames. FFF3FP_HWDEC_EXTRA_FRAMES overrides it for A/B runs.
+        const bool testedLargeSurface =
+            (context->width >= 3840 || context->height >= 2160) &&
+            (context->codec_id == AV_CODEC_ID_H264 || context->codec_id == AV_CODEC_ID_HEVC);
+        const bool eightKSurface = context->width >= 7680 || context->height >= 4320;
+        int extraHwFrames = 3;
+        if (testedLargeSurface) {
+            if (context->codec_id == AV_CODEC_ID_HEVC) {
+                const auto sourceDepth = std::max(
+                    static_cast<int>(stream->codecpar->bits_per_raw_sample),
+                    PixelFormatBitDepth(static_cast<AVPixelFormat>(stream->codecpar->format)));
+                extraHwFrames = eightKSurface ? 2 : (sourceDepth > 8 ? 3 : 2);
+            } else {
+                extraHwFrames = 1;
+            }
+        }
+        wchar_t extraEnv[16]{};
+        const auto extraLength = GetEnvironmentVariableW(L"FFF3FP_HWDEC_EXTRA_FRAMES", extraEnv, 16);
+        if (extraLength > 0 && extraLength < 16) {
+            extraHwFrames = std::clamp(_wtoi(extraEnv), 0, 8);
+        }
+        context->extra_hw_frames = std::max(context->extra_hw_frames, extraHwFrames);
+        // The auxiliary track is a SECOND hardware decoder in the same session, and
+        // its frames are parked in the pairing queue instead of being presented: every
+        // queued frame pins one surface for as long as it waits for its base partner.
+        // Ask for a pool that covers the queue plus the pair in flight, otherwise a
+        // full queue is what stalls avcodec_receive_frame. A 1080p P010 surface is
+        // ~3 MB, so this is a few tens of MB of VRAM traded for removing the software
+        // decode of the layer entirely.
+        if (video && auxStream_ >= 0 && index == auxStream_)
+            context->extra_hw_frames = std::max(context->extra_hw_frames,
+                static_cast<int>(MaximumAuxiliaryHardwareQueuedFrames) + 2);
         AVBufferRef* hardwareDevice = nullptr;
         // One creation path for every backend, so the host's manual adapter or the
         // ordered fallback reaches D3D11VA and CUDA alike. adapter < 0 keeps the
@@ -4995,7 +6270,9 @@ FFFResult PlayerSession::OpenHardwareVideoDecoder(AVFormatContext* owner, const 
     // discovered later during playback costs DoSeek + ClearVideoQueue +
     // RebuildMediaInfo; discovered here it costs one avio seek back to where the
     // reader already was.
-    // Use the renderer's own decoder first. D3D11 sessions keep the legacy
+    // Use the renderer's own decoder first only when a D3D12 session needs its
+    // adapter for D3D12VA and the RTX video processor. With the features off, the
+    // host's manual decode-GPU choice still leads. D3D11 sessions keep the legacy
     // D3D11VA/CUDA order, and stills retain their software normalization path.
     const AVHWDeviceType Backends[] = {
         AV_HWDEVICE_TYPE_D3D12VA, AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_CUDA,
@@ -5011,77 +6288,130 @@ FFFResult PlayerSession::OpenHardwareVideoDecoder(AVFormatContext* owner, const 
     std::size_t decoderOpenFailures = 0;
     std::size_t trialRefusals = 0;
     const auto multiAdapter = MultiAdapterDecodeFallbackEnabled();
+    // This is an open-time decision. The host must register saved VSR/HDR
+    // preferences on the fresh session before Open; replaying them from the
+    // media-opened event is too late because the decoder backend is already fixed.
+    const auto featureRequested =
+        videoRenderer_.RequestedVideoSuperResolution() != FFF3FPVideoSuperResolution::Off ||
+        videoRenderer_.RequestedVideoAutoHdr() != FFF3FPVideoAutoHdr::Off;
+    const auto preferRendererAdapter =
+        videoRenderer_.WantsD3D12() && !staticImage_ && featureRequested;
     const auto adapterPlan = BuildDecodeAdapterPlan(decodeAdapterIndex_, videoRenderer_,
-        multiAdapter);
+        multiAdapter, preferRendererAdapter);
+    // Adapter-major is right for the legacy paths, but not when D3D12VA owns the
+    // renderer adapter: in that case the renderer gets the D3D12VA attempt, then the
+    // manual GPU gets its D3D11VA/CUDA attempt, then the renderer's non-D3D12VA
+    // backends. This preserves the manual choice as the first fallback instead of
+    // letting the default CUDA device on -1 preempt it.
+    struct DecodeAttempt {
+        std::int32_t adapter;
+        std::size_t backendIndex;
+    };
+    std::array<DecodeAttempt, DecodeAdapterPlan::Capacity * 3> attempts{};
+    std::size_t attemptCount = 0;
+    const auto addAttempt = [&](const std::int32_t adapter,
+        const std::size_t backendIndex) noexcept {
+        if (attemptCount < attempts.size()) attempts[attemptCount++] = { adapter, backendIndex };
+    };
+    const auto addAdapter = [&](const std::int32_t adapter,
+        const std::size_t fromBackend) noexcept {
+        for (std::size_t backendIndex = fromBackend; backendIndex < backendCount; ++backendIndex)
+            addAttempt(adapter, backendIndex);
+    };
+    if (preferRendererAdapter) {
+        if (firstBackend == 0) addAttempt(-1, 0);
+        if (adapterPlan.manualIndex >= 0 &&
+            adapterPlan.manualIndex != adapterPlan.rendererIndex)
+            addAdapter(adapterPlan.manualIndex, 1);
+        addAdapter(-1, 1);
+        for (std::size_t position = 0; position < adapterPlan.count; ++position) {
+            const auto adapter = adapterPlan.indices[position];
+            if (adapter == -1 || adapter == adapterPlan.manualIndex ||
+                adapter == adapterPlan.rendererIndex) continue;
+            addAdapter(adapter, 1);
+        }
+    } else {
+        for (std::size_t position = 0; position < adapterPlan.count; ++position)
+            addAdapter(adapterPlan.indices[position], firstBackend);
+    }
     // The playback GPU leads: same-device DXVA surfaces avoid the CPU round
     // trip. Only after every backend and codec there has refused the stream do the
     // remaining hardware adapters get their turn, and only after all of them fail
     // does the caller fall back to the software decoder.
-    for (std::size_t adapterPosition = 0; adapterPosition < adapterPlan.count; ++adapterPosition) {
-        const auto adapter = adapterPlan.indices[adapterPosition];
+    const auto tryBackend = [&](const std::int32_t adapter,
+        const AVHWDeviceType backend) -> bool {
         // QueryD3D11DecodeSupport asks the playback device. On another adapter it
         // would answer for the wrong GPU, so only the trial decode judges those.
         const auto usesPlaybackDevice = adapter < 0 || adapter == adapterPlan.rendererIndex;
-        for (std::size_t backendIndex = firstBackend; backendIndex < backendCount; ++backendIndex) {
-            const auto backend = Backends[backendIndex];
-            if (backend == AV_HWDEVICE_TYPE_D3D12VA && !usesPlaybackDevice) continue;
-            // A backend can expose both a dedicated wrapper and the native FFmpeg
-            // decoder. Try both: profiles accepted by one parser are not always
-            // accepted by the other, notably 4:2:2/4:4:4 and some AV1 streams.
-            for (int dedicatedPass = 0; dedicatedPass < 2; ++dedicatedPass) {
-                void* iterator = nullptr;
-                while (const auto* codec = av_codec_iterate(&iterator)) {
-                    const auto* parameters = owner->streams[index]->codecpar;
-                    if (codec->id != parameters->codec_id || !av_codec_is_decoder(codec) ||
-                        (IsDedicatedCudaDecoder(codec) ? 0 : 1) != dedicatedPass ||
-                        FindHardwareFormat(codec, backend) == AV_PIX_FMT_NONE) continue;
-                    // 2026-10-21: ask the driver before building the decoder. The old path
-                    // trusted the pixel format the codec merely *declares* and only learned
-                    // that the driver disagrees on the first real packet, which costs a
-                    // DoSeek + ClearVideoQueue + RebuildMediaInfo round trip (measured
-                    // -15%..-30% fps on a 4:4:4 source). The question asked here is purely
-                    // "does a decoder configuration exist" -- never "is it fast enough",
-                    // because throughput has no standard API and single-stream decoding is
-                    // assumed to fit.
-                    if (backend == AV_HWDEVICE_TYPE_D3D11VA && usesPlaybackDevice &&
-                        HardwareCapabilityProbeEnabled()) {
-                        const auto* probe = owner->streams[index]->codecpar;
-                        const auto support = videoRenderer_.QueryD3D11DecodeSupport(
-                            static_cast<std::int32_t>(probe->codec_id), probe->profile,
-                            static_cast<std::int32_t>(probe->format), probe->width, probe->height);
-                        if (support == PlayerVideoRenderer::D3D11DecodeSupport::Unsupported) {
-                            lastFailure = "The D3D11 driver exposes no decoder configuration for this stream.";
-                            continue;
-                        }
-                    }
-                    ++hardwareCandidates;
-                    AVCodecContext* candidate = nullptr;
-                    std::int32_t hardwareFormat = AV_PIX_FMT_NONE;
-                    std::string candidateFailure;
-                    if (OpenDecoder(owner, index, true, &candidate, backend, &hardwareFormat,
-                        true, codec, &candidateFailure, adapter) != FFFResult::Success) {
-                        ++decoderOpenFailures;
-                        if (!candidateFailure.empty()) lastFailure = std::move(candidateFailure);
+        if (backend == AV_HWDEVICE_TYPE_D3D12VA && !usesPlaybackDevice) return false;
+        // A backend can expose both a dedicated wrapper and the native FFmpeg
+        // decoder. Try both: profiles accepted by one parser are not always
+        // accepted by the other, notably 4:2:2/4:4:4 and some AV1 streams.
+        for (int dedicatedPass = 0; dedicatedPass < 2; ++dedicatedPass) {
+            void* iterator = nullptr;
+            while (const auto* codec = av_codec_iterate(&iterator)) {
+                const auto* parameters = owner->streams[index]->codecpar;
+                if (codec->id != parameters->codec_id || !av_codec_is_decoder(codec) ||
+                    (IsDedicatedCudaDecoder(codec) ? 0 : 1) != dedicatedPass ||
+                    FindHardwareFormat(codec, backend) == AV_PIX_FMT_NONE) continue;
+                // 2026-10-21: ask the driver before building the decoder. The old path
+                // trusted the pixel format the codec merely *declares* and only learned
+                // that the driver disagrees on the first real packet, which costs a
+                // DoSeek + ClearVideoQueue + RebuildMediaInfo round trip (measured
+                // -15%..-30% fps on a 4:4:4 source). The question asked here is purely
+                // "does a decoder configuration exist" -- never "is it fast enough",
+                // because throughput has no standard API and single-stream decoding is
+                // assumed to fit.
+                if (backend == AV_HWDEVICE_TYPE_D3D11VA && usesPlaybackDevice &&
+                    HardwareCapabilityProbeEnabled()) {
+                    const auto* probe = owner->streams[index]->codecpar;
+                    const auto support = videoRenderer_.QueryD3D11DecodeSupport(
+                        static_cast<std::int32_t>(probe->codec_id), probe->profile,
+                        static_cast<std::int32_t>(probe->format), probe->width, probe->height);
+                    if (support == PlayerVideoRenderer::D3D11DecodeSupport::Unsupported) {
+                        lastFailure = "The D3D11 driver exposes no decoder configuration for this stream.";
                         continue;
                     }
-                    // The gate. This backend has just proved it can open a decoder for
-                    // this codec, which says nothing about whether it can decode this
-                    // stream, so it now has to produce a frame from the stream's own
-                    // first packets before it is accepted.
-                    if (HardwareTrialDecodeEnabled() &&
-                        !HardwareDecoderProducesFrame(owner, index, candidate, &candidateFailure)) {
-                        ++trialRefusals;
-                        if (candidateFailure.empty())
-                            candidateFailure = "The GPU decoder produced no frame from this stream.";
-                        lastFailure = std::move(candidateFailure);
-                        avcodec_free_context(&candidate);
-                        continue;
-                    }
-                    *output = candidate;
-                    return FFFResult::Success;
                 }
+                ++hardwareCandidates;
+                AVCodecContext* candidate = nullptr;
+                std::int32_t hardwareFormat = AV_PIX_FMT_NONE;
+                std::string candidateFailure;
+                if (OpenDecoder(owner, index, true, &candidate, backend, &hardwareFormat,
+                    true, codec, &candidateFailure, adapter) != FFFResult::Success) {
+                    ++decoderOpenFailures;
+                    if (!candidateFailure.empty()) lastFailure = std::move(candidateFailure);
+                    continue;
+                }
+                // The gate. This backend has just proved it can open a decoder for
+                // this codec, which says nothing about whether it can decode this
+                // stream, so it now has to produce a frame from the stream's own
+                // first packets before it is accepted.
+                if (HardwareTrialDecodeEnabledFor(owner->url) &&
+                    !HardwareDecoderProducesFrame(owner, index, candidate, &candidateFailure)) {
+                    ++trialRefusals;
+                    if (candidateFailure.empty())
+                        candidateFailure = "The GPU decoder produced no frame from this stream.";
+                    lastFailure = std::move(candidateFailure);
+                    avcodec_free_context(&candidate);
+                    continue;
+                }
+                *output = candidate;
+                // Record the adapter this decoder really opened on. A negative plan
+                // entry means "use the playback device", so resolve the renderer's
+                // own DXGI index here -- the device exists by the time a decoder
+                // opens, and -1 still degrades to "unknown", never to a wrong card.
+                decodeAdapterActive_.store(
+                    adapter >= 0 ? adapter : videoRenderer_.DeviceAdapterIndex(),
+                    std::memory_order_release);
+                return true;
             }
         }
+        return false;
+    };
+    for (std::size_t attempt = 0; attempt < attemptCount; ++attempt) {
+        if (tryBackend(attempts[attempt].adapter, Backends[attempts[attempt].backendIndex]))
+            return FFFResult::Success;
     }
     // Two answers are worth keeping. No hardware candidate at all means this codec has
     // no hardware decoder here, and a trial refusal means the driver was asked and said
@@ -5267,6 +6597,32 @@ bool PlayerSession::AbortOpenIfInterrupted() noexcept {
     return true;
 }
 
+void PlayerSession::StartDevicePrewarm(const std::string& path) noexcept {
+    // GPU creation is the dominant open-time cost on this machine: a fresh
+    // D3D11CreateDevice spends 200-330 ms in the driver before the first
+    // hardware-frame bind. It does not need the demuxer or the selected stream,
+    // so run it while OpenFormat/probe and stream classification are working.
+    // The render path and CreateD3D11HardwareDeviceContext take the same
+    // deviceMutex_, so a late hardware open simply waits for the device instead
+    // of creating a second one.
+    if (decodeMode_ != FFF3FPDecodeMode::D3D11 || devicePrewarm_.valid()) return;
+    // Audio-only playback never binds a video frame; don't create a GPU device
+    // for it. A video/container/image name (or any network URL without enough
+    // suffix information) still prewarms, because that is the common hot path.
+    if (!networkInput_ && HasExtension(path,
+        {"mp3", "mp2", "flac", "wav", "aac", "m4a", "mka", "ogg", "opus",
+         "wma", "ape", "alac", "aiff", "aif", "caf", "ac3", "eac3", "dts", "truehd"}))
+        return;
+    try {
+        devicePrewarm_ = std::async(std::launch::async, [this] {
+            (void)videoRenderer_.PrewarmDevice();
+        });
+    } catch (...) {
+        // A failed thread launch is not an open failure: the hardware path still
+        // creates the device synchronously when it reaches the bind.
+    }
+}
+
 void PlayerSession::DoOpen(std::string path, const bool networkInput,
     const std::uint64_t inputGeneration) noexcept {
     activeInputGeneration_.store(inputGeneration != 0 ? inputGeneration :
@@ -5274,8 +6630,14 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
     if (AbortOpenIfInterrupted()) return;
     const AVIOInterruptCB inputInterrupt{&PlayerSession::ProbeInterrupt, this};
     networkInput_ = networkInput;
+    realtimeInput_ = IsRealtimeMediaUrlUtf8(path);
+    realtimeUdp_ = false;
     std::optional<ScopedInputDeadline> openDeadline;
-    if (networkInput_) openDeadline.emplace(inputDeadlineTick_, NetworkOpenDeadlineMs);
+    if (networkInput_) {
+        const auto openBudgetMs = ioOptionsConfigured_ && ioOptions_.openDeadlineMs != 0
+            ? ioOptions_.openDeadlineMs : NetworkOpenDeadlineMs;
+        openDeadline.emplace(inputDeadlineTick_, openBudgetMs);
+    }
     // A new file is a new timeline: whatever the tap buffered from the previous
     // one must not survive into it -- and neither may what the ASR worker has
     // accumulated. The worker's only re-anchor mechanism is a generation change
@@ -5299,6 +6661,12 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
     // image is what makes the close keep the cached picture on screen.
     const bool keepStillImage = staticImage_;
     DoClose(FFF3FPState::Opening, true, keepStillImage);
+    // A sidecar belongs to one media identity. Clear it before the new open so
+    // a failed or sidecar-less file cannot inherit the previous file's packet
+    // offsets.
+    ResetKeyframeSidecar();
+    StartDevicePrewarm(path);
+    progressWatchdog_.Reset(NowMs());
     // The layered-still signal belongs to the file being opened: OpenFormat
     // returns the iloc extent count, and DoOpen decides once staticImage_ is
     // known. A failed repair or a non-container file must not inherit the
@@ -5357,6 +6725,8 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
         videoStream_ = animationStream;
         animatedImage_ = true;
     }
+    // The optional keyframe sidecar is loaded lazily by TryDirectKeyframePreview
+    // so a sidecar can never affect normal playback or exact seeks.
     // The video stream is final for this open: capture its stream-level side
     // data (container records the demuxer declares once at binding time) so
     // the host can read them through FFF3FP_CopyStreamSideData. The guard
@@ -5491,6 +6861,11 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
     audioStream_ = FindDefaultOrFirstStream(format_, AVMEDIA_TYPE_AUDIO);
     if (videoStream_ < 0 && audioStream_ < 0) { Fail(FFFResult::NotSupported, "The file contains no playable video or audio stream.", "open"); return; }
     snapshot_.decodeMode = decodeMode_;
+    // Open() above only says what the host asked for; the decoder is opened further
+    // down. Drop the previous file's adapter now so the read-back window between the
+    // two cannot name a GPU this media was never decoded on. Every open path below
+    // (hardware or software) settles the value again before playback starts.
+    decodeAdapterActive_.store(-1, std::memory_order_release);
     // LibRaw develops on the CPU; there is no GPU decoder for a synthetic raw
     // stream. Report the route that actually runs so the snapshot does not
     // claim a D3D11 path that was never opened.
@@ -5666,6 +7041,7 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
         snapshot_.actualColorMode = videoRenderer_.ActualColorMode();
     }
     framePtsIndex_.clear(); framePtsIndexBase_ = 0; rebuildingFrameIndex_ = false;
+    seekIndexKeyframePts_ = AV_NOPTS_VALUE; rebuildPacketIndex_ = false;
     seekTarget100ns_ = -1; seekTargetFrame_ = -1; keyframeSeekPending_ = false;
     lastVideoFrameDuration100ns_ = 0; nextUntimedVideoPosition100ns_ = 0; draining_ = false; ResetCadenceSpread();
     // A media change restarts every adaptive response: the pacer's floor lives in the
@@ -5707,7 +7083,11 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
         }
     }
     if (AbortOpenIfInterrupted()) return;
-    RebuildMediaInfo(); SetState(FFF3FPState::Ready, "open");
+    // P2: once the file is open and its streams are bound, the input thread owns
+    // av_read_frame. If it cannot start, the pump falls back to the bounded
+    // direct read path in PumpPlayback rather than failing the media.
+    (void)StartInputPump();
+    RebuildMediaInfo(); progressWatchdog_.Begin(NowMs()); SetState(FFF3FPState::Ready, "open");
     // A freshly opened file resets the device-recovery storm streak.
     videoRecoveryStreakCount_.store(0);
     videoRecoveryLastSteadyMs_.store(0);
@@ -6181,9 +7561,14 @@ std::uint32_t PlayerSession::SelectSoftwareDecoderThreads(const std::uint32_t wi
     if (!adaptiveThreadsEnabled_) {
         // Fixed policy shape, now also capped by the thread budget: on a small machine
         // the decoder plus the player's own threads used to reach the CPU count (eight
-        // workers on an eight-thread box), which the budget exists to prevent.
-        const auto largeFrame = width >= 3840 && height >= 2160;
-        const auto limit = largeFrame ? 16u : MaximumSoftwareDecoderThreads;
+        // workers on an eight-thread box), which the budget exists to prevent. The
+        // large-frame caps are memory-driven: 16 frame-threaded workers on 4K10 pin
+        // ~16×25 MB of DPB (400 MB) whether or not the CPU can use them. Eight
+        // workers keep 4K realtime while halving that residency; 8K gets four.
+        const bool eightKFrame = width >= 7680 && height >= 4320;
+        const bool largeFrame = width >= 3840 && height >= 2160;
+        const auto limit = eightKFrame ? 4u
+            : largeFrame ? 8u : MaximumSoftwareDecoderThreads;
         const auto picked = (std::min)(limit, budget);
         // Σfloor precheck cap (docs/108 M-17): a step-2 open is pinned to the degraded
         // worker count, so the ladder never opens above what the arbiter's floor priced.
@@ -6293,11 +7678,7 @@ void PlayerSession::EvaluateDecoderLoad() noexcept {
     if (presentedDelta == 0 && decodedDelta == 0) return;
 
     // Is the source keeping up at all? Compare against the stream's own frame rate.
-    auto* stream = format_->streams[videoStream_];
-    const auto frameRate = stream != nullptr
-        ? av_guess_frame_rate(format_, stream, nullptr) : AVRational{0, 1};
-    const auto sourceFps = frameRate.den != 0
-        ? static_cast<double>(frameRate.num) / frameRate.den : 0.0;
+    const auto sourceFps = SourceVideoFrameRate(format_, videoStream_);
     const auto seconds = static_cast<double>(elapsed) / 10'000'000.0;
     const auto presentedFps = static_cast<double>(presentedDelta) / seconds;
 
@@ -6409,9 +7790,44 @@ void PlayerSession::EvaluateDecoderLoad() noexcept {
                      SoftwarePoolRungDepth(softwarePoolRung_, bytesPerFrame));
         softwarePoolRung_ = static_cast<std::uint8_t>(target);
         }
+        softwarePoolHealthyWindows_ = 0;
+    }
+    const bool healthyWindow = !missingSourceRate || (!decoderHasNoSpare && !presentationStalled);
+    if (poolVerdict == PoolVerdict::Climb || !healthyWindow) {
+        softwarePoolHealthyWindows_ = 0;
+    } else if (healthyWindow && droppedDelta == 0 && boundRatio < 0.50 &&
+               starvedRatio < 0.10) {
+        // Three consecutive calm windows let the admission bound fall one rung.
+        // Unlike the worker ladder this is admission-only: no seek, no decoder
+        // reopen, and a later pressure window can climb it back immediately. The
+        // drop/bound/starve guards keep a transient calm from shrinking the queue.
+        if (++softwarePoolHealthyWindows_ >= 3 && softwarePoolRung_ > 0) {
+            softwarePoolHealthyWindows_ = 0;
+            --softwarePoolRung_;
+        }
+    } else {
+        softwarePoolHealthyWindows_ = 0;
     }
 
-    if (!missingSourceRate || (!decoderHasNoSpare && !presentationStalled)) {
+    if (GetEnvironmentVariableW(L"FFF_POOL_TRACE", nullptr, 0) != 0) {
+        const auto& traceArbiter = FFFPlayer::MemoryBudgetArbiter::Instance();
+        const auto traceGrant = traceArbiter.Active() && memoryBudgetAttached_
+            ? traceArbiter.Granted(FFFPlayer::MemConsumer::VideoFrameQueue) : 0ull;
+        const auto traceBytes = videoFrameQueue_.empty()
+            ? std::size_t{0} : EstimateDecodedFrameBytes(videoFrameQueue_.back());
+        const auto traceLimit = VideoQueueLimit();
+        std::fprintf(stderr,
+            "[pool] session=%p rung=%u cap=%zu limit=%zu queued=%zu frame=%zu "
+            "grant=%.1fMiB fps=%.2f bound=%.2f starved=%.2f dropped=%llu "
+            "verdict=%s healthy=%u\n",
+            static_cast<void*>(this), static_cast<unsigned>(softwarePoolRung_),
+            VideoLookAheadFrames(), traceLimit, videoFrameQueue_.size(), traceBytes,
+            static_cast<double>(traceGrant) / (1024.0 * 1024.0), sourceFps,
+            boundRatio, starvedRatio,
+            static_cast<unsigned long long>(droppedDelta), poolVerdictName,
+            static_cast<unsigned>(softwarePoolHealthyWindows_));
+    }
+    if (healthyWindow) {
         // Healthy window. Walk one placement tier back after three in a row, so a single
         // lucky two-second sample cannot undo an escalation that was earned. The
         // priority overlay (Prioritize) is not a tier and survives this walk-back.
@@ -6506,7 +7922,10 @@ void PlayerSession::EvaluateVideoSkipRung() noexcept {
             appliedSkipRung_ = 0;
         }
         skipWindowStart100ns_ = 0;
+        skipWindowMaxEmpty100ns_ = 0;
+        skipEmptySince100ns_ = 0;
         skipDeficitWindows_ = 0;
+        skipHealthyWindows_ = 0;
         return;
     }
     // A ladder reopen or a software fallback installs a new context; skip_frame is a
@@ -6527,31 +7946,58 @@ void PlayerSession::EvaluateVideoSkipRung() noexcept {
 
     const auto decodedDelta = snapshot_.decodedVideoFrames - skipWindowDecoded_;
     const auto presentedDelta = snapshot_.presentedVideoFrames - skipWindowPresented_;
-    const auto windowIters = skipWindowIterations_;
-    const auto windowStarved = skipWindowStarvedIterations_;
+    auto maxEmpty100ns = skipWindowMaxEmpty100ns_;
+    if (skipEmptySince100ns_ != 0)
+        maxEmpty100ns = (std::max)(maxEmpty100ns, now - skipEmptySince100ns_);
     skipWindowStart100ns_ = now;
     skipWindowDecoded_ = snapshot_.decodedVideoFrames;
     skipWindowPresented_ = snapshot_.presentedVideoFrames;
     skipWindowIterations_ = 0;
     skipWindowStarvedIterations_ = 0;
-    if (windowIters == 0 || decodedDelta == 0) {
+    skipWindowMaxEmpty100ns_ = 0;
+    if (decodedDelta == 0) {
         skipDeficitWindows_ = 0;
+        skipHealthyWindows_ = 0;
         return;
     }
-    const auto starvedShare = static_cast<double>(windowStarved) / static_cast<double>(windowIters);
+    // Rung 2 is only meaningful at high playback rates. If the rate has dropped, give
+    // the excess rung back before judging the window; otherwise a 16x -> 1x switch
+    // would leave NONKEY in force and turn normal playback into a slideshow.
+    const auto maxRung = playbackRate_.load() >= SkipKeyframeRateFloor ? SkipMaxRung : 1u;
+    if (videoSkipRung_ > maxRung) {
+        videoSkipRung_ = maxRung;
+        skipHealthyWindows_ = 0;
+        ApplyVideoSkipRung();
+    }
     const auto wasteShare = 1.0 - static_cast<double>(presentedDelta) / static_cast<double>(decodedDelta);
-    const auto deficit = starvedShare >= SkipStarvedShare || wasteShare >= SkipWasteShare;
+    // Starvation only escalates from full decode. At rung 1/2 the decoder is
+    // deliberately dropping frames, so the queue is empty between the frames it does
+    // produce; treating that as a supply deficit would make the ladder lock itself in.
+    const bool starved = videoSkipRung_ == 0 && maxEmpty100ns >= SkipStarvationGrace100ns;
+    const auto deficit = starved || wasteShare >= SkipWasteShare;
     if (!deficit) {
         skipDeficitWindows_ = 0;
+        if (videoSkipRung_ > 0) {
+            // A transient escalation must be recoverable. Three consecutive healthy
+            // windows (6 s) earn one rung back; if full decode really cannot keep up,
+            // the starvation test above re-escalates with the same hysteresis.
+            if (++skipHealthyWindows_ >= SkipRecoverWindows) {
+                --videoSkipRung_;
+                skipHealthyWindows_ = 0;
+                ApplyVideoSkipRung();
+            }
+        } else {
+            skipHealthyWindows_ = 0;
+        }
         return;
     }
+    skipHealthyWindows_ = 0;
     if (++skipDeficitWindows_ < SkipEscalateWindows) return;
     skipDeficitWindows_ = 0;
     // Rung 2 decodes keyframes only, which reads as a slideshow -- correct at 4x and
     // above where nothing else is watchable, wrong at 1-2x where it would trade smooth
     // playback for a decode saving the user never asked for. Rung 1 (NONREF) leaves
     // every reference frame in the chain and is safe at any rate.
-    const auto maxRung = playbackRate_.load() >= SkipKeyframeRateFloor ? SkipMaxRung : 1u;
     if (videoSkipRung_ >= maxRung) return;
     ++videoSkipRung_;
     ApplyVideoSkipRung();
@@ -6576,6 +8022,148 @@ void PlayerSession::ApplyVideoSkipRung() noexcept {
     appliedSkipDecoder_ = videoDecoder_;
 }
 
+void PlayerSession::RestoreSeekSkipRung() noexcept {
+    if (videoDecoder_ == nullptr) return;
+    // DecodeUntilSeekTarget borrows skip_frame for the duration of the direct
+    // seek pass. The ladder itself may have been re-applied to a replacement
+    // decoder during a GPU fallback, so restore from appliedSkipRung_ rather
+    // than from the pre-seek value.
+    const auto discard = appliedSkipRung_ == 0 ? AVDISCARD_DEFAULT :
+        (appliedSkipRung_ == 1 ? AVDISCARD_NONREF : AVDISCARD_NONKEY);
+    std::lock_guard lock(softwareVideoCodecMutex_);
+    videoDecoder_->skip_frame = discard;
+}
+
+FFFResult PlayerSession::HandleVideoPacketError(AVCodecContext* decoder,
+    AVPacket* packet, int error, const char* stage) noexcept {
+    if (decoder == nullptr || decoder != videoDecoder_ ||
+        videoStream_ < 0 || format_ == nullptr) return FFFResult::FfmpegFailure;
+    if (error != AVERROR_EXTERNAL && error != AVERROR_INVALIDDATA)
+        return FFFResult::FfmpegFailure;
+    const auto now = static_cast<std::uint64_t>(GetTickCount64());
+    if (hardwarePacketErrorWindowStartMs_ == 0)
+        hardwarePacketErrorWindowStartMs_ = now;
+    ++hardwarePacketErrorStreak_;
+    const bool keyPacket = packet != nullptr &&
+        (packet->flags & AV_PKT_FLAG_KEY) != 0;
+    if (snapshot_.decodeMode == FFF3FPDecodeMode::Cpu) {
+        // A single damaged access unit after a network seek must not fail the whole
+        // session either. CPU decoding can resume at the next packet; only a run of
+        // consecutive rejects means the bitstream/read position is unusable.
+        if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
+        if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
+        avcodec_flush_buffers(decoder);
+        hardwareKeyframeGate_ = false;
+        if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
+            std::fwprintf(stderr,
+                L"[decode] cpu packet error stage=%hs err=%d key=%d streak=%u pos=%.3f\n",
+                stage == nullptr ? "?" : stage, error, keyPacket ? 1 : 0,
+                hardwarePacketErrorStreak_,
+                static_cast<double>(snapshot_.position100ns) / 10'000.0);
+        }
+        return hardwarePacketErrorStreak_ <= 5 ? FFFResult::Success : FFFResult::FfmpegFailure;
+    }
+    if (snapshot_.decodeMode != FFF3FPDecodeMode::Gpu)
+        return FFFResult::FfmpegFailure;
+    // A seek frequently lands on an open-GOP boundary, and a network reader can
+    // surface one discontinuous access unit. NVDEC reports both as
+    // AVERROR_EXTERNAL ("Generic error in an external library"); treating that as
+    // "the GPU route is dead" is what used to turn one bad packet into a permanent
+    // CPU session. Rebuild the reference chain instead.
+    if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
+    if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
+    avcodec_flush_buffers(decoder);
+    // Drop the rest of this GOP. The next keyframe starts a fresh reference chain;
+    // queued frames from before the rejection remain valid and are deliberately kept
+    // so a transient packet error does not also blank the picture.
+    hardwareKeyframeGate_ = true;
+    hardwareKeyframeGatePackets_ = 0;
+    if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
+        std::fwprintf(stderr,
+            L"[decode] gpu packet error stage=%hs err=%d key=%d streak=%u attempts=%u pos=%.3f keygate=1\n",
+            stage == nullptr ? "?" : stage, error, keyPacket ? 1 : 0,
+            hardwarePacketErrorStreak_, hardwareDecoderRecoveryAttempts_,
+            static_cast<double>(snapshot_.position100ns) / 10'000.0);
+    }
+    // One bad packet is transient; repeated keyframe rejections without any
+    // successful keyframe in between are not. Try exactly one rebuild before
+    // giving the caller the CPU fallback.
+    if (hardwarePacketErrorStreak_ >= 2) {
+        if (hardwareDecoderRecoveryAttempts_ == 0) {
+            ++hardwareDecoderRecoveryAttempts_;
+            if (ReopenHardwareVideoDecoderForRecovery()) return FFFResult::Success;
+        }
+        return FFFResult::FfmpegFailure;
+    }
+    return FFFResult::Success;
+}
+
+bool PlayerSession::ReopenHardwareVideoDecoderForRecovery() noexcept {
+    if (format_ == nullptr || videoStream_ < 0 || staticImage_ ||
+        videoStream_ >= static_cast<std::int32_t>(format_->nb_streams))
+        return false;
+    // Seek state snapshot, mirroring the guard in FallbackToSoftwareVideoDecoder.
+    // The seek pass (DecodeUntilSeekTarget) owns the demuxer read position and the
+    // pending target; a rebuild triggered by a transient packet error mid-seek must
+    // neither drop that target nor re-enter DoSeek from inside the seek loop.
+    const bool wasSeeking = inSeekDecode_ || seekTarget100ns_ >= 0 ||
+        seekTargetFrame_ >= 0 || keyframeSeekPending_;
+    const auto savedTarget100ns = seekTarget100ns_;
+    const auto savedTargetFrame = seekTargetFrame_;
+    AVCodecContext* replacement = nullptr;
+    std::string reason;
+    const auto openResult = OpenHardwareVideoDecoder(format_, videoStream_, &replacement, &reason);
+    if (openResult != FFFResult::Success || replacement == nullptr) {
+        if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
+            std::fwprintf(stderr, L"[decode] gpu rebuild failed: %hs\n",
+                reason.empty() ? "no hardware decoder" : reason.c_str());
+        }
+        return false;
+    }
+    StopSoftwareVideoDecode();
+    ClearVideoQueue();
+    if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
+    if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
+    if (videoDecoder_ != nullptr) avcodec_free_context(&videoDecoder_);
+    videoDecoder_ = replacement;
+    // The new context has its own skip_frame; re-apply the ladder on the next tick.
+    appliedSkipDecoder_ = nullptr;
+    snapshot_.decodeMode = FFF3FPDecodeMode::Gpu;
+    hardwareKeyframeGate_ = true;
+    hardwareKeyframeGatePackets_ = 0;
+    hardwarePacketErrorStreak_ = 0;
+    hardwarePacketErrorWindowStartMs_ = 0;
+    if (wasSeeking) {
+        // Keep the pending seek target attached across the rebuild; ClearVideoQueue
+        // does not clear these fields, but the write-back is defensive against a
+        // future teardown step wiping them. DoSeek is NOT called here: re-entering
+        // the seek from inside the seek pass would stop the input pump, the same
+        // constraint that makes the fallback path flush-only while a seek is active.
+        seekTarget100ns_ = savedTarget100ns;
+        seekTargetFrame_ = savedTargetFrame;
+        // The replacement context starts with an empty DPB. Do not restore the old
+        // keyframe-seek state: force a fresh keyframe alignment so the outer pass
+        // cannot accept a dependent picture from the rebuilt decoder before a KEY
+        // frame lands. This is the same gate DoSeek arms for non-exact/open seeks;
+        // it clears itself on the first usable frame at the acceptance check
+        // (PresentVideoFrame). hardwareKeyframeGate_ above drops non-key packets on
+        // the GPU side; this flag gates frame acceptance on the seek side. The
+        // open-time trial decode reads from its own demux context (see
+        // HardwareDecoderProducesFrame), so the playback demuxer position is not
+        // moved by this rebuild.
+        keyframeSeekPending_ = true;
+        if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+            std::fwprintf(stderr,
+                L"[decode] recovery during seek: realign to next keyframe "
+                L"target=%.3fs frame=%lld\n",
+                static_cast<double>(savedTarget100ns) / 10'000.0,
+                static_cast<long long>(savedTargetFrame));
+    }
+    if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+        std::fwprintf(stderr, L"[decode] gpu decoder rebuilt; waiting for keyframe\n");
+    return true;
+}
+
 FFFResult PlayerSession::FallbackToSoftwareVideoDecoder(const char* reason) noexcept {
     StopSoftwareVideoDecode();
     if (format_ == nullptr || videoStream_ < 0 || snapshot_.decodeMode != FFF3FPDecodeMode::Gpu)
@@ -6591,6 +8179,11 @@ FFFResult PlayerSession::FallbackToSoftwareVideoDecoder(const char* reason) noex
     if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
     ClearVideoQueue();
     snapshot_.decodeMode = FFF3FPDecodeMode::Cpu;
+    hardwareKeyframeGate_ = false;
+    hardwareKeyframeGatePackets_ = 0;
+    hardwarePacketErrorStreak_ = 0;
+    hardwareDecoderRecoveryAttempts_ = 0;
+    appliedSkipDecoder_ = nullptr;
     if (staticImage_) {
         // DoSeek is a deliberate no-op for a still image, and its single packet was
         // already consumed by the failed hardware attempt, so rewind here or the CPU
@@ -6599,6 +8192,13 @@ FFFResult PlayerSession::FallbackToSoftwareVideoDecoder(const char* reason) noex
         const auto start = stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
         if (av_seek_frame(format_, videoStream_, start, AVSEEK_FLAG_BACKWARD) >= 0)
             avcodec_flush_buffers(videoDecoder_);
+    } else if (inSeekDecode_ || seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 ||
+               keyframeSeekPending_) {
+        // The seek loop owns the read position and the target flags. Re-entering
+        // DoSeek here would stop the input pump and seek from inside the seek that
+        // is already decoding. Flush and let the outer target pass continue; the
+        // CPU decoder recovers at the next keyframe.
+        avcodec_flush_buffers(videoDecoder_);
     } else {
         DoSeek(resumePosition);
     }
@@ -6610,10 +8210,12 @@ FFFResult PlayerSession::FallbackToSoftwareVideoDecoder(const char* reason) noex
 }
 
 void PlayerSession::PumpPlayback() noexcept {
+    progressWatchdog_.Tick(NowMs());
     // docs/108 §9 S2: the pump is the guaranteed sampling point. It rides an
     // existing loop, so the ledger needs no thread and no timer of its own, and it
     // keeps working when the prefetch guard's event line is dead.
     RefreshMemoryBudgetLedger();
+    RefreshVbrBudget(false);
     ReconcileAudioHeadroomBorrow();   // docs/111 D-04: hand the borrow back on expiry/drain
     MaybeLowerAudioWatermark();
     if (snapshot_.waitingForInput) {
@@ -6633,11 +8235,25 @@ void PlayerSession::PumpPlayback() noexcept {
             performance_.AudioMoveFloor100ns());
     }
     if (format_ == nullptr) { SetState(FFF3FPState::Failed); return; }
-    // The host asked for an auxiliary composition: open the second video
-    // stream on this worker, once, before the next demux. A file without such
-    // a stream simply never gets one; the base path is untouched.
-    if (auxLayerRequested_.load(std::memory_order_acquire) && !auxOpenAttempted_ &&
-        videoStream_ >= 0 && !staticImage_ && !animatedImage_ && !tileGrid_) {
+    // P2: normal playback is fed by the input thread. A real seek leaves the
+    // pump stopped because DecodeUntilSeekTarget reads the demuxer directly; a
+    // cache-backed seek deliberately keeps the live queue, so the pump is only
+    // restarted once a real seek has cleared its target.
+    if ((seekTarget100ns_ < 0 && seekTargetFrame_ < 0 && !keyframeSeekPending_) &&
+        (!inputPump_ || (!inputPump_->Running() && !inputPump_->EndOfStream())) && !demuxEnded_) {
+        (void)StartInputPump();
+    }
+    // Either a composition request or a metadata-only request opens the
+    // second video stream on this worker, once, before the next demux. The
+    // metadata request has to be able to open it on its own: on a dual-layer
+    // source the colour metadata lives on that stream, so a reader cannot
+    // derive the composition parameters it would otherwise need to ask for
+    // first. A file without such a stream simply never gets one; the base
+    // path is untouched.
+    if ((auxLayerRequested_.load(std::memory_order_acquire) ||
+            auxMetadataRequested_.load(std::memory_order_acquire)) &&
+        !auxOpenAttempted_ && videoStream_ >= 0 && !staticImage_ &&
+        !animatedImage_ && !tileGrid_) {
         auxOpenAttempted_ = true;
         (void)OpenAuxiliaryDecoder();
     }
@@ -6655,6 +8271,12 @@ void PlayerSession::PumpPlayback() noexcept {
         const bool seekBatchAllowed =
             !(seekBatchEnvLength > 0 && seekBatchEnv[0] == L'0');
         if (seekBatchAllowed) {
+            // A cache-backed seek must keep the live input queue: it begins
+            // exactly after the cached tail. Stopping the pump here was the
+            // cause of the post-replay jump to the demuxer's read-ahead head.
+            if (!cacheSeekActive_) StopInputPump();
+            if (formatIo_) formatIo_->ClearAbort();
+            SharedFileInput::ClearNestedAbortIo(this);
             DecodeUntilSeekTarget(true);
             if (state_.load() == FFF3FPState::Failed) return;
         }
@@ -6668,11 +8290,22 @@ void PlayerSession::PumpPlayback() noexcept {
     // of the decoder (a decode fingerprint), queue-bound is the admission limit doing
     // the gating (a pool or presentation fingerprint).
     if (VideoQueueSaturated()) ++pumpQueueBoundIterations_;
-    if (videoFrameQueue_.size() < MinimumQueuedVideoFrames) ++pumpStarvedIterations_;
-    // The same per-tick evidence feeds the decode-skip ladder, in its own counters:
-    // EvaluateDecoderLoad consumes and resets its baselines each window.
+    if (videoFrameQueue_.size() < MinimumQueueFrames()) ++pumpStarvedIterations_;
+    // The same per-tick evidence feeds the decode-skip ladder, in its own counters.
+    // A short queue is normal (hardware decode feeds one picture at a time), so the
+    // ladder measures how long the queue stayed empty, not how often it was below
+    // MinimumQueuedVideoFrames. The old share test saw a 1-frame queue as 100%
+    // starved on every 1 ms tick and escalated a healthy 24 fps stream to NONREF.
     ++skipWindowIterations_;
-    if (videoFrameQueue_.size() < MinimumQueuedVideoFrames) ++skipWindowStarvedIterations_;
+    if (videoFrameQueue_.empty()) {
+        const auto queueTickNow = CurrentSteadyTicks();
+        if (skipEmptySince100ns_ == 0) skipEmptySince100ns_ = queueTickNow;
+        const auto emptyFor = queueTickNow - skipEmptySince100ns_;
+        if (emptyFor > skipWindowMaxEmpty100ns_) skipWindowMaxEmpty100ns_ = emptyFor;
+        if (emptyFor >= SkipStarvationGrace100ns) ++skipWindowStarvedIterations_;
+    } else {
+        skipEmptySince100ns_ = 0;
+    }
     if (disc_) {
         disc_->TickMenu();
         if (disc_->Failed()) { Fail(FFFResult::FfmpegFailure, disc_->Error(), "disc-navigation"); return; }
@@ -6784,7 +8417,14 @@ void PlayerSession::PumpPlayback() noexcept {
         pendingVideoPacketBytes_ >= MaximumPendingVideoPacketBytes;
     const auto audioPacketsFull = pendingAudioPackets_.size() >= MaximumPendingAudioPackets ||
         pendingAudioPacketBytes_ >= MaximumPendingAudioPacketBytes;
-    if (videoSaturated() &&
+    // A presentation held for its paired EL frame leaves the base queue
+    // intentionally stalled. Demuxing must continue or the auxiliary batch can
+    // never arrive, so the ordinary queue back-pressure is suspended while the
+    // pair wait is in progress (bounded by the wait's own timeout).
+    const bool auxPairWaiting = auxStream_ >= 0 && auxPairWaitStartMs_ != 0 &&
+        (auxLayerRequested_.load(std::memory_order_acquire) ||
+         auxMetadataRequested_.load(std::memory_order_acquire));
+    if (videoSaturated() && !auxPairWaiting &&
         ((!audioRenderer_ || audioBuffered >= audioTargetBuffer100ns_) || videoPacketsFull)) {
         Sleep(1);
         return;
@@ -6794,161 +8434,276 @@ void PlayerSession::PumpPlayback() noexcept {
         Sleep(1);
         return;
     }
-    if (playbackPacket_ == nullptr) playbackPacket_ = av_packet_alloc();
-    if (playbackPacket_ == nullptr) { Fail(FFFResult::NativeFailure, "Could not allocate a playback packet."); return; }
-    // Demux read cost only: the back-pressure Sleep(1)s above are queue
-    // waiting, not demuxer work, and stay outside the timer.
-    const auto demuxReadStart = std::chrono::steady_clock::now();
-    const auto result = av_read_frame(format_, playbackPacket_);
-    const auto readCost = To100ns(std::chrono::steady_clock::now() - demuxReadStart);
-    demuxRead100ns_.fetch_add(readCost, std::memory_order_relaxed);
-    if (readCost > TicksPerSecond / 4) ++snapshot_.slowReads;
-    if (result < 0) {
-        av_packet_unref(playbackPacket_);
-        if (result == AVERROR_INVALIDDATA) ++snapshot_.corruptPackets;
-        if (growingInput_ && (result == AVERROR_EOF || result == AVERROR_INVALIDDATA ||
-            result == AVERROR(EAGAIN) || result == AVERROR(EIO))) {
-            if (result != AVERROR_EOF) ++snapshot_.readErrors;
-            ++snapshot_.incompleteReads;
-            inputReadBlocked_ = true;
-            demuxEnded_ = true;
-            PublishSnapshot();
-            return;
-        }
-        if (result != AVERROR_EOF) {
-            ++snapshot_.readErrors;
-            if (disc_ && result == AVERROR_INVALIDDATA && !disc_->Failed() && ++discInvalidPackets_ <= 32) {
-                return;
+    // Auxiliary catch-up: the base decoder is fed from a queue and can present
+    // every tick, while the auxiliary decoder only advances when this worker
+    // pops one of its packets. On an interleaved dual-layer file one packet per
+    // tick splits the budget and the EL stream falls a fixed ~7 frames behind,
+    // outside the one-frame pairing tolerance. While a layer/metadata request
+    // is active, keep consuming following packets in the same tick as long as
+    // they are auxiliary; a base/audio packet still ends the tick as before.
+    bool auxPacketDispatched = false;
+    const bool auxCatchUp = auxStream_ >= 0 &&
+        !auxCatchUpSuspended_ &&
+        (auxLayerRequested_.load(std::memory_order_acquire) ||
+         auxMetadataRequested_.load(std::memory_order_acquire));
+    const auto inputResumeWatermarkBytes = [this]() noexcept -> std::uint64_t {
+        if (!inputPump_) return 0;
+        auto bytes = inputPump_->MaxBytes() / 4;
+        const auto measured = inputPump_->MeasuredBps() / 8;  // bytes per second
+        if (measured > 0) bytes = std::min<std::uint64_t>(bytes, measured * 2);
+        return std::clamp<std::uint64_t>(bytes, 256ull * 1024ull, 8ull * 1024ull * 1024ull);
+    };
+    const auto dispatchOnePacket = [&]() -> bool {
+        if (playbackPacket_ == nullptr) playbackPacket_ = av_packet_alloc();
+        if (playbackPacket_ == nullptr) { Fail(FFFResult::NativeFailure, "Could not allocate a playback packet."); return false; }
+        // Resume hysteresis: one arriving packet used to unpause audio immediately,
+        // which on a low-bandwidth link produced a 250 ms pause / 1 packet cycle.
+        // Keep consuming only after the queue has rebuilt a bounded watermark.
+        if (inputCachePaused_ && inputPump_ && cachedSeekPackets_.empty() &&
+            !inputPump_->EndOfStream() && inputPump_->Running()) {
+            const auto watermark = inputResumeWatermarkBytes();
+            if (inputPump_->QueuedBytes() < watermark) {
+                Sleep(1);
+                return false;
             }
-            Fail(FFFResult::FfmpegFailure, "Could not read media packets: " + FfmpegError(result), "demux");
-            return;
         }
-        if (disc_ && !disc_->Ended()) {
-            discDrained_ = true;
-            HoldDisc();
-            return;
+        // Demux read cost only: the back-pressure Sleep(1)s above are queue
+        // waiting, not demuxer work, and stay outside the timer. With the input
+        // thread, av_read_frame already ran there; popping the queue is not demux.
+        int result = 0;
+        bool fromPump = false;
+        bool fromCache = false;
+        const auto demuxReadStart = std::chrono::steady_clock::now();
+        if (cachedSeekPacketIndex_ < cachedSeekPackets_.size()) {
+            av_packet_unref(playbackPacket_);
+            const auto& cached = cachedSeekPackets_[cachedSeekPacketIndex_++];
+            if (cached == nullptr || av_packet_ref(playbackPacket_, cached.get()) < 0) {
+                Fail(FFFResult::NativeFailure, "Could not reference a cached seek packet.", "seek");
+                return false;
+            }
+            fromCache = true;
+            result = 0;
+            if (cachedSeekPacketIndex_ >= cachedSeekPackets_.size()) {
+                // The av_packet_ref above keeps the payload alive; dropping the
+                // vector here releases the old history without waiting a tick.
+                cachedSeekPackets_.clear();
+                cachedSeekPacketIndex_ = 0;
+            }
+        } else if (!cachedSeekPackets_.empty()) {
+            cachedSeekPackets_.clear();
+            cachedSeekPacketIndex_ = 0;
         }
-        demuxEnded_ = true;
-        if (!pendingVideoPackets_.empty()) return;
-        FlushAtEnd(); return;
-    }
-    TrackPacketBitRate(playbackPacket_, format_);
-    if ((playbackPacket_->flags & AV_PKT_FLAG_CORRUPT) != 0) ++snapshot_.corruptPackets;
-    const auto packetIndex = playbackPacket_->stream_index;
-    if (packetIndex < 0 || packetIndex >= static_cast<int>(format_->nb_streams)) {
-        ++snapshot_.corruptPackets;
-        av_packet_unref(playbackPacket_);
-        return;
-    }
-    if (packetIndex >= 0 && packetIndex < static_cast<int>(lastPacketDts_.size())) {
-        const auto* stream = format_->streams[packetIndex];
-        if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
-            stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            const auto dts = playbackPacket_->dts;
-            auto& previous = lastPacketDts_[packetIndex];
-            if ((dts == AV_NOPTS_VALUE && playbackPacket_->pts == AV_NOPTS_VALUE) ||
-                (dts != AV_NOPTS_VALUE && previous != AV_NOPTS_VALUE && dts < previous))
-                ++snapshot_.timestampAnomalies;
-            if (dts != AV_NOPTS_VALUE) previous = dts;
+        if (!fromCache && inputPump_) {
+            fromPump = PopInputPumpPacket(playbackPacket_, result);
+            if (fromPump && result == AVERROR(EAGAIN)) {
+                // Queue is empty but the reader is alive. Returning lets the worker
+                // service commands and publish snapshots instead of blocking here.
+                const auto now = GetTickCount64();
+                if (inputStarvedSinceMs_ == 0) inputStarvedSinceMs_ = now;
+                if (!inputCachePaused_ && state_.load() == FFF3FPState::Playing &&
+                    now - inputStarvedSinceMs_ >= 250) {
+                    inputCachePaused_ = true;
+                    if (audioRenderer_) audioRenderer_->SetPaused(true);
+                    Emit(FFF3FPEvent::OperationCompleted,
+                        "{\"operation\":\"buffering\",\"active\":true}");
+                }
+                Sleep(1);
+                return false;
+            }
         }
-    }
-    // Track the observed extent without treating it as the container's final duration.
-    {
-        const auto packetStreamIndex = playbackPacket_->stream_index;
-        if (packetStreamIndex >= 0 &&
-            packetStreamIndex < static_cast<std::int32_t>(format_->nb_streams)) {
-            auto packetTimestamp = playbackPacket_->dts;
-            if (packetTimestamp == AV_NOPTS_VALUE) packetTimestamp = playbackPacket_->pts;
-            if (packetTimestamp != AV_NOPTS_VALUE) {
-                const auto* packetStream = format_->streams[packetStreamIndex];
-                auto extent = StreamTimestampPosition100ns(format_, packetStreamIndex,
-                    packetTimestamp);
-                if (extent != AV_NOPTS_VALUE) {
-                    if (playbackPacket_->duration > 0 && packetStream != nullptr) {
-                        // 病态 duration 极值下 av_rescale_q 可能返回不可表示值，
-                        // 饱和化避免有符号溢出（G.INT.OVERFLOW.001）。
-                        extent = SaturatingAddInt64(extent, av_rescale_q(
-                            playbackPacket_->duration, packetStream->time_base,
-                            AVRational{1, static_cast<int>(TicksPerSecond)}));
-                    }
-                    demuxedExtent100ns_ = std::max(demuxedExtent100ns_, extent);
-                    snapshot_.availableDuration100ns = demuxedExtent100ns_;
-                    if (demuxedExtent100ns_ > snapshot_.duration100ns) {
-                        snapshot_.duration100ns = demuxedExtent100ns_;
-                        PublishSnapshot();
+        if ((fromPump || fromCache) && result >= 0 && inputCachePaused_) {
+            const auto watermark = inputResumeWatermarkBytes();
+            const auto queued = inputPump_ ? inputPump_->QueuedBytes() : 0;
+            const auto packetBytes = playbackPacket_->size > 0
+                ? static_cast<std::uint64_t>(playbackPacket_->size) : 0;
+            // A packet-sized burst is not a refill. Only release audio after the
+            // queue is above the watermark; EOF and a stopped pump must not wedge
+            // the resume path.
+            if (!fromCache && queued + packetBytes < watermark && inputPump_ &&
+                !inputPump_->EndOfStream() && inputPump_->Running()) {
+                inputStarvedSinceMs_ = GetTickCount64();
+            } else {
+                inputCachePaused_ = false;
+                inputStarvedSinceMs_ = 0;
+                if (audioRenderer_ && state_.load() == FFF3FPState::Playing)
+                    audioRenderer_->SetPaused(false);
+                Emit(FFF3FPEvent::OperationCompleted,
+                    "{\"operation\":\"buffering\",\"active\":false}");
+            }
+        }
+        if (!fromPump && !fromCache) result = av_read_frame(format_, playbackPacket_);
+        const auto readCost = (fromPump || fromCache) ? 0ll
+            : To100ns(std::chrono::steady_clock::now() - demuxReadStart);
+        demuxRead100ns_.fetch_add(readCost, std::memory_order_relaxed);
+        if (readCost > TicksPerSecond / 4) ++snapshot_.slowReads;
+        if (result < 0) {
+            av_packet_unref(playbackPacket_);
+            if (result == AVERROR_INVALIDDATA) ++snapshot_.corruptPackets;
+            if (growingInput_ && (result == AVERROR_EOF || result == AVERROR_INVALIDDATA ||
+                result == AVERROR(EAGAIN) || result == AVERROR(EIO))) {
+                if (result != AVERROR_EOF) ++snapshot_.readErrors;
+                ++snapshot_.incompleteReads;
+                inputReadBlocked_ = true;
+                demuxEnded_ = true;
+                PublishSnapshot();
+                return false;
+            }
+            if (result != AVERROR_EOF) {
+                ++snapshot_.readErrors;
+                if (disc_ && result == AVERROR_INVALIDDATA && !disc_->Failed() && ++discInvalidPackets_ <= 32) {
+                    return false;
+                }
+                Fail(FFFResult::FfmpegFailure, "Could not read media packets: " + FfmpegError(result), "demux");
+                return false;
+            }
+            if (disc_ && !disc_->Ended()) {
+                discDrained_ = true;
+                HoldDisc();
+                return false;
+            }
+            demuxEnded_ = true;
+            if (!pendingVideoPackets_.empty()) return false;
+            FlushAtEnd(); return false;
+        }
+        TrackPacketBitRate(playbackPacket_, format_);
+        inputStarvedSinceMs_ = 0;
+        progressWatchdog_.OnProgress(NowMs(),
+            static_cast<std::uint64_t>(std::max(playbackPacket_->size, 0)));
+        if ((playbackPacket_->flags & AV_PKT_FLAG_CORRUPT) != 0) ++snapshot_.corruptPackets;
+        const auto packetIndex = playbackPacket_->stream_index;
+        if (packetIndex < 0 || packetIndex >= static_cast<int>(format_->nb_streams)) {
+            ++snapshot_.corruptPackets;
+            av_packet_unref(playbackPacket_);
+            return false;
+        }
+        // P2 forward/GOP cache: cloned packets are retained for the history side
+        // (keyframe lookup and cache-range tests) while the live packet continues to
+        // the decoder. Capacity is bounded and reset with the timeline generation.
+        static const bool packetCacheEnabled = [] {
+            wchar_t value[8] = {};
+            const auto length = GetEnvironmentVariableW(L"FFF_IO_CACHE", value, 8);
+            return !(length > 0 && value[0] == L'0');
+        }();
+        if (packetCacheEnabled && !fromCache)
+            (void)packetCache_.Push(*playbackPacket_, packetIndex, snapshot_.timelineGeneration);
+        if (packetIndex >= 0 && packetIndex < static_cast<int>(lastPacketDts_.size())) {
+            const auto* stream = format_->streams[packetIndex];
+            if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
+                stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                const auto dts = playbackPacket_->dts;
+                auto& previous = lastPacketDts_[packetIndex];
+                if ((dts == AV_NOPTS_VALUE && playbackPacket_->pts == AV_NOPTS_VALUE) ||
+                    (dts != AV_NOPTS_VALUE && previous != AV_NOPTS_VALUE && dts < previous))
+                    ++snapshot_.timestampAnomalies;
+                if (dts != AV_NOPTS_VALUE) previous = dts;
+            }
+        }
+        // Track the observed extent without treating it as the container's final duration.
+        {
+            const auto packetStreamIndex = playbackPacket_->stream_index;
+            if (packetStreamIndex >= 0 &&
+                packetStreamIndex < static_cast<std::int32_t>(format_->nb_streams)) {
+                auto packetTimestamp = playbackPacket_->dts;
+                if (packetTimestamp == AV_NOPTS_VALUE) packetTimestamp = playbackPacket_->pts;
+                if (packetTimestamp != AV_NOPTS_VALUE) {
+                    const auto* packetStream = format_->streams[packetStreamIndex];
+                    auto extent = StreamTimestampPosition100ns(format_, packetStreamIndex,
+                        packetTimestamp);
+                    if (extent != AV_NOPTS_VALUE) {
+                        if (playbackPacket_->duration > 0 && packetStream != nullptr) {
+                            // 病态 duration 极值下 av_rescale_q 可能返回不可表示值，
+                            // 饱和化避免有符号溢出（G.INT.OVERFLOW.001）。
+                            extent = SaturatingAddInt64(extent, av_rescale_q(
+                                playbackPacket_->duration, packetStream->time_base,
+                                AVRational{1, static_cast<int>(TicksPerSecond)}));
+                        }
+                        demuxedExtent100ns_ = std::max(demuxedExtent100ns_, extent);
+                        snapshot_.availableDuration100ns = demuxedExtent100ns_;
+                        if (demuxedExtent100ns_ > snapshot_.duration100ns) {
+                            snapshot_.duration100ns = demuxedExtent100ns_;
+                            PublishSnapshot();
+                        }
                     }
                 }
             }
         }
-    }
-    discInvalidPackets_ = 0;
-    if (playbackPacket_->stream_index == videoStream_) {
-        // The decoder can free an input slot while av_read_frame runs. New
-        // packets must still follow the compressed packets already held here.
-        if (!pendingVideoPackets_.empty() || videoSaturated()) {
-            auto* retained = av_packet_clone(playbackPacket_);
-            if (retained == nullptr) {
-                av_packet_unref(playbackPacket_);
-                Fail(FFFResult::NativeFailure, "Could not retain a bounded compressed video packet.", "decode");
-                return;
+        discInvalidPackets_ = 0;
+        if (playbackPacket_->stream_index == videoStream_) {
+            // The decoder can free an input slot while av_read_frame runs. New
+            // packets must still follow the compressed packets already held here.
+            if (!pendingVideoPackets_.empty() || videoSaturated()) {
+                auto* retained = av_packet_clone(playbackPacket_);
+                if (retained == nullptr) {
+                    av_packet_unref(playbackPacket_);
+                    Fail(FFFResult::NativeFailure, "Could not retain a bounded compressed video packet.", "decode");
+                    return false;
+                }
+                pendingVideoPacketBytes_ += static_cast<std::size_t>(std::max(retained->size, 0));
+                pendingVideoPackets_.push_back(retained);
+            } else {
+                DecodePacket(videoDecoder_, playbackPacket_, true, format_);
             }
-            pendingVideoPacketBytes_ += static_cast<std::size_t>(std::max(retained->size, 0));
-            pendingVideoPackets_.push_back(retained);
-        } else {
-            DecodePacket(videoDecoder_, playbackPacket_, true, format_);
         }
-    }
-    else if (playbackPacket_->stream_index == audioStream_ && externalFormat_ == nullptr) {
-        // IAMF bypasses the FFmpeg decoder entirely: the reference decoder owns the
-        // substream mixing FFmpeg does not implement. Queue buffering stays the
-        // same either way, so a saturated audio queue is handled identically.
-        const auto decodeAudioPacket = [this]() {
-            // Passthrough seam (armed or engaged) consumes the packet first: the
-            // parser normalizes it and the module packs it; bursts go straight to
-            // the renderer. Returns true => consumed, nothing for FFmpeg to do.
-            if (HandlePassthroughPacket(playbackPacket_)) return;
-            if (iamfDecoder_ != nullptr) {
-                // PumpFile and Decode share handle_, the pcm_ scratch buffer and the
-                // byte cursor, so feeding a demuxer packet into the same pass in which
-                // the file pump is running corrupts the pump's access-unit framing --
-                // libiamf rejects an audio-frame OBU for a substream it already holds.
-                // The pump is therefore the sole owner whenever it can run; the
-                // compressed packet is dropped instead (FallBackFromIamf clears
-                // iamfDecoder_ and re-opens FFmpeg if the pump gives up). A session
-                // with no audio renderer has no pump at all, so there the packet path
-                // stays the only feeder.
-                if (audioRenderer_ != nullptr) return;
-                (void)DecodeIamfPacket(playbackPacket_);
-                return;
-            }
-            DecodePacket(audioDecoder_, playbackPacket_, false, format_);
-        };
-        if (audioRenderer_ && (delayAudioUntilVideo || audioBuffered >= audioTargetBuffer100ns_)) {
-            if (delayAudioUntilVideo && audioPacketsFull) {
+        else if (playbackPacket_->stream_index == audioStream_ && externalFormat_ == nullptr) {
+            // IAMF bypasses the FFmpeg decoder entirely: the reference decoder owns the
+            // substream mixing FFmpeg does not implement. Queue buffering stays the
+            // same either way, so a saturated audio queue is handled identically.
+            const auto decodeAudioPacket = [this]() {
+                // Passthrough seam (armed or engaged) consumes the packet first: the
+                // parser normalizes it and the module packs it; bursts go straight to
+                // the renderer. Returns true => consumed, nothing for FFmpeg to do.
+                if (HandlePassthroughPacket(playbackPacket_)) return;
+                if (iamfDecoder_ != nullptr) {
+                    // PumpFile and Decode share handle_, the pcm_ scratch buffer and the
+                    // byte cursor, so feeding a demuxer packet into the same pass in which
+                    // the file pump is running corrupts the pump's access-unit framing --
+                    // libiamf rejects an audio-frame OBU for a substream it already holds.
+                    // The pump is therefore the sole owner whenever it can run; the
+                    // compressed packet is dropped instead (FallBackFromIamf clears
+                    // iamfDecoder_ and re-opens FFmpeg if the pump gives up). A session
+                    // with no audio renderer has no pump at all, so there the packet path
+                    // stays the only feeder.
+                    if (audioRenderer_ != nullptr) return;
+                    (void)DecodeIamfPacket(playbackPacket_);
+                    return;
+                }
+                DecodePacket(audioDecoder_, playbackPacket_, false, format_);
+            };
+            if (audioRenderer_ && (delayAudioUntilVideo || audioBuffered >= audioTargetBuffer100ns_)) {
+                if (delayAudioUntilVideo && audioPacketsFull) {
+                    decodeAudioPacket();
+                    av_packet_unref(playbackPacket_);
+                    return false;
+                }
+                auto* retained = av_packet_clone(playbackPacket_);
+                if (retained == nullptr) {
+                    av_packet_unref(playbackPacket_);
+                    Fail(FFFResult::NativeFailure, "Could not retain a bounded compressed audio packet.", "audio-decode");
+                    return false;
+                }
+                pendingAudioPacketBytes_ += static_cast<std::size_t>(std::max(retained->size, 0));
+                pendingAudioPackets_.push_back(retained);
+            } else {
                 decodeAudioPacket();
-                av_packet_unref(playbackPacket_);
-                return;
             }
-            auto* retained = av_packet_clone(playbackPacket_);
-            if (retained == nullptr) {
-                av_packet_unref(playbackPacket_);
-                Fail(FFFResult::NativeFailure, "Could not retain a bounded compressed audio packet.", "audio-decode");
-                return;
-            }
-            pendingAudioPacketBytes_ += static_cast<std::size_t>(std::max(retained->size, 0));
-            pendingAudioPackets_.push_back(retained);
-        } else {
-            decodeAudioPacket();
         }
+        else if (auxStream_ >= 0 && playbackPacket_->stream_index == auxStream_) {
+            // The auxiliary track is decoded on this worker, synchronously, and its
+            // frames go to their own bounded queue. It never enters the base-layer
+            // packet budget, bitrate counters or snapshot counters.
+            auxPacketDispatched = true;
+            DecodeAuxiliaryPacket(playbackPacket_);
+        }
+        if (disc_) disc_->DecodeSubtitle(playbackPacket_, format_);
+        av_packet_unref(playbackPacket_);
+        return true;
+    };
+    const int packetLimit = auxCatchUp ? MaximumAuxiliaryPacketsPerTick : 1;
+    for (int dispatched = 0; dispatched < packetLimit; ++dispatched) {
+        auxPacketDispatched = false;
+        if (!dispatchOnePacket()) return;
+        if (!auxCatchUp || !auxPacketDispatched) break;
     }
-    else if (auxStream_ >= 0 && playbackPacket_->stream_index == auxStream_) {
-        // The auxiliary track is decoded on this worker, synchronously, and its
-        // frames go to their own bounded queue. It never enters the base-layer
-        // packet budget, bitrate counters or snapshot counters.
-        DecodeAuxiliaryPacket(playbackPacket_);
-    }
-    if (disc_) disc_->DecodeSubtitle(playbackPacket_, format_);
-    av_packet_unref(playbackPacket_);
 }
 
 FFFResult PlayerSession::CompleteHardwareFallback(const char* failureMessage) noexcept {
@@ -7641,6 +9396,33 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
     if (decoder == nullptr) return FFFResult::Success;
     if (packet != nullptr && packet->size == 0 && packet->side_data_elems == 0)
         return FFFResult::Success;
+    const bool baseHardwareDecoder = video && decoder == videoDecoder_ &&
+        snapshot_.decodeMode == FFF3FPDecodeMode::Gpu;
+    // After a seek or a GPU packet rejection, do not hand NVDEC the middle of a GOP.
+    // H.264 open-GOP files and a reopened SMB reader can both expose a leading
+    // picture before the decoder's reference chain exists; the decoder answers that
+    // with AVERROR_EXTERNAL, which used to end as a permanent CPU session. Dropping
+    // to the next keyframe is the recovery, not a decoder switch.
+    if (baseHardwareDecoder && packet != nullptr && hardwareKeyframeGate_) {
+        if ((packet->flags & AV_PKT_FLAG_KEY) != 0) {
+            hardwareKeyframeGate_ = false;
+            hardwareKeyframeGatePackets_ = 0;
+        } else if (++hardwareKeyframeGatePackets_ <= 300) {
+            if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
+                std::fwprintf(stderr,
+                    L"[decode] gpu keyframe gate drop pts=%lld dts=%lld flags=0x%x n=%u\n",
+                    static_cast<long long>(packet->pts), static_cast<long long>(packet->dts),
+                    packet->flags, hardwareKeyframeGatePackets_);
+            }
+            return FFFResult::Success;
+        } else {
+            // A malformed index that never sets AV_PKT_FLAG_KEY must not turn the
+            // gate into a silent EOF. Ask the decoder once; its error handler now
+            // has a bounded recovery path of its own.
+            hardwareKeyframeGate_ = false;
+            hardwareKeyframeGatePackets_ = 0;
+        }
+    }
     if (video && decoder == videoDecoder_ && decoder->codec && !decoder->hw_device_ctx &&
         !disc_ && !staticImage_ && !animatedImage_ &&
         (std::strcmp(decoder->codec->name, "libdav1d") == 0 || decoder->codec_id == AV_CODEC_ID_HEVC) &&
@@ -7697,6 +9479,12 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
     auto receiveFrames = [&]() {
         int receiveResult = 0;
         while ((receiveResult = avcodec_receive_frame(decoder, frame)) >= 0) {
+            if (video && GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+                std::fwprintf(stderr,
+                    L"[seek] decoded frame pts=%lld flags=0x%x seek=%d\n",
+                    static_cast<long long>(frame->best_effort_timestamp),
+                    frame->flags, (seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 ||
+                        keyframeSeekPending_) ? 1 : 0);
             handleFrame(frame);
             av_frame_unref(frame);
             // A layer-selector item has already selected the only picture it
@@ -7742,7 +9530,11 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
         }
         if (receiveResult != AVERROR(EAGAIN) && receiveResult != AVERROR_EOF) {
             ++snapshot_.decodeErrors;
-            if (video && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu &&
+            if (video && decoder == videoDecoder_ &&
+                HandleVideoPacketError(decoder, packet, receiveResult,
+                    "receive-after-eagain") == FFFResult::Success)
+                return FFFResult::Success;
+            if (video && decoder == videoDecoder_ && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu &&
                 FallbackToSoftwareVideoDecoder(("The GPU stopped decoding the video stream: " +
                     FfmpegError(receiveResult) + "; playback continued with CPU decoding.").c_str()) == FFFResult::Success)
                 return FFFResult::Success;
@@ -7757,7 +9549,10 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
     }
     if (result < 0 && result != AVERROR_EOF) {
         ++snapshot_.decodeErrors;
-        if (video && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu &&
+        if (video && decoder == videoDecoder_ &&
+            HandleVideoPacketError(decoder, packet, result, "send") == FFFResult::Success)
+            return FFFResult::Success;
+        if (video && decoder == videoDecoder_ && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu &&
             FallbackToSoftwareVideoDecoder(("The GPU rejected a video packet: " +
                 FfmpegError(result) + "; playback continued with CPU decoding.").c_str()) == FFFResult::Success)
             return FFFResult::Success;
@@ -7777,9 +9572,29 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
     if (hardwareFallbackPending_) {
         return CompleteHardwareFallback("Could not fall back to CPU decoding after a GPU frame-transfer failure.");
     }
+    if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
+        if (baseHardwareDecoder && packet != nullptr &&
+            (packet->flags & AV_PKT_FLAG_KEY) != 0) {
+            // The decoder accepted and drained a keyframe: the reference chain is
+            // healthy and a later isolated rejection gets the same one-rebuild budget.
+            hardwarePacketErrorStreak_ = 0;
+            hardwareDecoderRecoveryAttempts_ = 0;
+            hardwarePacketErrorWindowStartMs_ = 0;
+        } else if (video && decoder == videoDecoder_ &&
+                   snapshot_.decodeMode == FFF3FPDecodeMode::Cpu) {
+            // CPU recovery is per-packet: any accepted packet proves the read position
+            // is usable again.
+            hardwarePacketErrorStreak_ = 0;
+            hardwarePacketErrorWindowStartMs_ = 0;
+        }
+    }
     if (result < 0 && result != AVERROR(EAGAIN) && result != AVERROR_EOF) ++snapshot_.decodeErrors;
     if (result != AVERROR(EAGAIN) && result != AVERROR_EOF && video &&
-        snapshot_.decodeMode == FFF3FPDecodeMode::Gpu &&
+        decoder == videoDecoder_ &&
+        HandleVideoPacketError(decoder, packet, result, "receive") == FFFResult::Success)
+        return FFFResult::Success;
+    if (result != AVERROR(EAGAIN) && result != AVERROR_EOF && video &&
+        decoder == videoDecoder_ && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu &&
         FallbackToSoftwareVideoDecoder(("The GPU stopped decoding the video stream: " +
             FfmpegError(result) + "; playback continued with CPU decoding.").c_str()) == FFFResult::Success)
         return FFFResult::Success;
@@ -7804,6 +9619,29 @@ bool PlayerSession::PumpVideoPresentation() noexcept {
         audioUnblockVideoGeneration_ == 0 && videoRenderer_.HasOutputWindow();
     if (playbackPreroll_ && !primesVisibleVideo) return false;
     if (primesVisibleVideo || position <= now + 20'000) {
+        // An active auxiliary request needs the paired EL frame before this
+        // base frame is consumed: on a GOP-interleaved dual-layer file the EL
+        // batch follows the BL batch, and presenting first would discard the
+        // base frame before the side data or composition arrives. Hold only
+        // while a pair can still come, with a hard timeout for a broken track.
+        const bool auxPairing = auxStream_ >= 0 &&
+            (auxLayerRequested_.load(std::memory_order_acquire) ||
+             auxMetadataRequested_.load(std::memory_order_acquire));
+        if (auxPairing && !demuxEnded_ && auxFramesDecoded_ > 0 && !auxPairWaitAbandoned_) {
+            const auto framePts = frame->best_effort_timestamp == AV_NOPTS_VALUE
+                ? frame->pts : frame->best_effort_timestamp;
+            if (!HasPairedAuxiliaryFrame(framePts)) {
+                if (auxPairWaitStartMs_ == 0) auxPairWaitStartMs_ = NowMs();
+                if (NowMs() - auxPairWaitStartMs_ <= AuxiliaryPairWaitBudgetMs) return false;
+                // A run of timeouts means this track is not going to deliver the
+                // pairings the caller expects. Present the frame and, once the
+                // run is long enough to rule out a one-off stall, stop holding.
+                if (++auxPairTimeouts_ >= 5) auxPairWaitAbandoned_ = true;
+            } else {
+                auxPairTimeouts_ = 0;
+            }
+        }
+        auxPairWaitStartMs_ = 0;
         videoFrameQueue_.pop_front();
         PresentVideoFrame(frame, format_);
         av_frame_unref(frame);
@@ -7816,8 +9654,8 @@ bool PlayerSession::PumpVideoPresentation() noexcept {
     const auto lookAhead = VideoFramePosition(videoFrameQueue_.back()) - now;
     const auto queueLimit = VideoQueueLimit();
     const auto saturated = videoFrameQueue_.size() >= std::max<std::size_t>(1, queueLimit - 1) ||
-        (videoFrameQueue_.size() >= MinimumQueuedVideoFrames &&
-            lookAhead >= TargetVideoLookAhead100ns);
+        (videoFrameQueue_.size() >= MinimumQueueFrames() &&
+            lookAhead >= performance_.VideoLookAhead100ns());
     // Continue demuxing toward audio while video is ahead, retaining compressed
     // video packets instead of several additional full decoded 4K frames.
     const auto audioNeedsData = audioRenderer_ &&
@@ -7853,6 +9691,55 @@ void PlayerSession::QueueVideoFrame(AVFrame* frame) noexcept {
     snapshot_.queuedVideoFrames = static_cast<std::uint32_t>(videoFrameQueue_.size());
 }
 
+void PlayerSession::TrimQueuedVideoForPause() noexcept {
+    videoRenderer_.TrimCachesForPause();
+    if (videoFrameQueue_.size() <= 1 && videoFramePool_.empty()) return;
+    const auto queuedDropped = videoFrameQueue_.size() > 1 ? videoFrameQueue_.size() - 1 : 0;
+    while (videoFrameQueue_.size() > 1) {
+        auto* frame = videoFrameQueue_.back();
+        videoFrameQueue_.pop_back();
+        av_frame_free(&frame);
+    }
+    // ClearVideoQueue normally parks frames in the reusable pool; a pause is the one
+    // point where keeping that pool defeats the purpose of shrinking. Destroy the
+    // pooled AVFrames too, otherwise the 4K/8K buffers stay resident even though the
+    // visible queue is one frame.
+    for (auto*& pooled : videoFramePool_) av_frame_free(&pooled);
+    videoFramePool_.clear();
+    clearedVideoFrames_ += queuedDropped;
+    snapshot_.queuedVideoFrames = static_cast<std::uint32_t>(videoFrameQueue_.size());
+}
+
+void PlayerSession::ReleaseSoftwareVideoDecoderForPause() noexcept {
+    if (!PauseDeepReclaimEnabled() || !SingleRouteProfileActive() || staticImage_ ||
+        videoDecoder_ == nullptr || snapshot_.decodeMode != FFF3FPDecodeMode::Cpu) return;
+    // Resume re-primes with a seek. At a very high RTT that seek is the expensive
+    // operation the pause was trying to avoid, so keep the decoder warm instead.
+    if (formatIo_ != nullptr && formatIo_->NetworkRttMs() >= 2000) return;
+    // The software decode worker keeps its own AVFrame and packet references;
+    // join it before the context disappears. The visible queue is already
+    // trimmed, so the only survivor is the picture the renderer is showing.
+    StopSoftwareVideoDecode();
+    avcodec_free_context(&videoDecoder_);
+    videoDecoderReleasedForPause_ = true;
+}
+
+bool PlayerSession::RestoreSoftwareVideoDecoderAfterPause() noexcept {
+    if (!videoDecoderReleasedForPause_) return true;
+    if (format_ == nullptr || videoStream_ < 0 ||
+        videoStream_ >= static_cast<std::int32_t>(format_->nb_streams)) return false;
+    if (videoDecoder_ != nullptr) avcodec_free_context(&videoDecoder_);
+    const auto result = OpenDecoder(format_, videoStream_, true, &videoDecoder_,
+        -1, nullptr, false);
+    if (result != FFFResult::Success || videoDecoder_ == nullptr) {
+        videoDecoderReleasedForPause_ = false;
+        return false;
+    }
+    snapshot_.decodeMode = FFF3FPDecodeMode::Cpu;
+    videoDecoderReleasedForPause_ = false;
+    return true;
+}
+
 void PlayerSession::ClearVideoQueue() noexcept {
     // docs/111 D-01: every call site of this function is a point where the timeline
     // the user wants on screen changes (seek, rung reopen, fallback, track switch,
@@ -7884,8 +9771,14 @@ void PlayerSession::ClearVideoQueue() noexcept {
     // picture and present the wrong one.
     framePtsIndex_.clear();
     framePtsIndexBase_ = 0;
-    // Same reasoning for the auxiliary layer: its queued frames and its
-    // per-index requests belong to the timeline that just ended.
+    seekIndexKeyframePts_ = AV_NOPTS_VALUE;
+    rebuildPacketIndex_ = false;
+    // Same reasoning for the auxiliary layer: its queued frames belong to the
+    // timeline that just ended. The latest composition request does not: it is
+    // the host/module's standing policy for this media, and dropping it makes
+    // auxLayerActive_ false after a seek, which also stops the side-data ring
+    // from refilling. FlushAuxiliaryLayer keeps that one request and rebases it
+    // to the new timeline.
     FlushAuxiliaryLayer();
     ClearPendingPackets();
 }
@@ -7913,6 +9806,22 @@ FFFResult PlayerSession::SetAuxiliaryComposition(
     return FFFResult::Success;
 }
 
+FFFResult PlayerSession::RequestAuxiliaryMetadata(const std::uint32_t enabled) noexcept {
+    // Guard the session lifecycle: arming the auxiliary layer before the media
+    // is ready, or after it has failed/closed, must not report Success. The
+    // valid set mirrors the other playback toggles (Ready/Playing/Paused/Ended).
+    const auto state = state_.load(std::memory_order_acquire);
+    if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
+        state != FFF3FPState::Paused && state != FFF3FPState::Ended)
+        return FFFResult::InvalidState;
+    // A plain session flag: no format knowledge, no ring mutation, no picture
+    // change. The worker opens the second stream when either this flag or a
+    // composition request is set; PresentVideoFrame forwards the paired
+    // auxiliary frame's side data only while this flag is set.
+    auxMetadataRequested_.store(enabled != 0, std::memory_order_release);
+    return FFFResult::Success;
+}
+
 bool PlayerSession::SelectAuxiliaryComposition(const std::int64_t frameIndex,
     AuxCompositionRequest& out) const noexcept {
     std::lock_guard lock(auxMutex_);
@@ -7933,21 +9842,45 @@ FFFResult PlayerSession::OpenAuxiliaryDecoder() noexcept {
     if (format_ == nullptr || videoStream_ < 0) return FFFResult::InvalidState;
     auxStream_ = FindAuxiliaryVideoStream(format_, videoStream_);
     if (auxStream_ < 0) return FFFResult::NotSupported;
-    // Software on purpose: the composition reference reads planar 10-bit
-    // samples, and the auxiliary track is small next to the base layer. The
-    // base layer keeps whatever hardware or software route it already chose.
-    const auto result = OpenDecoder(format_, auxStream_, true, &auxDecoder_, -1, nullptr, false);
-    if (result != FFFResult::Success) {
+    // Hardware first when the base layer already runs on the GPU. The auxiliary
+    // track supplies side data, and a hardware surface carries the same frame
+    // side data a software frame does: a D3D11 decode hands the per-frame
+    // metadata blobs back intact. Its 1080p software decode measured ~61
+    // points of one core, which was by far the largest cost of enabling the layer;
+    // the same decode on the video engine costs no CPU at all. Only a composition
+    // request needs the samples, and PresentVideoFrame transfers the surface back
+    // exactly there.
+    auxDecoderIsHardware_ = false;
+    FFFResult result = FFFResult::NotSupported;
+    if (!AuxiliarySoftwareDecodeForced() && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu) {
+        std::string hardwareFailure;
+        result = OpenHardwareVideoDecoder(format_, auxStream_, &auxDecoder_, &hardwareFailure);
+        auxDecoderIsHardware_ = result == FFFResult::Success && auxDecoder_ != nullptr;
+    }
+    if (!auxDecoderIsHardware_) {
+        // Software stays the guaranteed route: a track the GPU refuses (an exotic
+        // profile, no free decode session) still pairs, at the cost this layer has
+        // always paid. Same call the layer used before, so the fallback is exactly
+        // the old behaviour.
+        result = OpenDecoder(format_, auxStream_, true, &auxDecoder_, -1, nullptr, false);
+        auxDecoderIsHardware_ = false;
+    }
+    if (result != FFFResult::Success || auxDecoder_ == nullptr) {
         auxDecoder_ = nullptr;
         auxStream_ = -1;
-        return result;
+        auxDecoderIsHardware_ = false;
+        return result == FFFResult::Success ? FFFResult::NativeFailure : result;
     }
     if (auxDecodeFrame_ == nullptr) auxDecodeFrame_ = av_frame_alloc();
     if (auxDecodeFrame_ == nullptr) {
         avcodec_free_context(&auxDecoder_);
+        auxDecoderIsHardware_ = false;
         auxStream_ = -1;
         return FFFResult::NativeFailure;
     }
+    if (AuxiliaryTraceEnabled())
+        std::fprintf(stderr, "[aux] open stream=%d decoder=%s\n", auxStream_,
+            auxDecoderIsHardware_ ? "hardware" : "software");
     return FFFResult::Success;
 }
 
@@ -7955,36 +9888,72 @@ void PlayerSession::FlushAuxiliaryLayer() noexcept {
     if (auxDecoder_ != nullptr) avcodec_flush_buffers(auxDecoder_);
     for (auto& entry : auxFrameQueue_) av_frame_free(&entry.second);
     auxFrameQueue_.clear();
+    auxPairWaitStartMs_ = 0;
+    // A new timeline deserves a fresh judgement, but the EL decoder's own
+    // history does not reset: if the track produced nothing before the flush it
+    // still has nothing to pair with.
+    auxPairTimeouts_ = 0;
+    auxPairWaitAbandoned_ = false;
     if (auxDecodeFrame_ != nullptr) av_frame_unref(auxDecodeFrame_);
     std::lock_guard lock(auxMutex_);
-    auxCompositionRing_.clear();
+    // Keep the last request as a standing policy. A composition request is
+    // host/module state ("this stream has an EL layer, compose it with these
+    // parameters"), not a property of the old frame timeline. Dropping every
+    // entry here made auxLayerActive_ false after seek: the base layer kept
+    // presenting, but the side-data ring could no longer refill, so the module
+    // pump saw an empty ring forever and stopped baking. Rebase the retained
+    // policy to index 0 so SelectAuxiliaryComposition applies it immediately
+    // after the seek lands.
+    if (!auxCompositionRing_.empty()) {
+        auto retained = auxCompositionRing_.back();
+        retained.frameIndex = 0;
+        auxCompositionRing_.clear();
+        auxCompositionRing_.push_back(retained);
+    } else {
+        auxCompositionRing_.clear();
+    }
 }
 
 void PlayerSession::CloseAuxiliaryLayer() noexcept {
     FlushAuxiliaryLayer();
+    {
+        // Close is a real teardown: unlike seek, the standing policy must not
+        // survive into the next media or another video track.
+        std::lock_guard lock(auxMutex_);
+        auxCompositionRing_.clear();
+    }
     if (auxDecodeFrame_ != nullptr) av_frame_free(&auxDecodeFrame_);
     if (auxDecoder_ != nullptr) avcodec_free_context(&auxDecoder_);
     auxStream_ = -1;
     auxOpenAttempted_ = false;
+    auxCatchUpSuspended_ = false;
+    auxFramesDecoded_ = 0;
+    auxDecoderIsHardware_ = false;
+    auxPairTimeouts_ = 0;
+    auxPairWaitAbandoned_ = false;
     auxLayerRequested_.store(false, std::memory_order_release);
 }
 
-void PlayerSession::DecodeAuxiliaryPacket(AVPacket* packet) noexcept {
-    if (auxDecoder_ == nullptr || packet == nullptr) return;
-    if (auxDecodeFrame_ == nullptr) auxDecodeFrame_ = av_frame_alloc();
-    if (auxDecodeFrame_ == nullptr) return;
-    const auto sent = avcodec_send_packet(auxDecoder_, packet);
-    if (sent < 0 && sent != AVERROR(EAGAIN)) return;
+// One receive pass over the auxiliary decoder: everything it is currently holding
+// joins the pairing queue. Split out because a decoder whose packet slot is full
+// only accepts the next packet after a pass exactly like this one, and because the
+// end-of-stream drain needs the same body with no packet to send.
+void PlayerSession::ReceiveAuxiliaryFrames() noexcept {
+    if (auxDecoder_ == nullptr || auxDecodeFrame_ == nullptr) return;
     while (true) {
         const auto received = avcodec_receive_frame(auxDecoder_, auxDecodeFrame_);
         if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) break;
         if (received < 0) break;
+        ++auxFramesDecoded_;
         const auto pts = auxDecodeFrame_->best_effort_timestamp == AV_NOPTS_VALUE
             ? auxDecodeFrame_->pts : auxDecodeFrame_->best_effort_timestamp;
         auto* copy = av_frame_alloc();
         if (copy != nullptr && av_frame_ref(copy, auxDecodeFrame_) >= 0) {
             auxFrameQueue_.emplace_back(pts, copy);
-            while (auxFrameQueue_.size() > MaximumAuxiliaryQueuedFrames) {
+            const auto queueLimit = auxDecoderIsHardware_
+                ? MaximumAuxiliaryHardwareQueuedFrames
+                : MaximumAuxiliaryQueuedFrames;
+            while (auxFrameQueue_.size() > queueLimit) {
                 av_frame_free(&auxFrameQueue_.front().second);
                 auxFrameQueue_.pop_front();
             }
@@ -7993,6 +9962,43 @@ void PlayerSession::DecodeAuxiliaryPacket(AVPacket* packet) noexcept {
         }
         av_frame_unref(auxDecodeFrame_);
     }
+}
+
+void PlayerSession::DecodeAuxiliaryPacket(AVPacket* packet) noexcept {
+    if (auxDecoder_ == nullptr || packet == nullptr) return;
+    if (auxDecodeFrame_ == nullptr) auxDecodeFrame_ = av_frame_alloc();
+    if (auxDecodeFrame_ == nullptr) return;
+    const auto decodeStart = std::chrono::steady_clock::now();
+    auto sent = avcodec_send_packet(auxDecoder_, packet);
+    if (sent == AVERROR(EAGAIN)) {
+        // The decoder's single input slot was still occupied. Draining is the
+        // documented way out, and the retry is not optional: this packet owns
+        // exactly one enhancement frame, so dropping it here removes that frame's
+        // residual from the picture rather than merely delaying it.
+        ReceiveAuxiliaryFrames();
+        sent = avcodec_send_packet(auxDecoder_, packet);
+    }
+    if (sent < 0 && sent != AVERROR(EAGAIN)) return;
+    ReceiveAuxiliaryFrames();
+    auxCostDecode100ns_ += To100ns(std::chrono::steady_clock::now() - decodeStart);
+}
+
+// End of stream. The base decoder has always been flushed here (FlushAtEnd ->
+// DecodePacket(decoder, nullptr)); the auxiliary decoder was not, so the frames it
+// still holds -- a reorder depth's worth, 4 to 8 on HEVC -- never reached the
+// pairing queue and the last fraction of a second of a dual-layer title played
+// without its enhancement layer.
+void PlayerSession::DrainAuxiliaryDecoder() noexcept {
+    if (auxDecoder_ == nullptr) return;
+    if (auxDecodeFrame_ == nullptr) auxDecodeFrame_ = av_frame_alloc();
+    if (auxDecodeFrame_ == nullptr) return;
+    if (avcodec_send_packet(auxDecoder_, nullptr) < 0) {
+        // Already draining or in an error state: a pass still hands over whatever
+        // became available, and an empty pass is harmless.
+        ReceiveAuxiliaryFrames();
+        return;
+    }
+    ReceiveAuxiliaryFrames();
 }
 
 AVFrame* PlayerSession::TakeAuxiliaryFrame(const std::int64_t basePts,
@@ -8034,6 +10040,33 @@ AVFrame* PlayerSession::TakeAuxiliaryFrame(const std::int64_t basePts,
         auxFrameQueue_.pop_front();
     }
     return result;
+}
+
+bool PlayerSession::HasPairedAuxiliaryFrame(const std::int64_t basePts) const noexcept {
+    // An empty queue does not mean "nothing to wait for": on a GOP-interleaved
+    // dual-layer file the EL batch for this very GOP has simply not been demuxed
+    // yet. Reporting ready here let the base layer run a whole batch ahead, and
+    // every later pairing attempt found only stale EL frames. Only a missing
+    // stream/timestamp is genuinely unpairable; an empty queue is "not yet".
+    if (auxStream_ < 0 || format_ == nullptr ||
+        videoStream_ < 0 || basePts == AV_NOPTS_VALUE)
+        return true;
+    if (auxFrameQueue_.empty()) return false;
+    const auto* auxiliary = format_->streams[auxStream_];
+    const auto* base = format_->streams[videoStream_];
+    if (auxiliary == nullptr || base == nullptr) return true;
+    const auto target = av_rescale_q(basePts, base->time_base, auxiliary->time_base);
+    const auto period = lastVideoFrameDuration100ns_ > 0 ? lastVideoFrameDuration100ns_ : 1'000'000;
+    auto tolerance = av_rescale_q(period,
+        AVRational{1, static_cast<int>(TicksPerSecond)}, auxiliary->time_base);
+    if (tolerance <= 0) tolerance = 1;
+    for (const auto& entry : auxFrameQueue_) {
+        const auto pts = entry.first;
+        if (pts == AV_NOPTS_VALUE) continue;
+        const auto distance = pts >= target ? pts - target : target - pts;
+        if (distance <= tolerance) return true;
+    }
+    return false;
 }
 
 void PlayerSession::ClearSideDataRing() noexcept {    std::lock_guard lock(sideDataMutex_);
@@ -8490,13 +10523,26 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     if (nextIndex < 0) nextIndex = 0;
     if (pts != AV_NOPTS_VALUE) {
         if (rebuildingFrameIndex_) {
-            // During an out-of-window SeekFrame rebuild, the rolling PTS table
-            // is rebuilt from the stream start. Its absolute index must follow
-            // the decoded ordinal rather than the deque's local size.
-            nextIndex = std::max<std::int64_t>(0, snapshot_.frameIndex + 1);
-            auto indexed = std::lower_bound(framePtsIndex_.begin(), framePtsIndex_.end(), pts);
-            if (indexed == framePtsIndex_.end() || *indexed != pts)
-                framePtsIndex_.insert(indexed, pts);
+            if (rebuildPacketIndex_) {
+                // The rebuild now indexes every video packet, including the
+                // non-reference pictures AVDISCARD_NONREF drops. Place the
+                // decoded picture in that absolute PTS table instead of counting
+                // only the pictures that survived the skip.
+                auto indexed = std::lower_bound(framePtsIndex_.begin(), framePtsIndex_.end(), pts);
+                if (indexed == framePtsIndex_.end() || *indexed != pts)
+                    indexed = framePtsIndex_.insert(indexed, pts);
+                nextIndex = framePtsIndexBase_ +
+                    static_cast<std::int64_t>(std::distance(framePtsIndex_.begin(), indexed));
+            } else {
+                // During an out-of-window SeekFrame rebuild without the packet
+                // index, the rolling PTS table is rebuilt from the stream start.
+                // Its absolute index must follow the decoded ordinal rather than
+                // the deque's local size.
+                nextIndex = std::max<std::int64_t>(0, snapshot_.frameIndex + 1);
+                auto indexed = std::lower_bound(framePtsIndex_.begin(), framePtsIndex_.end(), pts);
+                if (indexed == framePtsIndex_.end() || *indexed != pts)
+                    framePtsIndex_.insert(indexed, pts);
+            }
         } else if (framePtsIndex_.empty() || pts > framePtsIndex_.back()) {
             framePtsIndex_.push_back(pts);
             nextIndex = framePtsIndexBase_ + static_cast<std::int64_t>(framePtsIndex_.size() - 1);
@@ -8517,9 +10563,17 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     // position on screen the seek did not ask for. A preview is the one exception -- it
     // is allowed through precisely so the wait for the exact target has something to
     // show. Everything downstream then treats it as a picture without a timeline move.
+    //
+    // A frame-index seek has two shapes. Inside the rolling index, DoSeek installs
+    // the target PTS too, so time is the authority; comparing the local PTS ordinal
+    // against the caller's absolute frame number would never present the target. A
+    // rebuild outside the window has no absolute frame number available until the
+    // prefix reaches it, so it must keep the ordinal gate.
+    const bool frameOrdinalGate = seekTargetFrame_ >= 0 &&
+        (rebuildingFrameIndex_ || seekTarget100ns_ < 0);
     if (!seekPreview &&
         ((!keyframeSeekPending_ && seekTarget100ns_ >= 0 && position < seekTarget100ns_) ||
-         (seekTargetFrame_ >= 0 && nextIndex < seekTargetFrame_))) { snapshot_.frameIndex = nextIndex; return; }
+         (frameOrdinalGate && nextIndex < seekTargetFrame_))) { snapshot_.frameIndex = nextIndex; return; }
     // Frame-seek anchor: with the PTS table now rebuilt from the seek's keyframe the
     // window offset is 0, so the target picture would be numbered from the keyframe
     // instead of by the ordinal the caller asked for. Pin it once, here, at the moment
@@ -8544,6 +10598,31 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     // A preview frame is about to be replaced by the target on the timeline, and the
     // window offset it was numbered against is about to be re-anchored, so caching its
     // side data would file it under an index the target will later own.
+    // A demuxer BACKWARD seek is documented to land on a keyframe, but a broken
+    // index or an open-GOP file can hand the decoder a dependent picture. Do not
+    // satisfy a keyframe seek with that picture: keep decoding until the decoder
+    // actually emits a key frame. This check is codec-gated because some decoders
+    // (notably the current VVC path) do not populate key flags reliably.
+    if (keyframeSeekPending_ && owner != nullptr && videoStream_ >= 0 &&
+        owner->streams[videoStream_] != nullptr &&
+        SeekSkipCodecSupported(owner->streams[videoStream_]->codecpar->codec_id) &&
+        !(frame->flags & AV_FRAME_FLAG_KEY)) {
+        // Some HEVC paths (and cache-replayed packets) omit AV_FRAME_FLAG_KEY
+        // on the decoder output even though the demuxer landed on the requested
+        // keyframe. A picture at or past the requested keyframe timestamp is a
+        // usable landing; refusing it leaves keyframeSeekPending_ set forever.
+        const bool reachedTarget = seekTarget100ns_ >= 0 &&
+            position != AV_NOPTS_VALUE &&
+            position + (lastVideoFrameDuration100ns_ > 0
+                ? lastVideoFrameDuration100ns_ : 166667) >= seekTarget100ns_;
+        if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+            std::fwprintf(stderr,
+                L"[seek] keyframe candidate pos=%.3f target=%.3f flags=0x%x accept=%d\n",
+                static_cast<double>(position) / 10'000.0,
+                static_cast<double>(seekTarget100ns_) / 10'000.0,
+                frame->flags, reachedTarget ? 1 : 0);
+        if (!reachedTarget) return;
+    }
     if (!seekPreview) CacheFrameSideData(frame, nextIndex);
 
     if (keyframeSeekPending_) {
@@ -8556,6 +10635,7 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
         keyframeSeekPending_ = false;
         seekTarget100ns_ = -1;
         seekTargetFrame_ = -1;
+        cacheSeekActive_ = false;
         ResetClock(position);
         if (audioRenderer_) { ResetTempo(position); audioRenderer_->Reset(position); }
     }
@@ -8834,17 +10914,107 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     AVFrame* auxiliaryFrame = nullptr;
     FFF3FPAuxiliaryComposition auxiliaryComposition{};
     bool elCompositionRequested = false;
-    if (auxLayerRequested_.load(std::memory_order_acquire)) {
+    const bool auxMetadataRequested =
+        auxMetadataRequested_.load(std::memory_order_acquire);
+    const bool auxLayerActive =
+        auxLayerRequested_.load(std::memory_order_acquire);
+    if (auxLayerActive || auxMetadataRequested) {
         AuxCompositionRequest request{};
-        if (SelectAuxiliaryComposition(nextIndex, request)) {
-            elCompositionRequested = request.enabled != 0;
-            if (elCompositionRequested) {
-                auxiliaryFrame = TakeAuxiliaryFrame(pts, owner);
-                auxiliaryComposition = FFF3FPAuxiliaryComposition{
-                    sizeof(FFF3FPAuxiliaryComposition),
-                    FFF3FP_AUXILIARY_COMPOSITION_VERSION, nextIndex,
-                    request.enabled, request.residualCenter, request.residualShift,
-                    request.maxValue};
+        const bool hasRequest = auxLayerActive &&
+            SelectAuxiliaryComposition(nextIndex, request);
+        elCompositionRequested = hasRequest && request.enabled != 0;
+        if (elCompositionRequested) {
+            auxiliaryFrame = TakeAuxiliaryFrame(pts, owner);
+            // A composition request is the only reader that needs the auxiliary
+            // SAMPLES. When the renderer can sample the decoder's surface, the frame
+            // travels there untouched -- no readback, no repack -- and the samples
+            // only ever exist on the GPU. The CPU path below is the fallback: an
+            // 8-bit layer, a foreign device, or a backend that cannot import it.
+            const bool surfaceComposable = auxiliaryFrame != nullptr &&
+                IsHardwareFrame(auxiliaryFrame) &&
+                videoRenderer_.CanComposeAuxiliaryFromSurface(auxiliaryFrame);
+            if (auxiliaryFrame != nullptr && IsHardwareFrame(auxiliaryFrame) &&
+                !surfaceComposable) {
+                AVFrame* transferred = av_frame_alloc();
+                const auto transferStart = std::chrono::steady_clock::now();
+                if (transferred != nullptr &&
+                    av_hwframe_transfer_data(transferred, auxiliaryFrame, 0) >= 0) {
+                    auxCostTransfer100ns_ +=
+                        To100ns(std::chrono::steady_clock::now() - transferStart);
+                    // The transfer brings the samples only: on this libavutil the
+                    // returned frame arrived with nb_side_data == 0, so every
+                    // side-data blob was lost and the side-data ring went empty --
+                    // the pump then had nothing to bake and withdrew its table.
+                    // Copy the properties explicitly (side data, timestamps,
+                    // colour tags) instead of trusting the transfer to do it.
+                    av_frame_copy_props(transferred, auxiliaryFrame);
+                    av_frame_free(&auxiliaryFrame);
+                    auxiliaryFrame = transferred;
+                } else {
+                    // No samples means no composition for this frame: hand the
+                    // renderer nothing rather than a surface it cannot sample.
+                    av_frame_free(&transferred);
+                    av_frame_free(&auxiliaryFrame);
+                }
+            }
+            // The surface's software format is P010; the renderer reads planar.
+            if (auxiliaryFrame != nullptr && auxiliaryFrame->format == AV_PIX_FMT_P010LE) {
+                const auto repackStart = std::chrono::steady_clock::now();
+                AVFrame* planar = RepackP010ToPlanar(auxiliaryFrame);
+                auxCostRepack100ns_ += To100ns(std::chrono::steady_clock::now() - repackStart);
+                if (planar != nullptr) {
+                    av_frame_free(&auxiliaryFrame);
+                    auxiliaryFrame = planar;
+                }
+            }
+            auxiliaryComposition = FFF3FPAuxiliaryComposition{
+                sizeof(FFF3FPAuxiliaryComposition),
+                FFF3FP_AUXILIARY_COMPOSITION_VERSION, nextIndex,
+                request.enabled, request.residualCenter, request.residualShift,
+                request.maxValue};
+        } else if (auxMetadataRequested && !seekPreview) {
+            // Metadata-only pairing: the frame is consumed and its side data
+            // filed under this presentation index, but the renderer still
+            // receives no composition parameter, so the picture is unchanged.
+            auxiliaryFrame = TakeAuxiliaryFrame(pts, owner);
+        }
+        if (auxiliaryFrame != nullptr && auxMetadataRequested && !seekPreview)
+            CacheFrameSideData(auxiliaryFrame, nextIndex);
+        if (auxiliaryFrame != nullptr) ++auxPairHits_;
+        else ++auxPairMisses_;
+        // One line a second is enough to tell a pairing stall from a decode stall:
+        // `queue` frozen at the limit means the EL decoder stopped producing, a
+        // growing `timeouts` with a healthy queue means the two timelines disagree.
+        if (AuxiliaryTraceEnabled()) {
+            static std::uint64_t lastAuxTraceMs = 0;
+            const auto traceNowMs = ::GetTickCount64();
+            if (traceNowMs - lastAuxTraceMs >= 1000u) {
+                lastAuxTraceMs = traceNowMs;
+                std::fprintf(stderr,
+                    "[aux] idx=%lld queue=%zu decoded=%lld hits=%lld misses=%lld pair=%s hw=%d timeouts=%lld abandoned=%d\n",
+                    static_cast<long long>(nextIndex), auxFrameQueue_.size(),
+                    static_cast<long long>(auxFramesDecoded_),
+                    static_cast<long long>(auxPairHits_),
+                    static_cast<long long>(auxPairMisses_),
+                    auxiliaryFrame != nullptr ? "hit" : "miss",
+                    auxDecoderIsHardware_ ? 1 : 0,
+                    static_cast<std::int64_t>(auxPairTimeouts_),
+                    auxPairWaitAbandoned_ ? 1 : 0);
+                static std::uint64_t lastCostDecode = 0;
+                static std::uint64_t lastCostTransfer = 0;
+                static std::uint64_t lastCostRepack = 0;
+                const auto costMs = [](const std::uint64_t ticks) noexcept {
+                    return static_cast<double>(ticks) / 10000.0;
+                };
+                std::fprintf(stderr,
+                    "[aux] cost/s decode=%.1fms transfer=%.1fms repack=%.1fms frames=%llu\n",
+                    costMs(auxCostDecode100ns_ - lastCostDecode),
+                    costMs(auxCostTransfer100ns_ - lastCostTransfer),
+                    costMs(auxCostRepack100ns_ - lastCostRepack),
+                    static_cast<unsigned long long>(auxFramesDecoded_));
+                lastCostDecode = auxCostDecode100ns_;
+                lastCostTransfer = auxCostTransfer100ns_;
+                lastCostRepack = auxCostRepack100ns_;
             }
         }
     }
@@ -8929,7 +11099,9 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
                 static_cast<unsigned long long>(GetTickCount64() - seekProfileStartTick_));
         seekProfileStartTick_ = 0;
         seekTarget100ns_ = -1; seekTargetFrame_ = -1; keyframeSeekPending_ = false;
+        cacheSeekActive_ = false;
         rebuildingFrameIndex_ = false;
+        rebuildPacketIndex_ = false;
     }
 }
 
@@ -9464,6 +11636,9 @@ void PlayerSession::FlushAtEnd() noexcept {
     if (!draining_) {
         draining_ = true;
         if (videoDecoder_) DecodePacket(videoDecoder_, nullptr, true, format_);
+        // The enhancement decoder carries the same reorder delay as the base one and
+        // is not reached by DecodePacket above, so it has to be emptied explicitly.
+        if (auxDecoder_ != nullptr) DrainAuxiliaryDecoder();
         if (SoftwareVideoDecodePending()) return;
         if (audioBlockedUntilVideoFrame_ && videoFrameQueue_.empty())
             ReleaseAudioWithoutVideo();
@@ -9537,8 +11712,518 @@ void PlayerSession::FlushAtEnd() noexcept {
     SetState(FFF3FPState::Ended, "end"); Emit(FFF3FPEvent::PlaybackEnded, "{}");
 }
 
+bool PlayerSession::TryCacheBackedSeek(const std::int64_t position100ns,
+    const std::int64_t targetFrame, const bool exact) noexcept {
+    if (format_ == nullptr || videoStream_ < 0 || videoDecoder_ == nullptr) return false;
+    if (disc_ != nullptr || staticImage_ || rawStill_ != nullptr || growingInput_ ||
+        realtimeInput_ || externalFormat_ != nullptr || iamfDecoder_ != nullptr)
+        return false;
+
+    const auto* stream = format_->streams[videoStream_];
+    if (stream == nullptr) return false;
+    const auto timestamp = av_rescale_q(position100ns + TimelineOrigin100ns(format_),
+        AVRational{1, static_cast<int>(TicksPerSecond)}, stream->time_base);
+    if (!packetCache_.Covers(videoStream_, timestamp)) return false;
+
+    // 200000 packets is far above what a 512 MiB cache can hold for normal
+    // bitrates; the cap only bounds pathological tiny-packet streams.
+    auto packets = packetCache_.CopyFromKeyframeToLatest(videoStream_, timestamp, 200000);
+    if (packets.empty()) return false;
+
+    cachedSeekPackets_ = std::move(packets);
+    cachedSeekPacketIndex_ = 0;
+    cacheSeekActive_ = true;
+    const auto generation = snapshot_.timelineGeneration + 1;
+    snapshot_.timelineGeneration = generation;
+    // Drop the old history only after the replay vector took its own shared
+    // references. Future pushes belong to the new generation.
+    packetCache_.Reset(generation);
+
+    if (inputCachePaused_) {
+        inputCachePaused_ = false;
+        if (audioRenderer_ && state_.load() == FFF3FPState::Playing)
+            audioRenderer_->SetPaused(false);
+        Emit(FFF3FPEvent::OperationCompleted, "{\"operation\":\"buffering\",\"active\":false}");
+    }
+    inputStarvedSinceMs_ = 0;
+    inputReadBlocked_ = false;
+    snapshot_.waitingForInput = 0;
+    skipWindowStart100ns_ = 0;
+    skipDeficitWindows_ = 0;
+    ResetTempo(position100ns);
+    std::fill(lastPacketDts_.begin(), lastPacketDts_.end(), AV_NOPTS_VALUE);
+    // The replay pass below re-feeds the auxiliary decoder alongside the base,
+    // so suspend the normal catch-up race once the cache seek is known to land.
+    if (snapshot_.frameIndex > 0) auxCatchUpSuspended_ = true;
+    ClearVideoQueue();
+    ResetBitRateTracking();
+    if (videoDecoder_) avcodec_flush_buffers(videoDecoder_);
+    if (audioDecoder_) avcodec_flush_buffers(audioDecoder_);
+    TryAudioHeadroomBorrow();
+    asrShadowErrors_ = 0;
+    asrShadowDisabled_ = false;
+    internalAudioDecodeErrorCount_ = 0;
+    seekTarget100ns_ = position100ns;
+    seekTargetFrame_ = targetFrame;
+    keyframeSeekPending_ = !exact && videoStream_ >= 0;
+    seekReadRetryStartMs_ = GetTickCount64();
+    seekTargetUnresolved_ = false;
+    draining_ = false;
+    seekPreviewAllowed_ = false;
+    seekPreviewPresented_ = false;
+    seekPreviewMargin100ns_ = SeekPreviewMargin100ns();
+    demuxEnded_ = audioDecoderDrained_ = externalAudioDrained_ = audioClockFinished_ = false;
+    ArmAudioUntilVideoFrame();
+    lastVideoFrameDuration100ns_ = 0;
+    // The replay starts at the keyframe, not at the requested position; the
+    // demux timeline origin must stay the same because cached packets carry
+    // their original container timestamps.
+    nextUntimedVideoPosition100ns_ = position100ns;
+    snapshot_.position100ns = position100ns;
+    snapshot_.frameIndex = targetFrame >= 0 && position100ns > 0 ? targetFrame - 1 : -1;
+    NoteTapGeneration();
+    ResetClock(position100ns);
+    if (audioRenderer_) audioRenderer_->Reset(position100ns);
+    if (state_.load() == FFF3FPState::Ended)
+        SetState(FFF3FPState::Paused, "seek-cache");
+    else
+        PublishSnapshot();
+    NotePassthroughSeek();
+    if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+        std::fwprintf(stderr, L"[seek] cache replay target=%.3fms packets=%zu generation=%llu\n",
+            static_cast<double>(position100ns) / 10'000.0, cachedSeekPackets_.size(),
+            static_cast<unsigned long long>(generation));
+    return true;
+}
+bool PlayerSession::TryByteKeyframeSeek(const std::int64_t position100ns) noexcept {
+    // Experimental path: direct AVIO seek to an index entry skips matroska's
+    // cluster-state restoration and can corrupt the reference chain. Keep it
+    // opt-in until the demuxer state reset is proven across containers.
+    if (GetEnvironmentVariableW(L"FFF_KEYFRAME_BYTE_SEEK", nullptr, 0) == 0)
+        return false;
+    if (format_ == nullptr || format_->pb == nullptr || videoStream_ < 0 ||
+        format_->streams[videoStream_] == nullptr) return false;
+    if ((format_->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0) return false;
+    auto* stream = format_->streams[videoStream_];
+    const auto targetTimestamp = av_rescale_q(position100ns,
+        AVRational{1, static_cast<int>(TicksPerSecond)}, stream->time_base);
+    const auto index = av_index_search_timestamp(stream, targetTimestamp,
+        AVSEEK_FLAG_BACKWARD);
+    const auto* entry = index >= 0 ? avformat_index_get_entry(stream, index) : nullptr;
+    if (entry == nullptr || (entry->flags & AVINDEX_KEYFRAME) == 0 ||
+        entry->pos < 0) return false;
+    // Prefer the demuxer's byte-seek entry point: it restores matroska cluster
+    // state, unlike a bare avio_seek followed by avformat_flush (which starts
+    // mid-cluster and breaks the HEVC reference chain).
+    if (av_seek_frame(format_, videoStream_, static_cast<std::int64_t>(entry->pos),
+            AVSEEK_FLAG_BYTE | AVSEEK_FLAG_BACKWARD) < 0)
+        return false;
+    format_->pb->eof_reached = 0;
+    format_->pb->error = 0;
+    ClearVideoQueue();
+    ResetBitRateTracking();
+    if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
+    if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
+    if (videoDecoder_) avcodec_flush_buffers(videoDecoder_);
+    if (audioDecoder_) avcodec_flush_buffers(audioDecoder_);
+    hardwareKeyframeGate_ = videoStream_ >= 0 && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu;
+    hardwareKeyframeGatePackets_ = 0;
+    hardwarePacketErrorStreak_ = 0;
+    hardwareDecoderRecoveryAttempts_ = 0;
+    hardwarePacketErrorWindowStartMs_ = 0;
+    TryAudioHeadroomBorrow();
+    asrShadowErrors_ = 0;
+    asrShadowDisabled_ = false;
+    internalAudioDecodeErrorCount_ = 0;
+    draining_ = false;
+    seekTarget100ns_ = position100ns;
+    seekTargetFrame_ = -1;
+    keyframeSeekPending_ = true;
+    seekReadRetryStartMs_ = GetTickCount64();
+    seekTargetUnresolved_ = false;
+    seekPreviewAllowed_ = false;
+    seekPreviewPresented_ = false;
+    seekPreviewMargin100ns_ = SeekPreviewMargin100ns();
+    demuxEnded_ = audioDecoderDrained_ = externalAudioDrained_ = audioClockFinished_ = false;
+    ArmAudioUntilVideoFrame();
+    lastVideoFrameDuration100ns_ = 0;
+    nextUntimedVideoPosition100ns_ = position100ns;
+    snapshot_.position100ns = position100ns;
+    snapshot_.frameIndex = -1;
+    NoteTapGeneration();
+    ResetClock(position100ns);
+    if (audioRenderer_) audioRenderer_->Reset(position100ns);
+    PublishSnapshot();
+    NotePassthroughSeek();
+    if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+        std::fwprintf(stderr,
+            L"[seek] byte-keyframe pos=%lld keyframePos=%lld keyframeTs=%lld targetTs=%lld\n",
+            static_cast<long long>(position100ns),
+            static_cast<long long>(entry->pos),
+            static_cast<long long>(entry->timestamp),
+            static_cast<long long>(targetTimestamp));
+    return true;
+}
+void PlayerSession::ResetKeyframeSidecar() noexcept {
+    keyframeSidecar_.clear();
+    keyframeSidecarLoaded_ = false;
+    keyframeSidecarStream_ = -1;
+    keyframeSidecarPayloadOffset_ = 0;
+}
+
+bool PlayerSession::LoadKeyframeIndexSidecar() noexcept {
+    if (keyframeSidecarLoaded_) return !keyframeSidecar_.empty();
+    ResetKeyframeSidecar();
+    if (format_ == nullptr || videoStream_ < 0 || format_->streams[videoStream_] == nullptr)
+        return false;
+    wchar_t environmentPath[1024] = {};
+    const auto environmentLength = GetEnvironmentVariableW(
+        L"FFF_KEYFRAME_INDEX", environmentPath,
+        static_cast<DWORD>(std::size(environmentPath)));
+    std::filesystem::path path;
+    if (environmentLength > 0 && environmentLength < std::size(environmentPath)) {
+        path = environmentPath;
+    } else if (!networkInput_) {
+        path = FromUtf8(mediaPath_.c_str());
+        path += L".fffidx";
+    } else {
+        // Remote media has no adjacent file to inspect. Keep the sidecar in a
+        // stable per-URL cache slot; the builder is responsible for populating
+        // it, while lookup stays read-only and cheap.
+        wchar_t localAppData[1024] = {};
+        const auto localAppDataLength = GetEnvironmentVariableW(
+            L"LOCALAPPDATA", localAppData,
+            static_cast<DWORD>(std::size(localAppData)));
+        std::uint64_t hash = 1469598103934665603ull;
+        for (const auto character : mediaPath_) {
+            hash ^= static_cast<std::uint8_t>(character);
+            hash *= 1099511628211ull;
+        }
+        wchar_t cacheName[32] = {};
+        std::swprintf(cacheName, std::size(cacheName), L"%016llx.fffidx",
+            static_cast<unsigned long long>(hash));
+        if (localAppDataLength > 0 && localAppDataLength < std::size(localAppData)) {
+            path = std::filesystem::path(localAppData) / L"FFF" /
+                L"KeyframeIndex" / cacheName;
+        } else {
+            path = std::filesystem::temp_directory_path() /
+                L"FFF-KeyframeIndex" / cacheName;
+        }
+    }
+    if (path.empty()) return false;
+    std::ifstream input(path);
+    if (!input) return false;
+    int timeBaseNumerator = 1;
+    int timeBaseDenominator = 1000;
+    int declaredStream = -1;
+    int declaredCount = -1;
+    int declaredPayloadOffset = -1;
+    std::int64_t declaredMediaSize = -1;
+    std::vector<KeyframeSidecarEntry> parsed;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        if (line.rfind("FFFKEYFRAME", 0) == 0) continue;
+        if (line.rfind("stream=", 0) == 0) {
+            declaredStream = std::atoi(line.c_str() + 7);
+            continue;
+        }
+        if (line.rfind("time_base=", 0) == 0) {
+            std::sscanf(line.c_str() + 10, "%d/%d", &timeBaseNumerator, &timeBaseDenominator);
+            continue;
+        }
+        if (line.rfind("payload_offset=", 0) == 0) {
+            declaredPayloadOffset = std::atoi(line.c_str() + 15);
+            continue;
+        }
+        if (line.rfind("media_size=", 0) == 0) {
+            declaredMediaSize = std::atoll(line.c_str() + 11);
+            continue;
+        }
+        if (line.rfind("count=", 0) == 0) {
+            declaredCount = std::atoi(line.c_str() + 6);
+            continue;
+        }
+        long long position = 0;
+        long long timestamp = 0;
+        int size = 0;
+        unsigned flags = 0;
+        if (std::sscanf(line.c_str(), "%lld %lld %d %u", &position, &timestamp, &size, &flags) != 4)
+            continue;
+        if (position < 0 || timestamp < 0 || size <= 0) continue;
+        KeyframeSidecarEntry entry;
+        entry.position = position;
+        entry.timestamp = timestamp;
+        entry.size = size;
+        entry.flags = flags;
+        parsed.push_back(entry);
+    }
+    if (declaredStream < 0 || declaredStream >= static_cast<int>(format_->nb_streams) ||
+        timeBaseNumerator <= 0 || timeBaseDenominator <= 0 || parsed.empty())
+        return false;
+    if (declaredCount > 0 && parsed.size() != static_cast<std::size_t>(declaredCount))
+        return false;
+    if (declaredStream != videoStream_) {
+        // A sidecar for another video track is not interchangeable: its packet
+        // positions and timestamps describe a different stream.
+        return false;
+    }
+    const auto actualMediaSize = avio_size(format_->pb);
+    if (declaredMediaSize > 0 && actualMediaSize > 0 && declaredMediaSize != actualMediaSize) {
+        if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+            std::fwprintf(stderr, L"[seek] sidecar rejected: media size %lld != %lld\n",
+                static_cast<long long>(declaredMediaSize),
+                static_cast<long long>(actualMediaSize));
+        return false;
+    }
+    auto* stream = format_->streams[videoStream_];
+    const AVRational sourceTimeBase{timeBaseNumerator, timeBaseDenominator};
+    std::sort(parsed.begin(), parsed.end(), [](const auto& left, const auto& right) {
+        return left.timestamp < right.timestamp;
+    });
+    keyframeSidecar_.reserve(parsed.size());
+    for (const auto& entry : parsed) {
+        KeyframeSidecarEntry converted = entry;
+        converted.timestamp = av_rescale_q(entry.timestamp, sourceTimeBase, stream->time_base);
+        if (!keyframeSidecar_.empty() &&
+            keyframeSidecar_.back().timestamp == converted.timestamp)
+            continue;
+        keyframeSidecar_.push_back(converted);
+        // The sidecar gives the generic seeker a usable index even when the
+        // remote demuxer only parsed the first cluster. It is additive: a
+        // container that already has cues keeps them.
+        (void)av_add_index_entry(stream, converted.position, converted.timestamp,
+            converted.size, 0, AVINDEX_KEYFRAME);
+    }
+    keyframeSidecarStream_ = declaredStream;
+    if (declaredPayloadOffset < 0) {
+        const std::string_view demuxerName =
+            format_->iformat != nullptr && format_->iformat->name != nullptr
+            ? format_->iformat->name : "";
+        declaredPayloadOffset = demuxerName.find("matroska") != std::string_view::npos ? 4 : 0;
+    }
+    keyframeSidecarPayloadOffset_ = std::clamp(declaredPayloadOffset, 0, 32);
+    if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+        std::fwprintf(stderr, L"[seek] sidecar loaded entries=%zu stream=%d declared=%d count=%d payloadOffset=%d\n",
+            keyframeSidecar_.size(), videoStream_, declaredStream, declaredCount,
+            keyframeSidecarPayloadOffset_);
+    keyframeSidecarLoaded_ = true;
+    return !keyframeSidecar_.empty();
+}
+
+bool PlayerSession::TryDirectKeyframePreview(const std::int64_t position100ns) noexcept {
+    if (!LoadKeyframeIndexSidecar() || format_ == nullptr || format_->pb == nullptr ||
+        videoDecoder_ == nullptr || videoStream_ < 0 ||
+        (format_->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0)
+        return false;
+    auto* stream = format_->streams[videoStream_];
+    if (stream == nullptr) return false;
+    const auto targetTimestamp = av_rescale_q(position100ns,
+        AVRational{1, static_cast<int>(TicksPerSecond)}, stream->time_base);
+    const auto upper = std::upper_bound(keyframeSidecar_.begin(), keyframeSidecar_.end(),
+        targetTimestamp, [](const std::int64_t value, const KeyframeSidecarEntry& entry) {
+            return value < entry.timestamp;
+        });
+    if (upper == keyframeSidecar_.begin()) return false;
+    const auto& entry = *(upper - 1);
+    if ((entry.flags & AVINDEX_KEYFRAME) == 0) return false;
+    if (entry.size <= 0 || entry.size > 16 * 1024 * 1024) return false;
+
+    StopInputPump();
+    // The packet below is read from an AVIO offset chosen for the preview, not
+    // from the demuxer's playback position. Any subsequent Play must run a real
+    // seek before it can start the input pump again.
+    demuxerNeedsResync_ = true;
+    cacheSeekActive_ = false;
+    cachedSeekPackets_.clear();
+    cachedSeekPacketIndex_ = 0;
+    if (closeRequested_.load(std::memory_order_acquire)) return false;
+    if (formatIo_) formatIo_->ClearAbort();
+    SharedFileInput::ClearNestedAbortIo(this);
+    if (formatIo_ && formatIo_->IsHttp() && !formatIo_->HttpSeekable()) return false;
+    if (!growingInput_) StopSoftwareVideoDecode();
+    if (!RestoreSoftwareVideoDecoderAfterPause()) return false;
+    if (videoDecoder_ == nullptr || videoDecoder_->hw_device_ctx != nullptr) return false;
+
+    const auto payloadOffset = keyframeSidecarPayloadOffset_;
+    if (payloadOffset < 0 || payloadOffset > 32 ||
+        entry.size > 16 * 1024 * 1024 - payloadOffset) return false;
+    const auto rawSize = static_cast<std::size_t>(payloadOffset) +
+        static_cast<std::size_t>(entry.size);
+    std::vector<std::uint8_t> raw(rawSize);
+    bool rawReady = false;
+    if (formatIo_ != nullptr && formatIo_->IsHttp()) {
+        std::string readError;
+        rawReady = formatIo_->ReadAtExact(entry.position, raw.data(),
+            static_cast<int>(rawSize), readError);
+    } else {
+        auto* pb = format_->pb;
+        if (avio_seek(pb, entry.position, SEEK_SET) >= 0) {
+            const auto deadline = GetTickCount64() + 30000;
+            int rawOffset = 0;
+            while (rawOffset < static_cast<int>(rawSize)) {
+                const auto read = avio_read(pb, raw.data() + rawOffset,
+                    static_cast<int>(rawSize) - rawOffset);
+                if (read < 0) {
+                    if (read == AVERROR(EAGAIN) && GetTickCount64() < deadline) {
+                        Sleep(2);
+                        continue;
+                    }
+                    break;
+                }
+                if (read == 0) break;
+                rawOffset += read;
+            }
+            rawReady = rawOffset == static_cast<int>(rawSize);
+        }
+    }
+    if (!rawReady) return false;
+    if (payloadOffset >= 4 && (raw[payloadOffset - 1] & 0x80) == 0)
+        return false;
+    AVPacket* packet = av_packet_alloc();
+    if (packet == nullptr || av_new_packet(packet, entry.size) < 0) {
+        if (packet != nullptr) av_packet_free(&packet);
+        return false;
+    }
+    std::memcpy(packet->data, raw.data() + payloadOffset,
+        static_cast<std::size_t>(entry.size));
+    packet->stream_index = videoStream_;
+    packet->pts = entry.timestamp;
+    packet->dts = entry.timestamp;
+    packet->flags |= AV_PKT_FLAG_KEY;
+
+    ClearVideoQueue();
+    ResetBitRateTracking();
+    avcodec_flush_buffers(videoDecoder_);
+    if (audioDecoder_) avcodec_flush_buffers(audioDecoder_);
+    TryAudioHeadroomBorrow();
+    asrShadowErrors_ = 0;
+    asrShadowDisabled_ = false;
+    internalAudioDecodeErrorCount_ = 0;
+    draining_ = false;
+    const auto directTarget100ns =
+        StreamTimestampPosition100ns(format_, videoStream_, entry.timestamp);
+    seekTarget100ns_ = directTarget100ns;
+    seekTargetFrame_ = -1;
+    keyframeSeekPending_ = true;
+    seekReadRetryStartMs_ = GetTickCount64();
+    seekTargetUnresolved_ = false;
+    seekPreviewAllowed_ = false;
+    seekPreviewPresented_ = false;
+    seekPreviewMargin100ns_ = SeekPreviewMargin100ns();
+    demuxEnded_ = audioDecoderDrained_ = externalAudioDrained_ = audioClockFinished_ = false;
+    ArmAudioUntilVideoFrame();
+    lastVideoFrameDuration100ns_ = 0;
+    nextUntimedVideoPosition100ns_ = directTarget100ns;
+    snapshot_.position100ns = directTarget100ns;
+    snapshot_.frameIndex = -1;
+    NoteTapGeneration();
+    ResetClock(directTarget100ns);
+    if (audioRenderer_) audioRenderer_->Reset(directTarget100ns);
+    PublishSnapshot();
+    NotePassthroughSeek();
+
+    const auto before = videoRenderer_.PresentedVideoFrames();
+    auto result = DecodePacket(videoDecoder_, packet, true, format_);
+    if (result == FFFResult::Success && videoRenderer_.PresentedVideoFrames() == before)
+        result = DecodePacket(videoDecoder_, nullptr, true, format_);
+    av_packet_free(&packet);
+    if (result != FFFResult::Success || videoRenderer_.PresentedVideoFrames() == before) {
+        keyframeSeekPending_ = false;
+        seekTarget100ns_ = -1;
+        seekTargetFrame_ = -1;
+        PublishSnapshot();
+        return false;
+    }
+    if (state_.load() != FFF3FPState::Playing)
+        SetState(FFF3FPState::Paused, "seek-keyframe-preview");
+    if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+        std::fwprintf(stderr,
+            L"[seek] direct keyframe preview pos=%lld size=%d target=%.3fms\n",
+            static_cast<long long>(entry.position), entry.size,
+            static_cast<double>(directTarget100ns) / 10'000.0);
+    return true;
+}
+
 FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t targetFrame,
-    const bool exact, const bool restartNetworkInput) noexcept {
+    const bool exact, const bool restartNetworkInput,
+    const bool preferKeyframeByteSeek) noexcept {
+    // A pause released the software decoder; a seek while paused must reopen it
+    // before the cache path or any decode can touch the stream.
+    if (!RestoreSoftwareVideoDecoderAfterPause()) {
+        ReportError(FFFResult::NativeFailure,
+            "Could not reopen the software video decoder for seek.", "seek");
+        return FFFResult::NativeFailure;
+    }
+    // P2-2: try the packet cache before touching the demuxer. A hit replays the
+    // retained GOP and leaves the input thread and its queue intact. A sidecar
+    // preview has already moved the demuxer away from its playback position, so
+    // it must force a real seek even if the cache still covers the target.
+    const bool forceDemuxerSeek = demuxerNeedsResync_;
+    if (!forceDemuxerSeek && format_ != nullptr) {
+        const auto clampTarget = std::clamp<std::int64_t>(
+            position, 0, snapshot_.durationKnown ? snapshot_.duration100ns : position);
+        if (TryCacheBackedSeek(clampTarget, targetFrame, exact)) return FFFResult::Success;
+    }
+    // A round trip longer than the seek deadline cannot produce a useful frame
+    // seek without blocking the worker for tens of seconds. Fail it up front,
+    // before StopInputPump, so playback keeps reading and the UI never waits on
+    // a doomed request. 10 s links still take the normal path.
+    //
+    // The fast gate uses the RTT LOWER bound (max(measured RTT, elapsed wait on
+    // the in-flight request)) rather than the last measured value: before the
+    // first request returns the measured RTT is 0/unknown, which let a 30 s link
+    // walk past the guard. An in-flight request already older than 1 s cannot
+    // deliver a useful frame seek, so reject it then. The 20 s measured-RTT check
+    // stays as a supplementary fallback for links whose pending request has not
+    // been tracked yet.
+    if (formatIo_ != nullptr && networkInput_ && !growingInput_ && !realtimeInput_ &&
+        position != snapshot_.position100ns) {
+        const auto rttLowerBound = formatIo_->NetworkRttLowerBoundMs();
+        const auto measuredRtt = formatIo_->NetworkRttMs();
+        if (rttLowerBound >= 1000 || measuredRtt >= 20000) {
+            if (GetEnvironmentVariableW(L"FFF_HTTP_TRACE", nullptr, 0))
+                std::fwprintf(stderr,
+                    L"[http] seek rejected: rttLowerBound=%u measured=%u ms exceeds useful limit\n",
+                    rttLowerBound, measuredRtt);
+            ++snapshot_.incompleteReads;
+            Emit(FFF3FPEvent::OperationCompleted, "{\"operation\":\"seek-unavailable\"}");
+            PublishSnapshot();
+            return FFFResult::NotSupported;
+        }
+    }
+    cachedSeekPackets_.clear();
+    cachedSeekPacketIndex_ = 0;
+    cacheSeekActive_ = false;
+    // The input thread is the only av_read_frame caller. Stop it before touching
+    // the demuxer's read position/reopen path; DecodeUntilSeekTarget restarts it
+    // when the new timeline has landed.
+    StopInputPump();
+    if (closeRequested_.load(std::memory_order_acquire)) return FFFResult::NotSupported;
+    if (formatIo_) formatIo_->ClearAbort();
+    SharedFileInput::ClearNestedAbortIo(this);
+    // A 200-only HTTP source has a forward-only response. FFmpeg cannot seek
+    // it, and pretending otherwise turns a user seek into a Failed session.
+    // Report the operation as unavailable and leave the current timeline intact.
+    if (GetEnvironmentVariableW(L"FFF_HTTP_TRACE", nullptr, 0))
+        std::fwprintf(stderr, L"[http] doseek io=%p http=%d seekable=%d pos=%lld\n",
+            static_cast<void*>(formatIo_.get()),
+            formatIo_ && formatIo_->IsHttp() ? 1 : 0,
+            formatIo_ && formatIo_->HttpSeekable() ? 1 : 0,
+            static_cast<long long>(position));
+    if (formatIo_ && formatIo_->IsHttp() && !formatIo_->HttpSeekable()) {
+        if (GetEnvironmentVariableW(L"FFF_HTTP_TRACE", nullptr, 0))
+            std::fwprintf(stderr, L"[http] seek rejected: forward-only source\n");
+        if (position == snapshot_.position100ns) {
+            PublishSnapshot();
+            return FFFResult::Success;
+        }
+        ++snapshot_.incompleteReads;
+        Emit(FFF3FPEvent::OperationCompleted, "{\"operation\":\"seek-unavailable\"}");
+        PublishSnapshot();
+        return FFFResult::NotSupported;
+    }
     if (!growingInput_) StopSoftwareVideoDecode();
     if (disc_) {
         if (!disc_->Seek(position)) { ReportError(FFFResult::NotSupported, "This disc position cannot be seeked.", "seek"); return FFFResult::NotSupported; }
@@ -9554,6 +12239,8 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     position = std::clamp<std::int64_t>(position, 0, snapshot_.durationKnown ? snapshot_.duration100ns : position);
     // Still-image seek is a no-op: single-image demuxers have no seekable timeline.
     if (staticImage_) { PublishSnapshot(); return FFFResult::Success; }
+    if (preferKeyframeByteSeek && !exact && !fragmentedMp4_ &&
+        TryByteKeyframeSeek(position)) return FFFResult::Success;
     // Network seek is a stop-and-restart, not a salvage: the current demuxer and
     // its read-ahead pipeline are closed outright, then the same path is reopened
     // on a fresh reader. The av_seek_frame below therefore runs against an empty
@@ -9561,14 +12248,30 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     // The pump already collapses bursts to the newest target, so a rapid second
     // seek reopens once more from that latest target rather than replaying the
     // intermediate one.
-    if (restartNetworkInput && networkInput_ && !growingInput_ && format_ != nullptr) {
+    if (restartNetworkInput && networkInput_ && !realtimeInput_ && !growingInput_ &&
+        format_ != nullptr && !(formatIo_ && formatIo_->IsHttp())) {
         // Reopen gets the open budget, not the tighter seek budget: a fresh SMB
         // handshake and header parse are part of starting over, and cutting them
         // off at 6 s would turn a slow share into a failed session. The seek
         // budget starts once the new demuxer is in hand.
-        ScopedInputDeadline reopenDeadline(inputDeadlineTick_, NetworkOpenDeadlineMs);
+        ScopedInputDeadline reopenDeadline(inputDeadlineTick_,
+            ioOptionsConfigured_ && ioOptions_.openDeadlineMs != 0
+                ? ioOptions_.openDeadlineMs : NetworkOpenDeadlineMs);
+        if (closeRequested_.load(std::memory_order_acquire)) return FFFResult::NotSupported;
         if (!ReopenNetworkInputForSeek()) return FFFResult::FfmpegFailure;
-        seekDeadline.emplace(inputDeadlineTick_, NetworkSeekDeadlineMs);
+        if (closeRequested_.load(std::memory_order_acquire)) return FFFResult::NotSupported;
+        seekDeadline.emplace(inputDeadlineTick_,
+            ioOptionsConfigured_ && ioOptions_.seekDeadlineMs != 0
+                ? ioOptions_.seekDeadlineMs : NetworkSeekDeadlineMs);
+    }
+    if (!seekDeadline && networkInput_ && !realtimeInput_ && !growingInput_ &&
+        formatIo_ != nullptr && formatIo_->IsHttp()) {
+        // HTTP used to rely only on per-Range timeouts, so av_seek_frame could
+        // chain several retries without one overall budget. Keep the same
+        // seek-wide deadline that SMB gets.
+        seekDeadline.emplace(inputDeadlineTick_,
+            ioOptionsConfigured_ && ioOptions_.seekDeadlineMs != 0
+                ? ioOptions_.seekDeadlineMs : NetworkSeekDeadlineMs);
     }
     auto decodeStartPosition = position;
     SeekStageProfile seekProfile(position);
@@ -9703,10 +12406,29 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     inputReadBlocked_ = false;
     snapshot_.waitingForInput = 0;
     std::fill(lastPacketDts_.begin(), lastPacketDts_.end(), AV_NOPTS_VALUE);
+    // The seek already proved it can land, and the target pass feeds the EL
+    // alongside the base; keep the catch-up race off from this point.
+    if (snapshot_.frameIndex > 0) auxCatchUpSuspended_ = true;
     ClearVideoQueue();
     ResetBitRateTracking();
+    if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
+    if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
     if (videoDecoder_) avcodec_flush_buffers(videoDecoder_);
     if (audioDecoder_) avcodec_flush_buffers(audioDecoder_);
+    // A demuxer seek is only as good as its landing. H.264 open-GOP files, an
+    // inaccurate MP4 index and a reopened SMB reader can all put a leading picture
+    // before the clean IDR. Hardware decoders reject that state; make the first
+    // accepted video packet a keyframe so the reference chain starts defined.
+    hardwareKeyframeGate_ = videoStream_ >= 0 && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu;
+    hardwareKeyframeGatePackets_ = 0;
+    hardwarePacketErrorStreak_ = 0;
+    hardwareDecoderRecoveryAttempts_ = 0;
+    hardwarePacketErrorWindowStartMs_ = 0;
+    if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
+        std::fwprintf(stderr, L"[seek] hardware keyframe gate=%d mode=%d\n",
+            hardwareKeyframeGate_ ? 1 : 0,
+            snapshot_.decodeMode == FFF3FPDecodeMode::Gpu ? 1 : 0);
+    }
     // docs/111 D-04: the seek just flushed both queues, and the refill burst is what
     // the borrow exists for. It is time-boxed and returns itself once the queue is fed.
     TryAudioHeadroomBorrow();
@@ -9720,6 +12442,8 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     internalAudioDecodeErrorCount_ = 0;
     seekTarget100ns_ = position; seekTargetFrame_ = targetFrame;
     keyframeSeekPending_ = !exact && videoStream_ >= 0; draining_ = false;
+    seekReadRetryStartMs_ = GetTickCount64();
+    seekTargetUnresolved_ = false;
     // Arm the preview for this seek only. Read the switch once per seek instead of
     // per decoded frame: GetEnvironmentVariableW is a syscall and this path runs
     // inside the decode loop.
@@ -9804,6 +12528,7 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     // seek target (the module re-waits for the next complete frame).
     NotePassthroughSeek();
     seekProfile.Mark("done");
+    demuxerNeedsResync_ = false;
     return FFFResult::Success;
 }
 
@@ -10119,9 +12844,23 @@ bool PlayerSession::ShouldPreviewSeekFrame(const AVFrame* frame,
 }
 
 void PlayerSession::DecodeUntilSeekTarget(const bool timeSliced) noexcept {
-    if (format_ == nullptr || videoDecoder_ == nullptr) return;
+    if (format_ == nullptr || videoDecoder_ == nullptr) {
+        // Audio-only seeks have no video chain to rebuild; the input pump is the
+        // only reader and can resume immediately.
+        (void)StartInputPump();
+        return;
+    }
     if (playbackPacket_ == nullptr) playbackPacket_ = av_packet_alloc();
     if (playbackPacket_ == nullptr) return;
+    // A CPU fallback reached from this pass must not recursively enter DoSeek:
+    // the seek target, the input-pump stop and the demuxer read position are all
+    // owned by this loop. Save/restore also keeps a nested target pass safe.
+    struct SeekDecodeScope {
+        bool& flag;
+        bool previous;
+        explicit SeekDecodeScope(bool& target) : flag(target), previous(target) { flag = true; }
+        ~SeekDecodeScope() { flag = previous; }
+    } seekDecodeScope(inSeekDecode_);
     // 时间片：批量臂一次 tick 解完整个 GOP 前缀，期间 worker 不回主泵——命令
     // （暂停/停止/换轨）与快照发布全程停摆，长 GOP 大跳可阻塞数百 ms 以上。
     // 250 ms 一片：实测 4K 跳 2 秒整段批量 170 ms，绝大多数 seek 一片完成；超长
@@ -10131,34 +12870,89 @@ void PlayerSession::DecodeUntilSeekTarget(const bool timeSliced) noexcept {
     const auto batchDeadline = timeSliced
         ? std::chrono::steady_clock::now() + std::chrono::milliseconds(250)
         : std::chrono::steady_clock::time_point::max();
+    // FFF_SEEK_PROFILE evidence: packets read and pictures the decoder actually
+    // produced during this direct pass. A NONREF pass that helps must lower the
+    // second number while keeping the same target picture.
+    const auto seekDecodedFramesStart = seekDecodedFrames_;
+    std::uint64_t seekPacketsRead = 0;
+    std::uint64_t seekPacketsFed = 0;
+    // Open-GOP HEVC can hand back leading pictures whose PTS precedes the
+    // keyframe the demuxer seek landed on. They are not part of the target
+    // timeline: counting them in the packet-side PTS index shifts every
+    // ordinal after the seek by the leading-picture depth. Anchor the index at
+    // the first video keyframe and reject anything earlier. This anchor is a
+    // member, not a local: FFF_SEEK_BATCH can split a seek into several 250 ms
+    // passes, and a later pass starts mid-GOP where no new key packet appears.
+    // ClearVideoQueue resets it when a new timeline starts.
     // ---- seek 期间的跳帧 ----
     // 精确 seek 只要「目标帧 + 它的参考链」。参考链之外的非参考帧既不上屏、也不被任何
     // 后续帧引用，逐帧重建它们是纯浪费：实测 4K HEVC（has_b_frames=3、GOP 2 s）跳 2 秒，
     // 全解 115 帧 / 11.2 s，只解参考帧 58 帧 / 7.2 s（-36%）。靠近目标时必须恢复全解：
     // 目标帧自己可能就是非参考帧，跳过它就落不到目标上。
     // 只对 H.264/HEVC 启用：AV1/VP9 的「一个包 = 一帧」不成立（show_existing_frame /
-    // superframe），按包时间估算的安全边界不适用。
+    // superframe），按包时间估算的安全边界不适用；VVC 的原生解码器目前没有
+    // AVDISCARD/skip_frame 分支，而且帧标记还不稳定。硬件路线由 SeekSkipRouteSupported
+    // 收口：D3D11VA 与 D3D12VA 默认启用，其他后端保持 opt-in。
     const auto seekCodecId = videoStream_ >= 0 && format_->streams[videoStream_] != nullptr
         ? format_->streams[videoStream_]->codecpar->codec_id : AV_CODEC_ID_NONE;
+    const auto seekFieldOrder = videoStream_ >= 0 && format_->streams[videoStream_] != nullptr
+        ? format_->streams[videoStream_]->codecpar->field_order : AV_FIELD_UNKNOWN;
     wchar_t seekSkipEnv[8] = {};
     const auto seekSkipEnvLength = GetEnvironmentVariableW(L"FFF_SEEK_SKIP", seekSkipEnv, 8);
     // 同 FFF_SEEK_BATCH：以 '0' 开头一律关闭。
     const bool seekSkipAllowed =
         !(seekSkipEnvLength > 0 && seekSkipEnv[0] == L'0');
-    const bool seekSkipEnabled = seekSkipAllowed && seekTarget100ns_ >= 0 &&
-        seekTargetFrame_ < 0 && !keyframeSeekPending_ &&
-        (seekCodecId == AV_CODEC_ID_H264 || seekCodecId == AV_CODEC_ID_HEVC);
+    // Time seek with a concrete target, plus frame-index seek. Out-of-window
+    // SeekFrame also qualifies when the progressive packet index can carry the
+    // absolute ordinal across the pictures NONREF drops; snapping that rebuild
+    // back to a decoded-count gate would make every skipped picture shift the
+    // target and land on the wrong frame.
+    const bool seekSkipTarget = seekTarget100ns_ >= 0 && !keyframeSeekPending_;
+    // Interlaced/field-coded streams are not one packet per picture: the packet
+    // PTS index above is progressive-only, so skipping NONREF would make
+    // PresentVideoFrame's ordinal fall behind the decoded presentation order.
+    // Field order is explicit for real interlaced content; keep the optimization
+    // only when the stream declares progressive frames.
+    const bool seekSkipEnabled = seekSkipAllowed && seekSkipTarget &&
+        seekFieldOrder == AV_FIELD_PROGRESSIVE &&
+        SeekSkipCodecSupported(seekCodecId) && SeekSkipRouteSupported(videoDecoder_);
+    // Restore the borrowed skip_frame on every exit path. Fast scrubbing can
+    // supersede this pass or hit a read error half way through; those returns
+    // used to leave AVDISCARD_NONREF behind for normal playback.
+    struct SeekSkipRestore final {
+        PlayerSession* self;
+        bool active;
+        ~SeekSkipRestore() {
+            if (active) self->RestoreSeekSkipRung();
+        }
+    } seekSkipRestore{this, seekSkipEnabled};
+    // An out-of-window SeekFrame needs the packet-side ordinal table, because
+    // NONREF pictures it drops never reach PresentVideoFrame and therefore never
+    // advance the decoded-count index. The same progressive one-packet-per-frame
+    // rule that makes the time-seek anchor safe applies here.
+    const bool rebuildPacketIndex = rebuildingFrameIndex_ && seekSkipEnabled;
+    rebuildPacketIndex_ = rebuildPacketIndex;
     // 重排深度决定「提前多少」恢复全解：解码器要先攒够参考帧才会输出目标帧，
     // 只留一两帧余量会在 B 帧金字塔上把目标帧跳掉。预览帧用同一把尺子：离目标
     // 不足这个距离时不预览，否则预览帧会紧接着被目标帧覆盖，白付一次 vblank。
     const auto seekNearMargin100ns = seekSkipEnabled ? SeekPreviewMargin100ns() : 0;
+    const auto framePeriod100ns = videoStream_ >= 0 && format_->streams[videoStream_] != nullptr
+        ? StreamFramePeriod100ns(format_->streams[videoStream_]) : 0;
+    const auto seekNearMarginFrames = framePeriod100ns > 0
+        ? (seekNearMargin100ns + framePeriod100ns - 1) / framePeriod100ns : 0;
     const auto setSeekSkip = [this](const AVDiscard discard) {
         // 软件解码卸载线程向同一上下文送包，字段必须在同一把锁下写。
         std::lock_guard lock(softwareVideoCodecMutex_);
         // DecodePacket may replace the context during a GPU fallback.
         if (videoDecoder_ != nullptr) videoDecoder_->skip_frame = discard;
     };
-    while ((seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 || keyframeSeekPending_) && !terminate_) {
+    // EAGAIN from a short HTTP Range response is a retryable read, not the
+    // end of the seek. Keep one bound for the whole direct pass so a server
+    // that never delivers the next range cannot spin the worker forever.
+    constexpr auto kSeekEagainBudget = std::chrono::seconds(30);
+    if (seekReadRetryStartMs_ == 0) seekReadRetryStartMs_ = GetTickCount64();
+    while ((seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 || keyframeSeekPending_) &&
+        !terminate_ && !closeRequested_.load(std::memory_order_acquire)) {
         // A newer fast-forward/rewind target makes the current reference-chain
         // rebuild useless. Return without clearing seekTarget100ns_: RunSeekPump
         // immediately installs the newest target (and DoSeek flushes the old
@@ -10167,16 +12961,91 @@ void PlayerSession::DecodeUntilSeekTarget(const bool timeSliced) noexcept {
             return;
         }
         if (std::chrono::steady_clock::now() >= batchDeadline) break;
-        if (av_read_frame(format_, playbackPacket_) < 0) {
+        // A cache-backed seek leaves the input pump and the demuxer at the
+        // cached tail. The paused decode path must drain that replay first,
+        // otherwise it would read future packets while reporting a target
+        // position it never decoded.
+        int seekReadResult = 0;
+        if (cachedSeekPacketIndex_ < cachedSeekPackets_.size()) {
+            av_packet_unref(playbackPacket_);
+            const auto& cached = cachedSeekPackets_[cachedSeekPacketIndex_++];
+            if (cached == nullptr || av_packet_ref(playbackPacket_, cached.get()) < 0) {
+                seekReadResult = AVERROR(ENOMEM);
+            } else {
+                seekReadResult = 0;
+            }
+            if (cachedSeekPacketIndex_ >= cachedSeekPackets_.size()) {
+                cachedSeekPackets_.clear();
+                cachedSeekPacketIndex_ = 0;
+            }
+        } else {
+            if (!cachedSeekPackets_.empty()) {
+                cachedSeekPackets_.clear();
+                cachedSeekPacketIndex_ = 0;
+            }
+            // A cache replay leaves the live queue intact. When the cached
+            // tail is exhausted, consume that queue instead of calling
+            // av_read_frame directly (which would skip every packet the pump
+            // has already read ahead).
+            if (inputPump_ && !PopInputPumpPacket(playbackPacket_, seekReadResult)) {
+                seekReadResult = av_read_frame(format_, playbackPacket_);
+            } else if (!inputPump_) {
+                seekReadResult = av_read_frame(format_, playbackPacket_);
+            }
+        }
+        if (seekReadResult < 0) {
+            if (seekReadResult == AVERROR(EAGAIN)) {
+                // Short 206 ranges and transient socket states are not EOF.
+                // Retry inside the same pass; a time-sliced caller will break
+                // at its batch deadline and resume with the target intact.
+                av_packet_unref(playbackPacket_);
+                if (closeRequested_.load(std::memory_order_acquire) ||
+                    terminate_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (GetTickCount64() - seekReadRetryStartMs_ >=
+                    static_cast<ULONGLONG>(kSeekEagainBudget.count() * 1000)) {
+                    Fail(FFFResult::FfmpegFailure,
+                        "Network read did not make progress while seeking; the seek target is still pending.",
+                        "seek");
+                    return;
+                }
+                if (timeSliced && std::chrono::steady_clock::now() >= batchDeadline) break;
+                Sleep(2);
+                continue;
+            }
+            if (seekReadResult == AVERROR_EXIT) {
+                // A newer seek/close cancelled this read. The command that
+                // owns the new generation will re-arm the target.
+                av_packet_unref(playbackPacket_);
+                return;
+            }
+            if (networkInput_ && seekReadResult != AVERROR_EOF) {
+                // A network timeout/EIO is not a successful landing. Reporting
+                // it here prevents the old behavior of clearing the target and
+                // emitting a seek completion for a frame that was never decoded.
+                av_packet_unref(playbackPacket_);
+                if (!closeRequested_.load(std::memory_order_acquire) &&
+                    !terminate_.load(std::memory_order_acquire)) {
+                    Fail(FFFResult::FfmpegFailure,
+                        "Could not read media packets while seeking: " + FfmpegError(seekReadResult),
+                        "seek");
+                }
+                return;
+            }
             // Delayed B-frames may contain the target nearest EOF. Drain once,
             // then clear any still-unfulfilled seek so later playback does not
             // remain permanently on the seeking path.
             DecodePacket(videoDecoder_, nullptr, true, format_);
             if (seekTarget100ns_ >= 0 || seekTargetFrame_ >= 0 || keyframeSeekPending_) {
+                seekTargetUnresolved_ = true;
                 seekTarget100ns_ = -1;
                 seekTargetFrame_ = -1;
                 keyframeSeekPending_ = false;
+                cacheSeekActive_ = false;
+                seekReadRetryStartMs_ = 0;
                 rebuildingFrameIndex_ = false;
+                rebuildPacketIndex_ = false;
                 PublishSnapshot();
             }
             break;
@@ -10187,34 +13056,80 @@ void PlayerSession::DecodeUntilSeekTarget(const bool timeSliced) noexcept {
             return;
         }
         if (playbackPacket_->stream_index == videoStream_) {
+            ++seekPacketsRead;
             if (seekSkipEnabled) {
                 const auto packetTs = playbackPacket_->pts != AV_NOPTS_VALUE
                     ? playbackPacket_->pts : playbackPacket_->dts;
                 const auto packetPosition = packetTs == AV_NOPTS_VALUE ? seekTarget100ns_
                     : StreamTimestampPosition100ns(format_, videoStream_, packetTs);
-                setSeekSkip(packetPosition + seekNearMargin100ns >= seekTarget100ns_
-                    ? AVDISCARD_DEFAULT : AVDISCARD_NONREF);
                 // 补索引：被跳过的帧不上屏，也就不会走 PresentVideoFrame 的索引维护。
                 // 只对 H.264/HEVC 的渐进流做——它们的「一个包 = 一帧」成立，索引才不会多算。
-                if (!rebuildingFrameIndex_) {
-                    const auto* seekStream = format_->streams[videoStream_];
-                    const auto packetTs = playbackPacket_->pts != AV_NOPTS_VALUE
-                        ? playbackPacket_->pts : playbackPacket_->dts;
+                // 外窗 SeekFrame 的重建臂还要用这个索引当绝对序号；跳过非参考帧后，
+                // PresentVideoFrame 不能再用「已解出多少帧」来数目标。
+                const auto* seekStream = format_->streams[videoStream_];
+                std::int64_t packetOrdinal = -1;
+                if (!rebuildingFrameIndex_ || rebuildPacketIndex) {
+                    if (seekIndexKeyframePts_ == AV_NOPTS_VALUE &&
+                        (playbackPacket_->flags & AV_PKT_FLAG_KEY) != 0)
+                        seekIndexKeyframePts_ = packetTs;
                     if (seekStream != nullptr &&
-                        seekStream->codecpar->field_order == AV_FIELD_PROGRESSIVE)
+                        seekStream->codecpar->field_order == AV_FIELD_PROGRESSIVE &&
+                        seekIndexKeyframePts_ != AV_NOPTS_VALUE &&
+                        packetTs != AV_NOPTS_VALUE && packetTs >= seekIndexKeyframePts_) {
                         IndexVideoPacketTimestamp(packetTs);
+                        if (rebuildPacketIndex) {
+                            auto indexed = std::lower_bound(framePtsIndex_.begin(),
+                                framePtsIndex_.end(), packetTs);
+                            if (indexed != framePtsIndex_.end() && *indexed == packetTs)
+                                packetOrdinal = framePtsIndexBase_ +
+                                    static_cast<std::int64_t>(
+                                        std::distance(framePtsIndex_.begin(), indexed));
+                        }
+                    }
                 }
+                // 帧序号重建时用帧数余量，而不是 seekTarget100ns_ 的时间余量：
+                // DoSeek(0, targetFrame) 的时间目标是 0，拿它比较会永远命中恢复全解。
+                const bool nearTarget = rebuildPacketIndex && seekTargetFrame_ >= 0
+                    ? (packetOrdinal < 0 ||
+                        packetOrdinal + seekNearMarginFrames >= seekTargetFrame_)
+                    : packetPosition + seekNearMargin100ns >= seekTarget100ns_;
+                setSeekSkip(nearTarget ? AVDISCARD_DEFAULT : AVDISCARD_NONREF);
             }
             DecodePacket(videoDecoder_, playbackPacket_, true, format_);
+            ++seekPacketsFed;
+        }
+        else if (auxStream_ >= 0 && playbackPacket_->stream_index == auxStream_) {
+            // The direct seek pass is the only reader while the target is being
+            // rebuilt. Feed the EL stream through the same packets, otherwise the
+            // base decoder lands on the target while the auxiliary queue is still
+            // empty; the normal pump then races the EL decoder ahead of the base
+            // timeline and the pair can never meet. Keeping both decoders on the
+            // same read position lets the bounded aux queue carry the target and
+            // its preceding reorder frames into playback.
+            DecodeAuxiliaryPacket(playbackPacket_);
         }
         av_packet_unref(playbackPacket_);
     }
     if (seekSkipEnabled) {
-        // 还原成阶梯当前档位：这个字段是借用来的，留着 NONREF 会让恢复播放的前几帧被
-        // 静默丢掉（EvaluateVideoSkipRung 只看 appliedSkipRung_，不会重写同值上下文）。
-        const auto restore = appliedSkipRung_ == 0 ? AVDISCARD_DEFAULT :
-            (appliedSkipRung_ == 1 ? AVDISCARD_NONREF : AVDISCARD_NONKEY);
-        setSeekSkip(restore);
+        // Restore the ladder's current rung; this is the normal-exit counterpart
+        // of SeekSkipRestore above.
+        RestoreSeekSkipRung();
+        seekSkipRestore.active = false;
+    }
+    if (SeekProfileEnabled()) {
+        std::fprintf(stderr,
+            "[seek-profile] decode packetsRead=%llu packetsFed=%llu frames=%llu skip=%d\n",
+            static_cast<unsigned long long>(seekPacketsRead),
+            static_cast<unsigned long long>(seekPacketsFed),
+            static_cast<unsigned long long>(seekDecodedFrames_ - seekDecodedFramesStart),
+            seekSkipEnabled ? 1 : 0);
+    }
+    // The direct seek read is finished only when no target/keyframe flag remains.
+    // A time-sliced batch or a superseded seek leaves the pump stopped so the
+    // next direct pass cannot race it; ordinary playback restarts it here.
+    if ((seekTarget100ns_ < 0 && seekTargetFrame_ < 0 && !keyframeSeekPending_) &&
+        !terminate_.load(std::memory_order_acquire)) {
+        (void)StartInputPump();
     }
 }
 
@@ -10246,6 +13161,13 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         StopSoftwareVideoDecode();
         if (videoDecoder_) avcodec_free_context(&videoDecoder_);
         videoDecoder_ = replacement; videoStream_ = index;
+        // A track switch drops the old decoder's reference chain. A fresh hardware
+        // context must start on a keyframe, not on the next packet in the old GOP.
+        hardwareKeyframeGate_ = snapshot_.decodeMode == FFF3FPDecodeMode::Gpu;
+        hardwareKeyframeGatePackets_ = 0;
+        hardwarePacketErrorStreak_ = 0;
+        hardwareDecoderRecoveryAttempts_ = 0;
+        hardwarePacketErrorWindowStartMs_ = 0;
         // The auxiliary stream was chosen against the previous base stream, so
         // forget it; the host's next enabled request re-selects against this one.
         CloseAuxiliaryLayer();
@@ -10257,6 +13179,13 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         videoRenderer_.ConfigureHdrStream(format_->streams[index]->codecpar);
         ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
         framePtsIndex_.clear(); framePtsIndexBase_ = 0; rebuildingFrameIndex_ = false;
+        seekIndexKeyframePts_ = AV_NOPTS_VALUE; rebuildPacketIndex_ = false;
+        // The sidecar is keyed to the previous video stream's packet offsets.
+        // Never let a preview after this switch read the old track's ranges.
+        ResetKeyframeSidecar();
+        cachedSeekPackets_.clear();
+        cachedSeekPacketIndex_ = 0;
+        cacheSeekActive_ = false;
     }
     else {
         if (audioDecoder_) avcodec_free_context(&audioDecoder_);
@@ -10292,7 +13221,15 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         disc_->SelectAudioStream(format_, index);
         if (audioRenderer_) { ResetTempo(snapshot_.position100ns); audioRenderer_->Reset(snapshot_.position100ns); }
         ClearPendingPackets();
-    } else DoSeek(snapshot_.position100ns);
+    } else {
+        const auto seekResult = DoSeek(snapshot_.position100ns);
+        if (seekResult != FFFResult::Success) {
+            // DoSeek already reported the failure. Do not announce a completed
+            // track switch over a timeline that was never rebuilt.
+            RebuildMediaInfo();
+            return;
+        }
+    }
     RebuildMediaInfo();
     if (video && snapshot_.decodeMode != previousDecodeMode) {
         // Same shape as every other route change: "type" names the subsystem and the
@@ -10348,10 +13285,22 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     // docs/108 M-11: detach first, so nothing keeps holding granted bytes after the
     // session is gone and the audio cap returns to "unlimited".
     DetachMemoryBudgetLedger();
+    if (hardwareQueueClaimBytes_ != 0) {
+        std::uint64_t granted = 0;
+        ResizeHardwareQueueClaim(hardwareQueueClaimBytes_, 0, granted);
+        hardwareQueueClaimBytes_ = 0;
+    }
+    StopInputPump();
+    cachedSeekPackets_.clear();
+    cachedSeekPacketIndex_ = 0;
+    cacheSeekActive_ = false;
+    demuxerNeedsResync_ = false;
     ResetTempo(0);
     audioFailures_ = 0;
     growingInput_ = false;
     inputReadBlocked_ = false;
+    inputCachePaused_ = false;
+    inputStarvedSinceMs_ = 0;
     decodedSurfaceFormat_ = -1;
     decodedSurfaceDecoder_ = nullptr;
     surfaceFormatRefreshPending_ = false;
@@ -10389,11 +13338,12 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
             videoRenderer_.ResetMedia();
         }
     } else {
-        videoRenderer_.Close();
+        videoRenderer_.Close(true);
     }
     if (externalAudioDecoder_) avcodec_free_context(&externalAudioDecoder_); CloseFormat(&externalFormat_, externalFormatIo_);
     CloseAuxiliaryLayer();
     if (videoDecoder_) avcodec_free_context(&videoDecoder_);
+    videoDecoderReleasedForPause_ = false;
     // Drop the worker-side tap view before the decoder/frame it feeds: the
     // shared_ptr in asrTap_ may outlive this close (a host read can still hold
     // its own reference), but nothing may Produce into it from here on.
@@ -10427,12 +13377,16 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     // observe the flag after the object is gone.
     if (disc_) { discOpened_.store(false, std::memory_order_release); disc_->CloseDemux(&format_); disc_.reset(); }
     else CloseFormat(&format_, formatIo_);
+    // FFmpeg normally calls io_close2 for every child it opened. This is the
+    // safety net for an aborted probe or a demuxer error path that skipped it.
+    SharedFileInput::CloseAllNestedIo(this);
     rawStill_.reset();
     discPositionOffset_ = 0; discGraphicsSequence_ = 0; discDrained_ = false;
     discInvalidPackets_ = 0;
     videoRenderer_.SetDiscAspect(0);
     { std::lock_guard lock(snapshotMutex_); discStatus_ = "{}"; }
     videoStream_ = audioStream_ = coverArtStream_ = externalAudioStream_ = -1; externalAudioPath_.clear(); framePtsIndex_.clear(); framePtsIndexBase_ = 0; rebuildingFrameIndex_ = false;
+    seekIndexKeyframePts_ = AV_NOPTS_VALUE; rebuildPacketIndex_ = false;
     // The bound video stream is gone; its stream-level side data must not
     // outlive it in the cache.
     ClearStreamSideData();
@@ -10461,6 +13415,12 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     audioResumePendingAfterVideoFrame_ = false;
     hardwareFallbackPending_ = false;
     pendingHardwareFallbackReason_.clear();
+    hardwareKeyframeGate_ = false;
+    hardwareKeyframeGatePackets_ = 0;
+    hardwarePacketErrorStreak_ = 0;
+    hardwareDecoderRecoveryAttempts_ = 0;
+    hardwarePacketErrorWindowStartMs_ = 0;
+    inSeekDecode_ = false;
     internalAudioFailurePending_ = false;
     internalAudioFailureResult_ = FFFResult::Success;
     internalAudioDecodeErrorCount_ = 0;
@@ -10479,6 +13439,7 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     // opening rung and starts the thread ladder from its floor.
     decoderThreads_ = 0;
     softwarePoolRung_ = 0;
+    softwarePoolHealthyWindows_ = 0;
     // The pacer is per-media state as well, and its floor lives in the renderer: a
     // close must clear it there or the next session would inherit the cadence.
     if (paceEngaged_) ReleasePresentationPace("close");
@@ -10522,8 +13483,16 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
             ? videoRenderer_.ActualColorMode() : FFF3FPColorMode::MapToSdr;
         mediaInfoJson_.clear();
     }
+    // The renderer released its swap chain and views, and every decoder/frame
+    // reference is gone by this point. Only now is the idle D3D11 device safe to
+    // hand to another PlayerSession; deferring the pool return past
+    // avcodec_free_context avoids the old decoder releasing hw frames against a
+    // device that a new session may already be using.
+    if (!preserveVideoOutput) videoRenderer_.ReturnIdleDevice();
     state_.store(finalState);
+    progressWatchdog_.OnCancel(NowMs());
     PublishSnapshot();
+    if (finalState != FFF3FPState::Opening) routeLease_.Release();
     if (finalState == FFF3FPState::Closed || finalState == FFF3FPState::Idle) {
         Emit(FFF3FPEvent::StateChanged, "{\"state\":" +
             std::to_string(static_cast<unsigned>(finalState)) +
@@ -11380,6 +14349,10 @@ void PlayerSession::Fail(const FFFResult result, std::string message, const char
     }
     try {
         SuspendAudioRenderer(true); snapshot_.state = FFF3FPState::Failed; state_.store(FFF3FPState::Failed); PublishSnapshot();
+        // Terminal failure returns the route lease now rather than leaving it
+        // pinned until Close/teardown. Idempotent: DoClose releases again on the
+        // way out, and a replacement Open re-acquires only when Active() is false.
+        routeLease_.Release();
         ReportError(result, std::move(message), operation, true); }
     catch (...) {}
 }
@@ -11421,7 +14394,8 @@ std::int64_t PlayerSession::ClockPosition() const noexcept {
         PublishPlaybackClock(position, position);
         return position;
     }
-    if (!audioClockFinished_ && audioRenderer_ && (audioStream_ >= 0 || externalAudioStream_ >= 0)) {
+    if (!audioClockFinished_ && audioRenderer_ && audioRenderer_->ClockRunning() &&
+        (audioStream_ >= 0 || externalAudioStream_ >= 0)) {
         const auto audioPosition = AudioMediaPosition(audioRenderer_->Position100ns());
         PublishPlaybackClock(audioPosition, AudioMediaPosition(audioRenderer_->TimelineLimit100ns()));
         return audioPosition;
@@ -11443,8 +14417,8 @@ void PlayerSession::PublishPlaybackClock(const std::int64_t position,
     playbackClockLimit100ns_.store(std::max(position, limit), std::memory_order_relaxed);
     playbackClockSampleQpc_.store(now.QuadPart, std::memory_order_relaxed);
     playbackClockRate_.store(playbackRate_.load(), std::memory_order_relaxed);
-    playbackClockIdentityUntil_.store(!audioClockFinished_ && audioRenderer_
-        ? tempoOrigin_.load() : 0, std::memory_order_relaxed);
+    playbackClockIdentityUntil_.store(!audioClockFinished_ && audioRenderer_ &&
+        audioRenderer_->ClockRunning() ? tempoOrigin_.load() : 0, std::memory_order_relaxed);
     playbackClockSequence_.fetch_add(1, std::memory_order_release);
 }
 
@@ -11517,6 +14491,20 @@ bool NormalizeMediaPath(const char* path, bool allowNetwork, std::string& normal
         auto wide = FromUtf8(path);
         if (wide.empty()) { error = "A non-empty UTF-8 media path is required."; return false; }
         const bool hasScheme = wide.find(L"://") != std::wstring::npos;
+        if (allowNetwork && (IsHttpMediaUrl(wide) || IsRealtimeMediaUrl(wide))) {
+            const auto first = wide.find_first_not_of(L" \t\r\n");
+            const auto last = wide.find_last_not_of(L" \t\r\n");
+            if (first == std::wstring::npos) { error = "The network media URL is empty."; return false; }
+            const auto trimmed = wide.substr(first, last - first + 1);
+            if (trimmed.find(L'\\') != std::wstring::npos ||
+                trimmed.find_first_of(L" \t\r\n") != std::wstring::npos) {
+                error = "The network media URL contains whitespace or a backslash.";
+                return false;
+            }
+            normalized = ToUtf8(trimmed.c_str());
+            if (normalized.empty()) { error = "The network media URL is empty."; return false; }
+            return true;
+        }
         std::replace(wide.begin(), wide.end(), L'/', L'\\');
         if (hasScheme || wide.starts_with(L"\\\\.\\") || wide.starts_with(L"\\\\?\\") ||
             (!allowNetwork && wide.starts_with(L"\\\\"))) {
@@ -11557,9 +14545,17 @@ bool NormalizeMediaPath(const char* path, bool allowNetwork, std::string& normal
                     full.data(), static_cast<unsigned long>(attributes),
                     static_cast<unsigned long>(GetLastError()));
             }
-            if (attributes == INVALID_FILE_ATTRIBUTES ||
-                (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if (attributes == INVALID_FILE_ATTRIBUTES) {
                 error = "The path must identify an existing regular media file.";
+                return false;
+            }
+            if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                // Cloud sync clients expose not-yet-downloaded files as reparse
+                // points. Opening one would either fail here or trigger a
+                // synchronous hydration with no deadline/cancel on the caller's
+                // thread, so reject it explicitly instead of blocking playback.
+                error = "Reparse-point media (cloud placeholder, symlink, or junction) "
+                    "is not supported; download the file locally first.";
                 return false;
             }
         }

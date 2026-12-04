@@ -627,7 +627,8 @@ Public Class Form1
             AI字幕状态提供器:=Function() AI字幕控制器?.性能图层文本(If(字幕图层呈现器?.AI字幕呈现毫秒, -1)),
             直通文本提供器:=AddressOf 播放控制器.音频直通图层文本,
             蓝牙补偿提供器:=AddressOf 播放控制器.蓝牙补偿图层文本,
-            渲染引擎提供器:=AddressOf 播放控制器.实际渲染引擎)
+            渲染引擎提供器:=AddressOf 播放控制器.实际渲染引擎,
+            解码设备名提供器:=AddressOf 播放控制器.解码GPU显示文本)
         信息图层呈现器.应用全局字体(设置.实例对象.字体)
     End Sub
 
@@ -865,6 +866,9 @@ Public Class Form1
                     ' 泵的补装载预算可能已经用尽（用户输码慢于 60 秒）：显式唤醒，
                     ' 否则这一场播放不会开始注入，而用户已经看到“已解锁”。
                     播放控制器?.唤醒色彩变换通路()
+                    If 设置窗口 IsNot Nothing AndAlso Not 设置窗口.IsDisposed Then
+                        设置窗口.刷新扩展设置页(True)
+                    End If
                     LakeUI.ExOverlayMsgBox(Me, "扩展模块已解锁。",
                         MsgBoxStyle.Information Or MsgBoxStyle.OkOnly, "扩展模块解锁")
                     Return
@@ -875,6 +879,9 @@ Public Class Form1
                     ' 这条路径的授权只活在本进程的内存里，唤醒同样必须做——
                     ' 否则用户会看到"已通过"但画面毫无变化。
                     播放控制器?.唤醒色彩变换通路()
+                    If 设置窗口 IsNot Nothing AndAlso Not 设置窗口.IsDisposed Then
+                        设置窗口.刷新扩展设置页(True)
+                    End If
                     LakeUI.ExOverlayMsgBox(Me,
                         "解锁码已通过，但票据无法写入目标位置：本次运行可用，重启后需要重新输入。",
                         MsgBoxStyle.Exclamation Or MsgBoxStyle.OkOnly, "扩展模块解锁")

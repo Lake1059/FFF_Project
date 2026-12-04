@@ -57,7 +57,8 @@ bool HardwareAdapter(const std::int32_t index, IDXGIFactory1* const factory) noe
 }
 
 DecodeAdapterPlan BuildDecodeAdapterPlan(const std::int32_t preferredIndex,
-    PlayerVideoRenderer& renderer, const bool multiAdapter) noexcept {
+    PlayerVideoRenderer& renderer, const bool multiAdapter,
+    const bool preferRendererAdapter) noexcept {
     DecodeAdapterPlan plan{};
     // Read-only: the host binds its output window after Open, and SetWindow does
     // not rebuild the device. Creating one here would pin the renderer to the
@@ -73,14 +74,24 @@ DecodeAdapterPlan BuildDecodeAdapterPlan(const std::int32_t preferredIndex,
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) factory.Reset();
     // A manual index that names a software adapter or no adapter at all cannot
     // carry a hardware decoder; drop it instead of spending a trial on WARP.
-    const std::int32_t manual = preferredIndex >= 0 && factory.Get() != nullptr &&
+    plan.manualIndex = preferredIndex >= 0 && factory.Get() != nullptr &&
         HardwareAdapter(preferredIndex, factory.Get()) ? preferredIndex : -1;
-    if (manual >= 0) append(manual);
-    // -1 is the playback GPU: the renderer's own D3D11 device for zero-copy
-    // presentation, and FFmpeg's default CUDA device. Keep it even when the manual
-    // index names that same adapter, because its CUDA ordinal lookup may fail while
-    // the default CUDA device still works. append() deduplicates.
-    append(-1);
+    const auto manual = plan.manualIndex;
+    // D3D12VA can only bind to the renderer's own device. Prefer that device only
+    // when the RTX video processor is actually requested; otherwise the host's
+    // manual decode-GPU choice remains the primary route. When it is preferred,
+    // the manual adapter is kept as the first fallback instead of being dropped.
+    if (preferRendererAdapter) {
+        append(-1);
+        if (manual >= 0 && manual != plan.rendererIndex) append(manual);
+    } else {
+        if (manual >= 0) append(manual);
+        // -1 is the playback GPU: the renderer's own D3D11 device for zero-copy
+        // presentation, and FFmpeg's default CUDA device. Keep it even when the manual
+        // index names that same adapter, because its CUDA ordinal lookup may fail while
+        // the default CUDA device still works. append() deduplicates.
+        append(-1);
+    }
     if (!multiAdapter || factory.Get() == nullptr) return plan;
     for (std::int32_t index = 0;
         index < static_cast<std::int32_t>(DecodeAdapterPlan::Capacity) &&

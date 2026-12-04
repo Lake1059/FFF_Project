@@ -197,6 +197,7 @@ PlayerWasapiRenderer::PlayerWasapiRenderer(std::wstring endpointId, const bool e
       restartCallback_(std::move(restartCallback)),
       stopEvent_(nullptr), sampleEvent_(nullptr), controlEvent_(nullptr),
       initializationFinished_(false), initializationResult_(FFFResult::InvalidState), queuedBytes_(0),
+      residentBytes_(0),
       reusableBufferTargetCount_(MaximumReusableAudioBuffers),
       reusableBufferTargetBytes_(MaximumReusableAudioBufferBytes),
       resampler_(nullptr),
@@ -331,7 +332,7 @@ void PlayerWasapiRenderer::Stop() noexcept {
     // A-07: swap an empty deque to release its peak block capacity, not just
     // destroy the elements (clear() leaves the deque's buffers resident).
     std::deque<AudioChunk>{}.swap(queue_);
-    reusableBuffers_.clear(); queuedBytes_ = 0; pendingMediaFrames_ = 0;
+    reusableBuffers_.clear(); queuedBytes_ = 0; residentBytes_ = 0; pendingMediaFrames_ = 0;
 }
 
 void PlayerWasapiRenderer::CloseEvents() noexcept {
@@ -886,30 +887,21 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
     const auto enqueueBytes = gapBytes + converted.size();
     {
         std::lock_guard lock(mutex_);
-        // A-02: reject this block (never wait, never drop already-queued older
-        // frames) when enqueuing would push resident bytes past the hard cap.
-        // hardCapBytes_ == 0 means uncapped and preserves prior behaviour.
-        const auto hardCap = pcmHardCapBytes_.load(std::memory_order_relaxed);
-        if (hardCap != 0 && QueuedPcmBytes() + enqueueBytes > hardCap) {
-            ++pcmCapRejectedFrames_;
-            // Hand the lent reusable buffer back so the pool does not lose it.
-            if (converted.capacity() <= reusableBufferTargetBytes_ &&
-                reusableBuffers_.size() < reusableBufferTargetCount_) {
-                converted.clear();
-                reusableBuffers_.push_back(std::move(converted));
-            }
-            // BufferTooSmall is the value PlayerSession (around its 8693 site)
-            // routes into audioRejectedFrames, i.e. an observable "rejected by
-            // budget" count rather than a playback failure.
-            return FFFResult::BufferTooSmall;
-        }
+        // Dynamic pool: accept every decoded block. A gap larger than the old
+        // hard cap used to reject forever because the timeline never advanced;
+        // that is exactly the failure this replaces. The pool bounds resident PCM
+        // by compacting the oldest content to logical silence, preserving the
+        // timeline and letting the producer keep running. Long gaps allocate no
+        // PCM at all and therefore never consume pool budget.
         AudioChunk chunk;
         chunk.silenceBytes = gapBytes;
         chunk.bytes = std::move(converted);
         queuedBytes_ += enqueueBytes;
+        residentBytes_ += chunk.bytes.size();
         queue_.push_back(std::move(chunk));
         producedTimelineFrames_ += gapFrames + static_cast<std::uint64_t>(frames);
         if (frames > 0) hasSubmittedAudio_ = true;
+        CompactPoolLocked();
     }
     PublishRuntimeDiagnostics();
     if (controlEvent_ != nullptr) SetEvent(controlEvent_);
@@ -1004,8 +996,10 @@ FFFResult PlayerWasapiRenderer::Finish() noexcept {
             ApplyGain(chunk.bytes);
             std::lock_guard lock(mutex_);
             queuedBytes_ += chunk.bytes.size();
+            residentBytes_ += chunk.bytes.size();
             queue_.push_back(std::move(chunk));
             producedTimelineFrames_ += static_cast<std::uint64_t>(frames);
+            CompactPoolLocked();
         }
     } catch (...) {
         SetError("Could not drain the audio resampler.");
@@ -1042,7 +1036,7 @@ void PlayerWasapiRenderer::Reset(const std::int64_t position100ns) noexcept {
         std::lock_guard lock(mutex_);
         // A-07: release the deque's peak block capacity on seek as well.
         std::deque<AudioChunk>{}.swap(queue_);
-        queuedBytes_ = 0; timelineAnchored_ = false; producedTimelineFrames_ = 0;
+        queuedBytes_ = 0; residentBytes_ = 0; timelineAnchored_ = false; producedTimelineFrames_ = 0;
         // A seek drops the queued bursts as well: the module's own reset (called
         // by the session on the same worker pass) re-packs from the seek target,
         // so bytes queued from before the seek belong to abandoned timeline
@@ -1142,40 +1136,86 @@ std::uint64_t PlayerWasapiRenderer::DiscontinuityCount() const noexcept { return
 std::uint64_t PlayerWasapiRenderer::InsertedSilenceFrames() const noexcept { return insertedSilenceFrames_.load(); }
 std::uint64_t PlayerWasapiRenderer::DroppedOverlapFrames() const noexcept { return droppedOverlapFrames_.load(); }
 
-void PlayerWasapiRenderer::SetPcmBudgetBytes(const std::uint64_t hardCapBytes,
+void PlayerWasapiRenderer::CompactPoolLocked() noexcept {
+    const auto limit = pcmPoolLimitBytes_.load(std::memory_order_relaxed);
+    if (limit == 0 || residentBytes_ <= limit) return;
+    // Hysteresis: once the ceiling is crossed, drain back to the adaptive target
+    // rather than stopping at the ceiling and compacting again on the next block.
+    const auto target = pcmTargetBytes_ == 0 ? limit
+        : (std::min)(pcmTargetBytes_, limit);
+    const auto blockAlign = std::max<std::size_t>(outputBlockAlign_, 1);
+    // Oldest first: the front is the audio about to be heard, while the newest
+    // blocks are the live edge a stalled producer just added. Silencing the oldest
+    // preserves the most recent decode and, crucially, the media timeline.
+    for (auto& chunk : queue_) {
+        if (residentBytes_ <= target) break;
+        if (chunk.offset >= chunk.bytes.size()) continue;
+        const auto remaining = chunk.bytes.size() - chunk.offset;
+        chunk.silenceBytes += remaining;   // timeline duration is preserved
+        chunk.offset = chunk.bytes.size();
+        residentBytes_ -= remaining;
+        pcmPoolCompactedFrames_.fetch_add(
+            static_cast<std::uint64_t>(remaining / blockAlign), std::memory_order_relaxed);
+        // Return the block to the reuse pool when it fits; otherwise actually
+        // release it. clear() alone leaves the peak allocation resident.
+        if (chunk.bytes.capacity() <= reusableBufferTargetBytes_ &&
+            reusableBuffers_.size() < reusableBufferTargetCount_) {
+            try { reusableBuffers_.push_back(std::move(chunk.bytes)); } catch (...) {}
+        }
+        if (!chunk.bytes.empty() || chunk.bytes.capacity() != 0)
+            std::vector<std::uint8_t>{}.swap(chunk.bytes);
+        chunk.offset = 0;   // duration now lives entirely in silenceBytes
+    }
+}
+
+void PlayerWasapiRenderer::SetPcmBudgetBytes(const std::uint64_t poolLimitBytes,
     const std::uint64_t targetBytes) noexcept {
-    // Advisory: kept for logging/self-check only, never read by the queue logic.
-    pcmTargetBytes_ = targetBytes;
     std::lock_guard lock(mutex_);
-    pcmHardCapBytes_.store(hardCapBytes, std::memory_order_relaxed);
-    if (hardCapBytes == 0) {
+    // The target is the adaptive low-load watermark; the ceiling is the point at
+    // which the pool starts compacting. Never let a caller set a ceiling below
+    // the watermark, or every enqueue would immediately silence itself.
+    pcmTargetBytes_ = targetBytes;
+    const auto effectiveLimit = poolLimitBytes == 0 ? 0
+        : (std::max)(poolLimitBytes, targetBytes);
+    pcmPoolLimitBytes_.store(effectiveLimit, std::memory_order_relaxed);
+    if (effectiveLimit == 0) {
         // Unbounded: restore the historical 8 x 1 MiB reuse pool.
         reusableBufferTargetCount_ = MaximumReusableAudioBuffers;
         reusableBufferTargetBytes_ = MaximumReusableAudioBufferBytes;
         return;
     }
-    // A-06: scale the reuse pool to the hard cap. Block size floors at 1 MiB and
+    // A-06: scale the reuse pool to the ceiling. Block size floors at 1 MiB and
     // grows with the device block alignment (blockAlign * 4096); pool depth is
-    // the cap divided by four block sizes, clamped to [2,16]. If the device is
+    // the ceiling divided by four block sizes, clamped to [2,16]. If the device is
     // not open yet outputBlockAlign_ is 0 and the block size falls back to 1 MiB.
     const auto align = outputBlockAlign_ == 0
         ? std::size_t{1} : static_cast<std::size_t>(outputBlockAlign_);
     const auto perBlock = std::max<std::size_t>(MaximumReusableAudioBufferBytes, align * 4096u);
-    const auto depth = std::max<std::uint64_t>(hardCapBytes / (perBlock * 4u), 1ULL);
+    const auto depth = std::max<std::uint64_t>(effectiveLimit / (perBlock * 4u), 1ULL);
     reusableBufferTargetBytes_ = perBlock;
     reusableBufferTargetCount_ = static_cast<std::size_t>(std::clamp(depth, 2ULL, 16ULL));
-    // Only the *target* moves: we never evict buffers currently lent out (they
-    // live in an in-flight Enqueue's `converted` vector) or drain reusableBuffers_
-    // here. A lower target simply stops storing future returns past the new cap,
-    // so already-owned blocks release naturally as they are re-lent and freed.
+    // A lower ceiling takes effect immediately; a higher one simply gives the
+    // producer more room before the next compaction.
+    CompactPoolLocked();
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmHardCapBytes() const noexcept {
-    return pcmHardCapBytes_.load(std::memory_order_relaxed);
+    return pcmPoolLimitBytes_.load(std::memory_order_relaxed);
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmCapRejectedFrames() const noexcept {
-    return pcmCapRejectedFrames_.load(std::memory_order_relaxed);
+    // Legacy name: there is no longer an enqueue rejection path. Report the
+    // frames the dynamic pool compacted so old diagnostics stay meaningful.
+    return pcmPoolCompactedFrames_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PlayerWasapiRenderer::PcmPoolCompactedFrames() const noexcept {
+    return pcmPoolCompactedFrames_.load(std::memory_order_relaxed);
+}
+
+std::size_t PlayerWasapiRenderer::ResidentPcmBytes() const noexcept {
+    std::lock_guard lock(mutex_);
+    return residentBytes_;
 }
 
 std::size_t PlayerWasapiRenderer::QueuedPcmBytes() const noexcept {
@@ -1755,6 +1795,7 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
                 }
                 bitstreamQueuedBytes_ -= copied;
             } else {
+                std::size_t pcmCopied = 0;
                 while (remaining > 0 && !queue_.empty()) {
                     auto& chunk = queue_.front();
                     const auto silence = std::min(remaining, chunk.silenceBytes);
@@ -1766,6 +1807,7 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
                         const auto bytes = std::min(remaining, chunk.bytes.size() - chunk.offset);
                         std::memcpy(write, chunk.bytes.data() + chunk.offset, bytes);
                         chunk.offset += bytes; write += bytes; remaining -= bytes;
+                        pcmCopied += bytes;
                     }
                     if (chunk.silenceBytes == 0 && chunk.offset == chunk.bytes.size()) {
                         if (chunk.bytes.capacity() <= reusableBufferTargetBytes_ &&
@@ -1777,6 +1819,7 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
                     }
                 }
                 queuedBytes_ -= copied;
+                residentBytes_ = pcmCopied >= residentBytes_ ? 0 : residentBytes_ - pcmCopied;
             }
             const auto submittedBytes = static_cast<std::size_t>(renderedFrames) * outputBlockAlign_;
             if (submittedBytes > copied) std::memset(destination + copied, 0, submittedBytes - copied);

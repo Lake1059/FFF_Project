@@ -156,15 +156,16 @@ Public NotInheritable Class 播放器会话
             Dim 已停泵 = 停止色彩变换处理器()
             准备外部模块()
             Try
-                If 媒体路径.是网络路径(本地路径) Then
-                    调用路径(AddressOf 播放器原生接口.FFF3FP_OpenNetwork, 本地路径)
-                Else
-                    调用路径(AddressOf 播放器原生接口.FFF3FP_Open, 本地路径)
-                End If
+                调用打开路径(本地路径)
             Catch
                 If 已停泵 Then 启动色彩变换处理器()
                 Throw
             End Try
+            ' 双流素材的辅助层请求必须在播放器第一次推进 demuxer 之前挂上。
+            ' OpenCompleted 是事件循环里才派发的，等它会把首段 EL 包跑过去；
+            ' 这里在 Open 返回后立即启动同一套模块注入泵，OpenCompleted 的
+            ' 再次调用只是幂等兜底。没有新增任何格式专用接口。
+            启动色彩变换处理器(允许打开中:=True)
             ' VRR 低时延偏好只在自适应降速时生效，旧内核忽略。
             播放器原生接口.设置呈现配置(取得句柄(), True)
         End SyncLock
@@ -202,17 +203,19 @@ Public NotInheritable Class 播放器会话
         End Try
     End Sub
 
-    Private Function 启动色彩变换处理器() As Boolean
+    Private Function 启动色彩变换处理器(Optional 允许打开中 As Boolean = False) As Boolean
         If Volatile.Read(已释放) <> 0 OrElse 色彩模块实例 Is Nothing Then Return False
         Try
             If Not 色彩模块实例.处理器可用 OrElse Not 播放器原生接口.支持帧边数据环 OrElse
                 Not 播放器原生接口.支持动态元数据注入 Then Return False
-            Select Case 当前快照.状态
-                Case 播放状态.就绪, 播放状态.正在播放, 播放状态.已暂停, 播放状态.播放结束
-                    Return 色彩模块实例.启动处理器(句柄.DangerousGetHandle())
-                Case Else
-                    Return False
-            End Select
+            If Not 允许打开中 Then
+                Select Case 当前快照.状态
+                    Case 播放状态.就绪, 播放状态.正在播放, 播放状态.已暂停, 播放状态.播放结束
+                    Case Else
+                        Return False
+                End Select
+            End If
+            Return 色彩模块实例.启动处理器(句柄.DangerousGetHandle())
         Catch
             Return False
         End Try
@@ -440,6 +443,21 @@ Public NotInheritable Class 播放器会话
         End Get
     End Property
 
+    ''' <summary>本机加载的内核是否提供显式 VRR 策略入口（旧内核返回 False）。</summary>
+    Public ReadOnly Property 支持VRR配置 As Boolean
+        Get
+            Return 播放器原生接口.支持VRR配置
+        End Get
+    End Property
+
+    ''' <summary>显式 VRR 开关：True = 请求 tearing 低时延路径。
+    ''' <para>内核不支持该导出或返回非成功时静默忽略，不把一次开关变成错误弹窗（同
+    ''' 设置视频超分辨率）。限制：不探测面板是否真为 VRR，固定刷新率面板误开会撕裂，
+    ''' DXGI 无可靠显示侧查询。</para></summary>
+    Public Sub 设置VRR(启用 As Boolean)
+        播放器原生接口.设置VRR配置(取得句柄(), 启用)
+    End Sub
+
     ''' <summary>本机加载的内核是否提供 RTX 视频超分辨率入口。
     ''' 供 UI 决定"置灰 + 说明"还是"可切换"，不是靠试调用捕获异常来猜。</summary>
     Public ReadOnly Property 支持视频超分辨率 As Boolean
@@ -518,8 +536,23 @@ Public NotInheritable Class 播放器会话
         Return 播放器原生接口.设置GainMap启用(目标, 启用)
     End Function
 
-    ''' <summary>把内核的原因码翻成人话。逐值对应 FFF3FPVideoSuperResolutionReason。
-    ''' <para>最后一句是刻意的：内核的"生效"只表示驱动没有拒绝这次请求，
+    ''' <summary>内核当前实际解码所在的 DXGI 适配器索引（-1 = 软件解码、没有视频，
+    ''' 或这台内核未导出该查询）。
+    ''' <para>与 <see cref="播放性能选项.GPU设备索引"/> 的分工：那个是用户**请求**的卡，
+    ''' 这个是打开路径真正落到的卡。自动选卡（首选索引 -1）以及主卡硬解失败后回退到
+    ''' 另一张适配器时，两者会不同 —— 信息层要显示的是后者。</para>
+    ''' <para>软解时内核回 hardware = 0，这里一律归一成 -1，调用方只看索引就能决定
+    ''' 显示"GPU + 卡名"还是"CPU"。</para></summary>
+    Friend Function 实际解码适配器索引() As Integer
+        If Volatile.Read(已释放) <> 0 Then Return -1
+        Dim 目标 = 句柄
+        If 目标 Is Nothing OrElse 目标.IsInvalid Then Return -1
+        Dim 信息 = 播放器原生接口.读取解码适配器(目标)
+        If 信息 Is Nothing OrElse 信息.Value.硬件解码 = 0UI Then Return -1
+        Return 信息.Value.适配器索引
+    End Function
+
+    ''' <summary>把内核的原因码翻成人话。逐值对应 FFF3FPVideoSuperResolutionReason。    ''' <para>最后一句是刻意的：内核的"生效"只表示驱动没有拒绝这次请求，
     ''' 该路径没有任何能力查询可用（实测连伪造的 GUID 都返回成功），
     ''' 所以这里不能写成"已增强"。</para></summary>
     Friend Shared Function 视频超分辨率状态文本(状态 As 原生视频超分辨率状态) As String
@@ -1134,6 +1167,8 @@ Public NotInheritable Class 播放器会话
             Dim JSON = 读取原生文本(AddressOf 播放器原生接口.FFF3FP_GetMediaInfo)
             If String.IsNullOrWhiteSpace(JSON) Then Return Nothing
             Dim 信息 = JsonSerializer.Deserialize(Of 媒体信息)(JSON)
+            ' 旧 hdrDp* 键 → 新 reserved* 键的读取兼容回填（新键优先，旧键兜底）。
+            媒体流信息.回填旧版保留键(信息, JSON)
             Dim 快照 = 当前快照
             Dim 当前视频 = 信息?.流.FirstOrDefault(Function(流) 流.索引 = 快照.当前视频流 AndAlso 流.类型 = "video")
             If 当前视频 IsNot Nothing Then
@@ -1327,6 +1362,44 @@ Public NotInheritable Class 播放器会话
         Dim 指针 = Marshal.StringToCoTaskMemUTF8(值)
         Try
             检查结果(调用(取得句柄(), 指针))
+        Finally
+            Marshal.FreeCoTaskMem(指针)
+        End Try
+    End Sub
+
+    ' I/O 2.0 打开：优先走 OpenEx，按本地/网络路径复现旧 Open / OpenNetwork 语义。
+    ' 本地文件 flags=0（内核新默认即禁网，与旧 Open 不触网一致）；网络路径带
+    ' AllowNetwork | AllowReconnect | AllowDegrade，等价旧 OpenNetwork 的重连/降级。
+    ' 旧内核没有 OpenEx 导出时回退旧入口，行为保持不变。当前宿主无地址栏入口，
+    ' 网络路径实际不会被触发；这里只把接线做对，不新增网络输入 UI。
+    Private Sub 调用打开路径(值 As String)
+        ArgumentException.ThrowIfNullOrWhiteSpace(值)
+        Dim 指针 = Marshal.StringToCoTaskMemUTF8(值)
+        Try
+            Dim 是网络 = 媒体路径.是网络路径(值)
+            Dim 标志 As UInteger
+            If 是网络 Then
+                标志 = 播放器原生接口.IO选项允许网络 Or 播放器原生接口.IO选项允许重连 Or
+                       播放器原生接口.IO选项允许降级
+            Else
+                标志 = 0UI
+            End If
+            Dim 选项 As New 原生IO选项 With {
+                .大小 = CUInt(Marshal.SizeOf(Of 原生IO选项)()),
+                .版本 = 播放器原生接口.IO选项版本,
+                .标志 = 标志,
+                .空闲读取超时Ms = 0UI,
+                .打开期限Ms = 0UI,
+                .定位期限Ms = 0UI,
+                .飞行最大字节数 = 0UL
+            }
+            If 播放器原生接口.支持打开扩展 Then
+                检查结果(播放器原生接口.打开扩展(取得句柄(), 指针, 选项))
+            ElseIf 是网络 Then
+                检查结果(播放器原生接口.FFF3FP_OpenNetwork(取得句柄(), 指针))
+            Else
+                检查结果(播放器原生接口.FFF3FP_Open(取得句柄(), 指针))
+            End If
         Finally
             Marshal.FreeCoTaskMem(指针)
         End Try
