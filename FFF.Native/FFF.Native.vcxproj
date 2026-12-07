@@ -209,6 +209,7 @@
     <ClInclude Include="3FP\Render\VideoShaderSettings.h" />
     <ClInclude Include="3FP\Render\TimedTextStrokeStyle.h" />
     <ClInclude Include="3FP\Render\D3D12\D3D12VideoRenderer.h" />
+    <ClInclude Include="3FP\Render\D3D12\D3D12VideoProcessor.h" />
     <ClInclude Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.h" />
     <ClInclude Include="3FP\Render\D3D12\BackdropBlurBytecode.h" />
     <None Include="3FP\Render\D3D12\BackdropBlur.hlsl" />
@@ -269,6 +270,9 @@
     <ClCompile Include="3FP\Hdr\HdrToneCurve.cpp" />
     <ClCompile Include="3FP\Render\VideoRenderer.cpp" />
     <ClCompile Include="3FP\Render\D3D12\D3D12VideoRenderer.cpp" />
+    <ClCompile Include="3FP\Render\D3D12\D3D12VideoProcessor.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.cpp" />
     <ClCompile Include="3FP\Render\SmtcController.cpp" />
     <ClCompile Include="3FP\Render\NvidiaVideoExtensions.cpp" />

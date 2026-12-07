@@ -75,6 +75,10 @@ $Suites = @(
     @{ Name = "PacketCacheTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\IO\PacketCache.cpp"); Args = @() },
     @{ Name = "IoV2Tests";              Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "MembudgetMathTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    # D3D12VideoProcessTests: real D3D12 hardware probe; no media or FFF.Native.lib.
+    @{ Name = "D3D12VideoProcessTests"; Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @("d3d12.lib", "dxgi.lib"); Extra = @("3FP\Render\D3D12\D3D12VideoProcessor.cpp"); Args = @() },
+    # D3D12NativeVpRenderTests: native player A/B, shader vs fixed-function VP.
+    @{ Name = "D3D12NativeVpRenderTests"; Kind = "Media"; Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @("dxgi.lib", "user32.lib"); Extra = @(); Args = @("{Media}\slow-test.mp4") },
 
     # ---- 需要原生库 / HTTP / 素材 / 夹具 ----
     # ApiProbeTests: 本地夹具 slow-test.mp4（相对 exe 的 ..\assets）；HTTP 用例硬编码 127.0.0.1:9。

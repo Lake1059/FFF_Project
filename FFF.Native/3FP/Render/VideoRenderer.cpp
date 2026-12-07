@@ -3819,7 +3819,14 @@ FFFResult PlayerVideoRenderer::CreateD3D12HardwareDeviceContext(AVBufferRef** ou
     };
     // Allow concurrent reference reads on the video queue and source-copy
     // reads on the native graphics queue without sharing a writable state.
-    decode->resource_flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    // The exclusive override is a diagnostic for the VP direct-input contract:
+    // it removes ALLOW_SIMULTANEOUS_ACCESS so the VP can see real barriers.
+    wchar_t exclusive[8]{};
+    const auto exclusiveLength = GetEnvironmentVariableW(
+        L"FFF3FP_D3D12_DECODER_EXCLUSIVE", exclusive, 8);
+    decode->resource_flags = exclusiveLength > 0 && exclusiveLength < 8 && exclusive[0] == L'1'
+        ? D3D12_RESOURCE_FLAG_NONE
+        : D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     if (av_hwdevice_ctx_init(reference) < 0) {
         av_buffer_unref(&reference);
         return FFFResult::NotSupported;
@@ -4649,6 +4656,10 @@ void PlayerVideoRenderer::BuildD3D12Picture(FFF3FPD3D12Picture& picture,
     picture.auxiliary = cachedD3D12Auxiliary_;
     picture.viewport = {destination.left, destination.top, destination.drawWidth, destination.drawHeight, 0, 1};
     picture.planeCount = sourceInputLayout_ == 1 ? 3u : sourceInputLayout_ == 2 ? 2u : 1u;
+    picture.fullRange = sourceFullRange_;
+    picture.colorSpace = VideoProcessorInputColorSpace(sourceColorSpace_,
+        sourceFullRange_, sourceCodedWidth_);
+    picture.interlaced = sourceInterlaced_;
     picture.allowScale = cachedVideoSettings_.projection360 == 0;
     // Balanced asks for the low-overhead D3D12 path: one picture pass samples the
     // source directly, while HighQuality keeps the separable Lanczos chain.
@@ -4852,6 +4863,8 @@ FFFResult PlayerVideoRenderer::ReadD3D12Picture(const std::uint32_t width, const
     const auto hr = d3d12_->ReadPicture(width, height, static_cast<DXGI_FORMAT>(format),
         discOnly ? nullptr : &picture, std::span(overlays.data(), count), box, pixels, capacity);
     if (FAILED(hr)) {
+        std::fprintf(stderr, "[d3d12] ReadPicture failed hr=0x%08lx\n",
+            static_cast<unsigned long>(hr));
         if (RequestRecoveryIfDeviceLostLocked()) return FFFResult::DeviceFailure;
         return hr == E_OUTOFMEMORY ? FFFResult::NotSupported : FFFResult::DeviceFailure;
     }
@@ -9007,6 +9020,15 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     const auto d3d11Frame = frame->format == AV_PIX_FMT_D3D11;
     const auto cudaFrame = frame->format == AV_PIX_FMT_CUDA;
     const auto d3d12Frame = frame->format == AV_PIX_FMT_D3D12;
+    static bool loggedDecodedFrameFormat = false;
+    if (!loggedDecodedFrameFormat) {
+        loggedDecodedFrameFormat = true;
+        std::fprintf(stderr,
+            "[d3d12] decoded frame format=%d (d3d12=%d) hw_frames=%p width=%d height=%d\n",
+            static_cast<int>(frame->format), d3d12Frame ? 1 : 0,
+            static_cast<void*>(frame->hw_frames_ctx),
+            frame->width, frame->height);
+    }
     if ((d3d11Frame || d3d12Frame) && frame->hw_frames_ctx != nullptr) {
         const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
         input = DescribeInput(frames->sw_format);
@@ -9170,6 +9192,7 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     } else {
         sourceWidth_ = uploadWidth;
         sourceHeight_ = uploadHeight;
+        sourceCodedWidth_ = static_cast<std::uint32_t>(frame->width);
         sourceInputLayout_ = input.layout;
         sourceBitDepth_ = input.bitDepth;
         sourceChromaWidthShift_ = input.chromaWidthShift;
