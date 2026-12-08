@@ -1,6 +1,7 @@
 #pragma once
 
 #include "3FP/Render/VideoShaderSettings.h"
+#include "3FP/Render/D3D12/D3D12VideoProcessor.h"
 #include "3FP/Render/D3D12/NvidiaD3D12VideoBridge.h"
 
 #include <array>
@@ -36,6 +37,11 @@ struct FFF3FPD3D12Picture {
     bool allowScale = true;
     bool fastScale = false;
     bool coverBackdrop = false;
+    // Source metadata that is not expressible in VideoShaderSettings but is
+    // needed by fixed-function paths: VP color space and deinterlace gating.
+    bool fullRange = false;
+    DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_CUSTOM;
+    bool interlaced = false;
 };
 
 // Owns the native video, scale and composite resources. D3D11On12 is created
@@ -64,6 +70,7 @@ public:
         UINT64 scaleCpu100ns = 0, wait100ns = 0, gpu100ns = 0, gpuSamples = 0;
         UINT64 localBytes = 0, uploadBytes = 0, readbackBytes = 0;
         UINT64 scaleBudgetSkips = 0;
+        UINT64 nativeVpDraws = 0, nativeVpSkips = 0, nativeVpCpu100ns = 0;
     };
 
     D3D12VideoRenderer() = default;
@@ -225,6 +232,9 @@ private:
     bool SkipPictureEnabled() noexcept;
     bool SkipClearEnabled() noexcept;
     bool DirectDecodeEnabled() noexcept;
+    bool NativeVideoProcessEnabled() noexcept;
+    bool NativeVideoProcessDirectEnabled() noexcept;
+    bool NativeVideoProcessDirectAllSubresources() noexcept;
     HRESULT RecordDirectFallbackCopy() noexcept;
     bool NeedsNvidiaBridgeSource() const noexcept {
         return nvidiaRequest_.vsrRequested || nvidiaRequest_.hdrRequested ||
@@ -239,6 +249,12 @@ private:
         bool& runScale) noexcept;
     HRESULT TryNvidiaBridge(const Picture* picture, std::array<View, VideoPlaneCount>& source,
         Picture& bridgePicture, bool& active) noexcept;
+    // Optional D3D12 fixed-function path: NV12/P010 SDR BT.709 -> R10G10B10A2.
+    // It deliberately runs after the NVIDIA bridge so VSR/TrueHDR keep priority,
+    // and before the shader's direct/copy source selection so a successful VP
+    // frame skips PrepareScale() and the YUV conversion in the picture shader.
+    HRESULT TryNativeVideoProcess(UINT index, const Picture& picture,
+        std::array<View, VideoPlaneCount>& source, Picture& nativePicture, bool& active) noexcept;
     void RecordScale(UINT drawIndex, UINT& viewOffset, UINT& rtvOffset,
         const Picture& picture, std::array<View, VideoPlaneCount>& inputs, bool runScale) noexcept;
     HRESULT PrepareBackdrop(const Picture* picture) noexcept;
@@ -260,6 +276,7 @@ private:
 
     ComPtr<IDXGIAdapter3> budgetAdapter_;
     ComPtr<ID3D12Device> device_;
+    std::unique_ptr<D3D12VideoProcessor> nativeVp_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12GraphicsCommandList> commands_;
     ComPtr<ID3D12Fence> fence_;
@@ -274,6 +291,10 @@ private:
     std::array<ComPtr<ID3D12Resource>, MaxBufferCount> backBuffers_;
     std::array<Texture, ResourceCount> textures_;
     Texture decodedTexture_, readTarget_;
+    // One VP output per draw slot: a video-process queue may still be writing
+    // slot N while the graphics queue presents slot N-1. The renderer owns
+    // these textures so they stay in the normal VRAM ledger and cache trim.
+    std::array<Texture, DrawSlots> nativeVpOutputs_;
     // Direct D3D12VA sampling (FFF3FP_D3D12_DIRECT_DECODE=1). The decoder's
     // texture array is borrowed for the draw instead of copied into
     // decodedTexture_. directFrameRef_ keeps the AVFrame alive until the draw
@@ -288,6 +309,9 @@ private:
     bool directDecodeActive_ = false;
     bool directFallbackPending_ = false;
     int directDecodeSetting_ = -1;
+    int nativeVpSetting_ = -1;
+    int nativeVpDirectSetting_ = -1;
+    int nativeVpDirectAllSetting_ = -1;
     // Auxiliary layer straight off the decoder's surface (see UploadPicture's
     // elDecoded): a P010 copy of the enhancement slice, sampled as two plane views.
     // `ElPacked_` says the resident picture's layer came in that way, which is what
@@ -350,6 +374,10 @@ private:
     bool nvidiaDrawActive_ = false;
     UINT nvidiaOutputSlot_ = UINT_MAX;
     ID3D12Resource* nvidiaOutput_ = nullptr;
+    // Native D3D12 VP state for the current draw. nativeOutput_ is transitioned
+    // back to COMMON after the picture pass, like the NVIDIA bridge output.
+    ID3D12Resource* nativeVpOutput_ = nullptr;
+    bool nativeVpErrorLogged_ = false;
 
     UINT64 value_ = 0, timestampHz_ = 0, backBufferBytes_ = 0;
     UINT bufferCount_ = 2;

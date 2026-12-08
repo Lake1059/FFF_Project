@@ -1215,6 +1215,10 @@ private:
     std::atomic<std::uint32_t> lastDestHeight_{ 0 };
     std::uint32_t sourceWidth_;
     std::uint32_t sourceHeight_;
+    // Decoded width before adaptive downscale. VP color-space selection uses
+    // this for the HD/SD BT.709/BT.601 fallback, so downscaling a 1080p frame
+    // below 1280 pixels must not reclassify it as SD.
+    std::uint32_t sourceCodedWidth_ = 0;
     // The box this picture should occupy, when it differs from the decoded
     // texture size (a coarse layer of a layered still is smaller than the final
     // image). 0 means "same as sourceWidth_/sourceHeight_".

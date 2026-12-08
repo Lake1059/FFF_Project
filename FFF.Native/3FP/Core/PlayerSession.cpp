@@ -5,6 +5,8 @@
 #include <initializer_list>
 #include <optional>
 #include <string_view>
+#include <atomic>
+#include <new>
 #include <emmintrin.h>
 #include "3FP/Core/AvifIlocShim.h"
 #include "3FP/Core/GainMapProbe.h"
@@ -37,6 +39,7 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/buffer.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d12va.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/spherical.h>
@@ -63,6 +66,171 @@ using PlayerMediaText::FfmpegError;
 using PlayerMediaText::AppendDictionaryJson;
 using PlayerMediaText::EscapeJson;
 using PlayerMediaText::CodecTagName;
+
+// Experimental decoder-output pool: 3FP creates the D3D12 textures and hands
+// them to FFmpeg through AVHWFramesContext.pool. FFmpeg's D3D12VA get_buffer
+// only requires each pool entry to start with an AVD3D12VAFrame, so no FFmpeg
+// allocation code runs on this path. The textures are ordinary single-slice
+// NV12/P010 resources, which is exactly the layout the Video Processor can
+// consume. The decoder still writes them through its own video queue; the
+// per-frame fence is signalled by FFmpeg and waited on by the renderer.
+struct ExternalDecodeTexture {
+    AVD3D12VAFrame frame{};
+    ID3D12Resource* texture = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+
+    ~ExternalDecodeTexture() {
+        if (texture != nullptr) texture->Release();
+        if (fence != nullptr) fence->Release();
+        if (event != nullptr) CloseHandle(event);
+    }
+};
+
+static_assert(offsetof(ExternalDecodeTexture, frame) == 0,
+    "AVBuffer data must point at the AVD3D12VAFrame prefix");
+
+struct ExternalDecodePool {
+    ID3D12Device* device = nullptr;
+    UINT width = 0;
+    UINT height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    std::atomic<unsigned> created{0};
+
+    ~ExternalDecodePool() {
+        if (device != nullptr) device->Release();
+    }
+};
+
+void ExternalFrameBufferFree(void*, uint8_t* data) noexcept {
+    delete reinterpret_cast<ExternalDecodeTexture*>(data);
+}
+
+AVBufferRef* ExternalFrameBufferAlloc(void* opaque, size_t) noexcept {
+    auto* pool = static_cast<ExternalDecodePool*>(opaque);
+    auto* item = new (std::nothrow) ExternalDecodeTexture();
+    if (item == nullptr) return nullptr;
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Alignment = 0;
+    desc.Width = pool->width;
+    desc.Height = pool->height;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = pool->format;
+    desc.SampleDesc = {1, 0};
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    // Keep the texture exclusive by default. The renderer's CanImport check
+    // accepts it through FFF3FP_D3D12_DECODER_EXCLUSIVE=1; the experiment
+    // toggles that switch when testing VP input contracts.
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    wchar_t simultaneous[8]{};
+    const auto simultaneousLength = GetEnvironmentVariableW(
+        L"FFF3FP_D3D12_EXTERNAL_TEXTURE_SIMULTANEOUS", simultaneous, 8);
+    if (simultaneousLength > 0 && simultaneousLength < 8 && simultaneous[0] == L'1')
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+
+    HRESULT hr = pool->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+        &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(&item->texture));
+    if (FAILED(hr)) {
+        delete item;
+        return nullptr;
+    }
+    hr = pool->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&item->fence));
+    if (FAILED(hr)) {
+        delete item;
+        return nullptr;
+    }
+    item->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (item->event == nullptr) {
+        delete item;
+        return nullptr;
+    }
+
+    item->frame.texture = item->texture;
+    item->frame.subresource_index = 0;
+    item->frame.sync_ctx.fence = item->fence;
+    item->frame.sync_ctx.event = item->event;
+    item->frame.sync_ctx.fence_value = 0;
+    item->frame.flags = AV_D3D12VA_FRAME_FLAG_NONE;
+
+    AVBufferRef* ref = av_buffer_create(reinterpret_cast<uint8_t*>(&item->frame),
+        sizeof(ExternalDecodeTexture), ExternalFrameBufferFree, nullptr, 0);
+    if (ref == nullptr) {
+        delete item;
+        return nullptr;
+    }
+    const auto index = pool->created.fetch_add(1);
+    static const bool traceTextures = [] {
+        wchar_t value[8]{};
+        const auto length = GetEnvironmentVariableW(
+            L"FFF3FP_D3D12_EXTERNAL_TEXTURE_TRACE", value, 8);
+        return length > 0 && length < 8 && value[0] == L'1';
+    }();
+    if (index < (traceTextures ? 32u : 4u)) {
+        std::fprintf(stderr,
+            "[d3d12] external decoder texture #%u: %ux%u fmt=%d flags=0x%x texture=%p fence=%p\n",
+            index, pool->width, pool->height, static_cast<int>(pool->format),
+            static_cast<unsigned>(desc.Flags), static_cast<void*>(item->texture),
+            static_cast<void*>(item->fence));
+    }
+    return ref;
+}
+
+void ExternalPoolFree(void* opaque) noexcept {
+    delete static_cast<ExternalDecodePool*>(opaque);
+}
+
+void ExternalFramesFree(AVHWFramesContext* frames) noexcept {
+    // AVHWFramesContext.pool is caller-owned; libavutil does not uninit it in
+    // hwframe_ctx_free(). Drop our reference here, after all frames are gone.
+    av_buffer_pool_uninit(&frames->pool);
+}
+
+bool ConfigureExternalDecodeFrames(AVBufferRef* framesRef, AVBufferRef* deviceRef,
+    AVPixelFormat swFormat, int width, int height, int poolSize) noexcept {
+    if (framesRef == nullptr || deviceRef == nullptr || width <= 0 || height <= 0 ||
+        poolSize <= 0) return false;
+    auto* frames = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
+    auto* device = reinterpret_cast<AVHWDeviceContext*>(deviceRef->data);
+    auto* d3d12Device = reinterpret_cast<AVD3D12VADeviceContext*>(device->hwctx);
+    if (frames == nullptr || d3d12Device == nullptr || d3d12Device->device == nullptr)
+        return false;
+
+    auto* pool = new (std::nothrow) ExternalDecodePool();
+    if (pool == nullptr) return false;
+    pool->device = d3d12Device->device;
+    pool->device->AddRef();
+    pool->width = static_cast<UINT>(width);
+    pool->height = static_cast<UINT>(height);
+    pool->format = swFormat == AV_PIX_FMT_P010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+
+    frames->format = AV_PIX_FMT_D3D12;
+    frames->sw_format = swFormat;
+    frames->width = width;
+    frames->height = height;
+    frames->initial_pool_size = poolSize;
+    frames->free = ExternalFramesFree;
+
+    auto* hw = reinterpret_cast<AVD3D12VAFramesContext*>(frames->hwctx);
+    hw->format = pool->format;
+    hw->resource_flags = D3D12_RESOURCE_FLAG_NONE;
+    hw->flags = AV_D3D12VA_FRAME_FLAG_NONE;
+
+    auto* bufferPool = av_buffer_pool_init2(sizeof(ExternalDecodeTexture), pool,
+        ExternalFrameBufferAlloc, ExternalPoolFree);
+    if (bufferPool == nullptr) {
+        delete pool;
+        return false;
+    }
+    frames->pool = bufferPool;
+    return true;
+}
+
 constexpr std::int64_t TicksPerSecond = 10'000'000;
 // The published snapshot carries its own version, separate from PlayerApiVersion:
 // the export surface is append-only and rarely moves, while this number moves
@@ -865,8 +1033,55 @@ bool IoV2Enabled() noexcept {
 using FFFText::FromUtf8;
 using FFFText::TryFromUtf8;
 
+constexpr std::uint32_t HardwareFormatSelectionMagic = 0x48465331; // "HFS1"
+struct HardwareFormatSelection {
+    std::uint32_t magic = HardwareFormatSelectionMagic;
+    AVPixelFormat format = AV_PIX_FMT_NONE;
+    AVBufferRef* frames = nullptr;
+};
+
+HardwareFormatSelection* ActiveHardwareSelection = nullptr;
+HardwareFormatSelection ActiveHardwareSelectionStorage;
+
 AVPixelFormat SelectHardwareFormat(AVCodecContext* context, const AVPixelFormat* formats) {
-    const auto expected = static_cast<AVPixelFormat>(reinterpret_cast<std::intptr_t>(context->opaque));
+    static bool loggedEntry = false;
+    if (!loggedEntry) {
+        loggedEntry = true;
+        std::fprintf(stderr, "[d3d12] get_format entry opaque=%p active=%p formats=",
+            static_cast<void*>(context->opaque), static_cast<void*>(ActiveHardwareSelection));
+        for (int i = 0; i < 8 && formats != nullptr && formats[i] != AV_PIX_FMT_NONE; ++i)
+            std::fprintf(stderr, "%d,", static_cast<int>(formats[i]));
+        std::fprintf(stderr, "\n");
+    }
+    auto* selection = ActiveHardwareSelection;
+    if (selection == nullptr) {
+        auto* opaque = static_cast<HardwareFormatSelection*>(context->opaque);
+        if (opaque != nullptr && opaque->magic == HardwareFormatSelectionMagic)
+            selection = opaque;
+    }
+    AVPixelFormat expected;
+    static bool loggedSelection = false;
+    if (selection != nullptr) {
+        expected = selection->format;
+        if (!loggedSelection) {
+            loggedSelection = true;
+            std::fprintf(stderr,
+                "[d3d12] get_format: expected=%d frames=%p hw_frames=%p\n",
+                static_cast<int>(expected), static_cast<void*>(selection->frames),
+                static_cast<void*>(context->hw_frames_ctx));
+        }
+        // ff_get_format() unrefs hw_frames_ctx before invoking this callback.
+        // Reattach the caller-owned pool context so FFmpeg's D3D12VA get_buffer
+        // wraps the textures 3FP created instead of allocating its own surface.
+        if (selection->frames != nullptr &&
+            (context->hw_frames_ctx == nullptr ||
+                context->hw_frames_ctx->data != selection->frames->data)) {
+            av_buffer_unref(&context->hw_frames_ctx);
+            context->hw_frames_ctx = av_buffer_ref(selection->frames);
+        }
+    } else {
+        expected = static_cast<AVPixelFormat>(reinterpret_cast<std::intptr_t>(context->opaque));
+    }
     for (auto format = formats; *format != AV_PIX_FMT_NONE; ++format)
         if (*format == expected) return *format;
     return AV_PIX_FMT_NONE;
@@ -5979,6 +6194,9 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         setFailure("No compatible FFmpeg decoder exposes the requested hardware pixel format.");
         return FFFResult::NotSupported;
     }
+    std::fprintf(stderr, "[d3d12] decoder codec=%s id=%d hwRequested=%d selected=%d\n",
+        codec->name != nullptr ? codec->name : "?", static_cast<int>(codec->id),
+        hardwareRequested ? 1 : 0, static_cast<int>(selectedHardwareFormat));
     auto* context = avcodec_alloc_context3(codec);
     if (context == nullptr) {
         setFailure("FFmpeg could not allocate the decoder context.");
@@ -6128,6 +6346,8 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         context->thread_count = 1;
         context->thread_type = FF_THREAD_SLICE;
     }
+    AVBufferRef* customFramesRef = nullptr;
+    void* const previousDecoderOpaque = context->opaque;
     if (result >= 0 && hardwareRequested) {
         // The decode part of hardware decoding is exactly one thread: FFmpeg drives the
         // hwaccel from the calling thread and runs no worker pool. FFmpeg sets this
@@ -6207,8 +6427,179 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
             context->get_format = SelectHardwareFormat;
         }
         av_buffer_unref(&hardwareDevice);
+
+        // Experimental route for the VP direct-input contract: let FFmpeg own
+        // one NV12/P010 texture array and hand its slices to the decoder. This
+        // removes the per-frame decodedTexture_ copy only if the decoder writes
+        // the per-frame subresource the VP later reads. It is opt-in because the
+        // normal D3D12VA frame pool is one texture per frame.
+        //
+        // Probe result: current FFmpeg D3D12VA decode does not actually drive a
+        // texture-array output. ff_d3d12va_common_end_frame() hardcodes
+        // OutputSubresource = 0 and clears ref_subresources, and
+        // ff_d3d12va_get_surface_index() keys references by texture pointer only.
+        // A decoder-side patch is required before this path can be used.
+        // New experiment for the decoder -> VP contract: 3FP owns the output
+        // textures and FFmpeg's D3D12VA get_buffer() wraps them. The decoder
+        // writes each frame into an ordinary single-slice NV12/P010 resource,
+        // so no texture-array subresource bookkeeping is involved and the VP
+        // receives the exact layout it already consumes in the copy path.
+        wchar_t externalTexture[8]{};
+        const auto externalTextureLength = GetEnvironmentVariableW(
+            L"FFF3FP_D3D12_DECODER_EXTERNAL_TEXTURE", externalTexture, 8);
+        if (result >= 0 && context->hw_device_ctx != nullptr &&
+            hardwareDeviceType == AV_HWDEVICE_TYPE_D3D12VA &&
+            externalTextureLength > 0 && externalTextureLength < 8 &&
+            externalTexture[0] == L'1') {
+            auto* framesRef = av_hwframe_ctx_alloc(context->hw_device_ctx);
+            if (framesRef == nullptr) {
+                result = AVERROR(ENOMEM);
+            } else {
+                auto swFormat = context->sw_pix_fmt;
+                if (swFormat != AV_PIX_FMT_NV12 && swFormat != AV_PIX_FMT_P010) {
+                    const auto depth = std::max(
+                        static_cast<int>(stream->codecpar->bits_per_raw_sample),
+                        PixelFormatBitDepth(static_cast<AVPixelFormat>(stream->codecpar->format)));
+                    swFormat = depth > 8 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+                }
+                const auto width = context->coded_width > 0
+                    ? context->coded_width : context->width;
+                const auto height = context->coded_height > 0
+                    ? context->coded_height : context->height;
+                // Preallocate only the decoder's minimum working set. The
+                // AVBufferPool grows on demand when the DPB or the presenter
+                // holds more frames, so this bounds idle VRAM without capping
+                // concurrency. A 32-texture preallocation costs ~44 MB at
+                // 720p and ~100 MB at 1080p before the first frame is shown.
+                int poolSize = 4;
+                wchar_t poolEnv[16]{};
+                const auto poolLength = GetEnvironmentVariableW(
+                    L"FFF3FP_D3D12_DECODER_EXTERNAL_POOL", poolEnv, 16);
+                if (poolLength > 0 && poolLength < 16)
+                    poolSize = std::clamp(_wtoi(poolEnv), 4, 64);
+                if (!ConfigureExternalDecodeFrames(framesRef, context->hw_device_ctx,
+                        swFormat, width, height, poolSize)) {
+                    std::fprintf(stderr,
+                        "[d3d12] external decoder texture pool setup failed\n");
+                    av_buffer_unref(&framesRef);
+                    result = AVERROR(ENOMEM);
+                } else {
+                    const auto initResult = av_hwframe_ctx_init(framesRef);
+                    if (initResult < 0) {
+                        std::fprintf(stderr,
+                            "[d3d12] external decoder texture frames init failed: %d (%s)\n",
+                            initResult, FfmpegError(initResult).c_str());
+                        av_buffer_unref(&framesRef);
+                        result = initResult;
+                    } else {
+                        // Attach the custom pool before open so the h264
+                        // decoder does not replace it with its own frames
+                        // context, but keep pix_fmt NONE so get_format still
+                        // runs and selects the D3D12VA pixel format.
+                        context->pix_fmt = AV_PIX_FMT_NONE;
+                        context->hw_frames_ctx = av_buffer_ref(framesRef);
+                        customFramesRef = framesRef;
+                        std::fprintf(stderr,
+                            "[d3d12] external decoder textures enabled: %s %dx%d pool=%d\n",
+                            swFormat == AV_PIX_FMT_P010 ? "P010" : "NV12",
+                            width, height, poolSize);
+                    }
+                }
+            }
+        }
+
+        wchar_t textureArray[8]{};
+        const auto textureArrayLength = GetEnvironmentVariableW(
+            L"FFF3FP_D3D12_DECODER_TEXTURE_ARRAY", textureArray, 8);
+        if (result >= 0 && context->hw_device_ctx != nullptr &&
+            textureArrayLength > 0 && textureArrayLength < 8 && textureArray[0] == L'1' &&
+            !(externalTextureLength > 0 && externalTextureLength < 8 &&
+                externalTexture[0] == L'1')) {
+            auto* framesRef = av_hwframe_ctx_alloc(context->hw_device_ctx);
+            if (framesRef == nullptr) {
+                result = AVERROR(ENOMEM);
+            } else {
+                auto* frames = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
+                auto swFormat = context->sw_pix_fmt;
+                if (swFormat != AV_PIX_FMT_NV12 && swFormat != AV_PIX_FMT_P010) {
+                    const auto depth = std::max(
+                        static_cast<int>(stream->codecpar->bits_per_raw_sample),
+                        PixelFormatBitDepth(static_cast<AVPixelFormat>(stream->codecpar->format)));
+                    swFormat = depth > 8 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+                }
+                frames->format = AV_PIX_FMT_D3D12;
+                frames->sw_format = swFormat;
+                frames->width = context->coded_width > 0 ? context->coded_width : context->width;
+                frames->height = context->coded_height > 0 ? context->coded_height : context->height;
+                // The decoder owns the DPB and the presentation queue pins a
+                // few surfaces; 32 is well above the 16-reference H.264/HEVC
+                // maximum and keeps the test independent of extra_hw_frames.
+                frames->initial_pool_size = 32;
+                auto* framesHw = reinterpret_cast<AVD3D12VAFramesContext*>(frames->hwctx);
+                framesHw->format = swFormat == AV_PIX_FMT_P010
+                    ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+                framesHw->flags = AV_D3D12VA_FRAME_FLAG_TEXTURE_ARRAY;
+                const auto initResult = av_hwframe_ctx_init(framesRef);
+                if (initResult < 0) {
+                    std::fprintf(stderr,
+                        "[d3d12] decoder texture-array frames init failed: %d (%s)\n",
+                        initResult, FfmpegError(initResult).c_str());
+                    av_buffer_unref(&framesRef);
+                    result = initResult;
+                } else {
+                    context->hw_frames_ctx = framesRef;
+                    customFramesRef = framesRef;
+                    const auto arrayDesc = framesHw->texture_array != nullptr
+                        ? framesHw->texture_array->GetDesc()
+                        : D3D12_RESOURCE_DESC{};
+                    std::fprintf(stderr,
+                        "[d3d12] decoder texture-array enabled: %s %dx%d pool=%d arrayDepth=%u flags=0x%x\n",
+                        swFormat == AV_PIX_FMT_P010 ? "P010" : "NV12",
+                        frames->width, frames->height, frames->initial_pool_size,
+                        arrayDesc.DepthOrArraySize, static_cast<unsigned>(framesHw->flags));
+                }
+            }
+        }
+        if (customFramesRef != nullptr) {
+            // The selection must outlive OpenDecoder(): FFmpeg calls
+            // get_format again lazily when the first slice is parsed.
+            ActiveHardwareSelectionStorage.format = selectedHardwareFormat;
+            ActiveHardwareSelectionStorage.frames = customFramesRef;
+            ActiveHardwareSelection = &ActiveHardwareSelectionStorage;
+            context->opaque = &ActiveHardwareSelectionStorage;
+            std::fprintf(stderr,
+                "[d3d12] decoder open pre: selected=%d custom=%p hw_frames=%p opaque=%p pix_fmt=%d get_format=%p\n",
+                static_cast<int>(selectedHardwareFormat), static_cast<void*>(customFramesRef),
+                static_cast<void*>(context->hw_frames_ctx), static_cast<void*>(context->opaque),
+                static_cast<int>(context->pix_fmt), reinterpret_cast<void*>(context->get_format));
+        }
     }
     if (result >= 0) result = avcodec_open2(context, codec, nullptr);
+    // Keep the video selection alive for the first decoded slice. Opening the
+    // audio decoder must not clear it.
+    if (customFramesRef == nullptr && ActiveHardwareSelection != nullptr &&
+        ActiveHardwareSelection->frames == nullptr) {
+        ActiveHardwareSelection = nullptr;
+    }
+    if (customFramesRef == nullptr) context->opaque = previousDecoderOpaque;
+    if (result >= 0 && customFramesRef != nullptr) {
+        const bool kept = context->hw_frames_ctx != nullptr &&
+            context->hw_frames_ctx->data == customFramesRef->data;
+        const auto* customFrames = reinterpret_cast<const AVHWFramesContext*>(customFramesRef->data);
+        const auto* customHw = reinterpret_cast<const AVD3D12VAFramesContext*>(customFrames->hwctx);
+        std::fprintf(stderr,
+            "[d3d12] custom decoder frames context %s pool=%d flags=0x%x array=%p pix_fmt=%d\n",
+            kept ? "kept" : "replaced by FFmpeg", customFrames->initial_pool_size,
+            static_cast<unsigned>(customHw->flags), static_cast<void*>(customHw->texture_array),
+            static_cast<int>(context->pix_fmt));
+        if (!kept) {
+            if (ActiveHardwareSelection == &ActiveHardwareSelectionStorage) {
+                ActiveHardwareSelectionStorage.frames = nullptr;
+                ActiveHardwareSelection = nullptr;
+            }
+            av_buffer_unref(&customFramesRef);
+        }
+    }
     if (result < 0) {
         if (failureReason != nullptr && failureReason->empty())
             setFailure("FFmpeg could not open decoder " + std::string(codec->name == nullptr ? "unknown" : codec->name) +
