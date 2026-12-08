@@ -41,6 +41,45 @@ UINT64 Elapsed100ns(const std::chrono::steady_clock::time_point start) noexcept 
         std::chrono::steady_clock::now() - start).count() / 100;
 }
 
+DXGI_RATIONAL FrameRateRational(const double hz) noexcept {
+    if (!(hz > 0.0) || !std::isfinite(hz)) return {60, 1};
+    auto numerator = static_cast<UINT>(std::lround(std::clamp(hz, 1.0, 240.0) * 1000.0));
+    UINT denominator = 1000;
+    auto a = numerator;
+    auto b = denominator;
+    while (b != 0) {
+        const auto remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    const auto divisor = a != 0 ? a : 1;
+    return {numerator / divisor, denominator / divisor};
+}
+
+// 0 = process at target size, 1080/1440 = cap the TrueHDR pass, 1 = source size.
+// The high-frame-rate 4K path defaults to 1080p because TrueHDR at 3836x1921
+// costs ~40 ms; the picture shader already does the final upscale.
+UINT TrueHdrMaxDimension() noexcept {
+    static const UINT value = [] {
+        wchar_t text[16]{};
+        const auto written = GetEnvironmentVariableW(
+            L"FFF3FP_TRUEHDR_MAX_DIM", text, ARRAYSIZE(text));
+        if (written == 0 || written >= ARRAYSIZE(text)) return 1080u;
+        if (_wcsicmp(text, L"source") == 0 || _wcsicmp(text, L"src") == 0) return 1u;
+        return static_cast<UINT>(_wtoi(text));
+    }();
+    return value;
+}
+
+bool TrueHdrForceEnabled() noexcept {
+    static const bool enabled = [] {
+        wchar_t text[8]{};
+        const auto written = GetEnvironmentVariableW(L"FFF3FP_TRUEHDR_FORCE", text, ARRAYSIZE(text));
+        return written > 0 && text[0] == L'1';
+    }();
+    return enabled;
+}
+
 UINT OutputIndex(const DXGI_FORMAT format) noexcept {
     switch (format) {
     case DXGI_FORMAT_B8G8R8A8_UNORM: return 0;
@@ -736,8 +775,13 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         // sampled by this renderer: a default heap avoids the shared-heap
         // allocation flags and the ALLOW_RENDER_TARGET metadata entirely.
         const bool bridgeSource = NeedsNvidiaBridgeSource();
+        // D3D11's OpenSharedResource1 rejects a D3D12 texture with no bind
+        // flags (E_INVALIDARG). ALLOW_RENDER_TARGET is what gives the D3D11
+        // view a usable binding; the bridge only ever samples it as a video
+        // processor input, so this does not change the texture contents.
         hr = EnsureTexture(decodedTexture_, TextureDesc(copyWidth, copyHeight, source.Format,
-                bridgeSource ? D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS :
+                bridgeSource ? (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) :
                     D3D12_RESOURCE_FLAG_NONE),
             D3D12_RESOURCE_STATE_COMMON, bridgeSource);
         if (FAILED(hr)) return hr;
@@ -849,6 +893,19 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         av_buffer_unref(&lease);
         av_buffer_unref(&elLease);
         return hr;
+    }
+    // The asynchronous TrueHDR/VSR bridge may still be reading the shared
+    // source texture from an earlier frame. Put a GPU-side wait on this command
+    // list before the decoder surface or staging upload overwrites it; without
+    // this, an async Blt can sample the next frame or a torn plane.
+    if (nvidiaBridge_) {
+        hr = nvidiaBridge_->WaitSourceConsumed(queue_.Get());
+        if (FAILED(hr)) {
+            (void)commands_->Close();
+            av_buffer_unref(&lease);
+            av_buffer_unref(&elLease);
+            return hr;
+        }
     }
 
     std::array<D3D12_RESOURCE_BARRIER, ResourceCount> toCopy{};
@@ -1670,6 +1727,7 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         nvidiaStatus_ = bridge->GetStatus();
         if (SUCCEEDED(init) && nvidiaStatus_.initialized) {
             nvidiaBridge_ = std::move(bridge);
+            nvidiaBridgeStats_ = {};
             nvidiaBridgeFailures_ = 0;
             nvidiaBridgeRetryCountdown_ = 0;
         } else {
@@ -1706,6 +1764,21 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         decodedTexture_.sharedHandle, nvidiaSourceFenceValue_, request, nvidiaReadyValue_,
         &output, outputSlot);
     nvidiaStatus_ = nvidiaBridge_->GetStatus();
+    const auto bridgeStats = nvidiaBridge_->GetStats();
+    const auto addDelta = [](UINT64& destination, const UINT64 current, const UINT64 previous) noexcept {
+        if (current >= previous) destination += current - previous;
+    };
+    addDelta(stats_.bridgeFrames, bridgeStats.frames, nvidiaBridgeStats_.frames);
+    addDelta(stats_.bridgeSourceWaits, bridgeStats.sourceWaits, nvidiaBridgeStats_.sourceWaits);
+    addDelta(stats_.bridgeConsumedWaits, bridgeStats.consumedWaits, nvidiaBridgeStats_.consumedWaits);
+    addDelta(stats_.bridgeRingWaits, bridgeStats.ringWaits, nvidiaBridgeStats_.ringWaits);
+    addDelta(stats_.bridgeProcessCpu100ns, bridgeStats.processCpu100ns, nvidiaBridgeStats_.processCpu100ns);
+    addDelta(stats_.bridgeSourceWait100ns, bridgeStats.sourceWait100ns, nvidiaBridgeStats_.sourceWait100ns);
+    addDelta(stats_.bridgeConsumedWait100ns, bridgeStats.consumedWait100ns, nvidiaBridgeStats_.consumedWait100ns);
+    addDelta(stats_.bridgeBltCall100ns, bridgeStats.bltCall100ns, nvidiaBridgeStats_.bltCall100ns);
+    addDelta(stats_.bridgeReadySignal100ns, bridgeStats.readySignal100ns, nvidiaBridgeStats_.readySignal100ns);
+    addDelta(stats_.bridgeFlush100ns, bridgeStats.flush100ns, nvidiaBridgeStats_.flush100ns);
+    nvidiaBridgeStats_ = bridgeStats;
     if (FAILED(hr) || output == nullptr) {
         nvidiaStatus_.vsrActive = false;
         nvidiaStatus_.hdrActive = false;
@@ -1720,11 +1793,22 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         return S_OK;
     }
 
-    auto wait = queue_->Wait(nvidiaBridge_->ReadyFence(), nvidiaReadyValue_);
-    if (FAILED(wait)) return wait;
+    // Waiting for every bridge Blt turns the async worker back into a
+    // synchronous producer: the D3D12 queue cannot record the next draw until
+    // the D3D11 Blt has finished. At high source rates the picture is allowed
+    // to sample the previous completed ring slot while the worker stays one
+    // frame ahead. Low-rate sources keep the exact per-frame wait so A/V sync
+    // does not gain a frame of latency.
+    const bool highRateSource = nvidiaRequest_.sourceFrameRateNum >= 90u;
+    const bool asyncPipeline = nvidiaBridge_->AsyncEnabled() && highRateSource &&
+        bridgeStats.frames > 4u;
+    if (!asyncPipeline) {
+        auto wait = queue_->Wait(nvidiaBridge_->ReadyFence(), nvidiaReadyValue_);
+        if (FAILED(wait)) return wait;
+    }
 
     bridgePicture = *picture;
-    const auto& status = nvidiaBridge_->GetStatus();
+    const auto status = nvidiaBridge_->GetStatus();
     if (status.hdrActive) {
         // Same re-tag as ApplyTrueHdr: the extension wrote PQ-coded BT.2020
         // samples into an R10G10B10A2 surface.

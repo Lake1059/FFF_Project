@@ -50,7 +50,7 @@ Public NotInheritable Class 播放器会话
     ''' <summary>快照自己的版本，须与 PlayerSession.cpp 的 SnapshotVersion 同步。</summary>
     ''' <remarks>与 期望API版本 是两个独立的门，都是严格相等：导出面只追加所以 API 轴很少动，
     ''' 快照结构追加字段时版本独立递增。当前宿主请求完整布局，创建时校验此版本。</remarks>
-    Friend Const 原生播放器快照版本 As UInteger = 23UI
+    Friend Const 原生播放器快照版本 As UInteger = 24UI
 
     Public Sub New(配置 As 播放器配置)
         ArgumentNullException.ThrowIfNull(配置)
@@ -556,7 +556,13 @@ Public NotInheritable Class 播放器会话
     ''' 该路径没有任何能力查询可用（实测连伪造的 GUID 都返回成功），
     ''' 所以这里不能写成"已增强"。</para></summary>
     Friend Shared Function 视频超分辨率状态文本(状态 As 原生视频超分辨率状态) As String
-        If 状态.生效 <> 0UI Then Return "驱动已接受本次请求（不等于画面已被增强）"
+        If 状态.生效 <> 0UI Then
+            Dim 文本 = "驱动已接受本次请求（不等于画面已被增强）"
+            If 状态.原因 = 10UI Then
+                文本 &= "；当前帧率明显低于片源，建议关闭超分以保住帧率"
+            End If
+            Return 文本
+        End If
         Select Case 状态.原因
             ' 内核的 原因 初值就是 NotRequested，不等于用户没勾：请求已下发但本帧还没走到
             ' 超分那条路（自动 HDR 占用处理通道、compare 模式互斥）时它仍是这个值。
@@ -571,6 +577,8 @@ Public NotInheritable Class 播放器会话
             ' Case Else 报"内核未报告原因"——把一条有名字的读数说成没有。
             Case 7UI : Return "自动 HDR 占用同一条视频处理器通道，本次超分未单独生效（两者互斥）"
             Case 8UI : Return "RTX 视频超分辨率仅在 DX11 视频后端可用；DX12 使用自己的着色器缩放"
+            Case 9UI : Return "高帧率下超分跟不上片源，已自动关闭超分以保住满帧"
+            Case 10UI : Return "当前帧率明显低于片源，建议关闭超分以保住帧率"
             Case Else : Return If(状态.驱动拒绝闩 <> 0UI, "驱动拒绝过", "内核未报告原因")
         End Select
     End Function
@@ -582,7 +590,11 @@ Public NotInheritable Class 播放器会话
     ''' 截断，而排查要的原值 FFF3FP_GetVideoSuperResolutionStatus 逐字段都还在报。</summary>
     Friend Shared Function 视频超分辨率图层文本(状态 As 原生视频超分辨率状态) As String
         If 状态.请求模式 = 0UI Then Return Nothing
-        If 状态.生效 <> 0UI Then Return "已激活 · 驱动已接受（不等于画面已被增强）"
+        If 状态.生效 <> 0UI Then
+            Dim 文本 = "已激活 · 驱动已接受（不等于画面已被增强）"
+            If 状态.原因 = 10UI Then 文本 &= " · 帧率不足，建议关闭"
+            Return 文本
+        End If
         Return "未生效 · " & 视频超分辨率状态文本(状态)
     End Function
 
@@ -593,8 +605,12 @@ Public NotInheritable Class 播放器会话
     ''' 本程序设不了也读不回来。文案说"已启用"不说"已增强"。</para></summary>
     Friend Shared Function 视频自动HDR状态文本(状态 As 原生视频自动HDR状态) As String
         If 状态.生效 <> 0UI Then
-            Return $"自动 HDR 已启用（驱动探测器通过，最后一帧 Blt 成功；" &
-                   $"源 {状态.源宽}×{状态.源高} → PQ/BT.2020 {状态.输出宽}×{状态.输出高}）"
+            Dim 文本 = $"自动 HDR 已启用（驱动探测器通过，最后一帧 Blt 成功；" &
+                       $"源 {状态.源宽}×{状态.源高} → PQ/BT.2020 {状态.输出宽}×{状态.输出高}）"
+            If 状态.原因 = 10UI Then
+                文本 &= "；当前帧率明显低于片源，建议关闭自动 HDR 以保住帧率"
+            End If
+            Return 文本
         End If
         Select Case 状态.原因
             ' 与超分同理：NotRequested 是内核初值，请求已下发但本帧还没走到这条通道时
@@ -607,6 +623,8 @@ Public NotInheritable Class 播放器会话
             Case 6UI : Return "源格式不支持送入视频处理器"
             Case 7UI : Return "驱动拒绝或 Blt 失败，已闩住；关掉再打开可重新探测"
             Case 8UI : Return "RTX 自动 HDR 仅在 DX11 视频后端可用；不影响 DX12 对 HDR 片源的输出"
+            Case 9UI : Return "高帧率下 TrueHDR 跟不上，已自动回退到 SDR 渲染"
+            Case 10UI : Return "当前帧率明显低于片源，建议关闭自动 HDR 以保住帧率"
             Case Else : Return If(状态.驱动拒绝闩 <> 0UI, "驱动拒绝过", "内核未报告原因")
         End Select
     End Function
@@ -618,7 +636,11 @@ Public NotInheritable Class 播放器会话
     ''' 那等于替内核报一个它没报的数。</summary>
     Friend Shared Function 视频自动HDR图层文本(状态 As 原生视频自动HDR状态) As String
         If 状态.请求模式 = 0UI Then Return Nothing
-        If 状态.生效 <> 0UI Then Return "已启用 · SDR → HDR10（驱动 TrueHDR）"
+        If 状态.生效 <> 0UI Then
+            Dim 文本 = "已启用 · SDR → HDR10（驱动 TrueHDR）"
+            If 状态.原因 = 10UI Then 文本 &= " · 帧率不足，建议关闭"
+            Return 文本
+        End If
         Return "未生效 · " & 视频自动HDR状态文本(状态)
     End Function
 

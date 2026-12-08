@@ -235,14 +235,21 @@ constexpr std::int64_t TicksPerSecond = 10'000'000;
 // The published snapshot carries its own version, separate from PlayerApiVersion:
 // the export surface is append-only and rarely moves, while this number moves
 // every time the struct grows. Keep one current version for publication and
-// requests. The explicitly supported older layout is a bounded prefix read.
+// requests. The explicitly supported older layouts are bounded reads: the v21
+// prefix and the full v23 layout.
 // 22 -> 23: FFF3FPSnapshot gained the audio bitstream passthrough diagnostics at
 // its tail (audioPassthroughActive/Mode/Codec). Hosts must be
 // rebuilt in lockstep with the header; the export surface itself is untouched.
-constexpr std::uint32_t SnapshotVersion = 23;
+// 23 -> 24: FFF3FPSnapshot gained decodeSkipRung/decodeSkipReason at its tail.
+// A v23 host still gets its 608-byte layout through the bounded previous-layout
+// read; it simply cannot see the skip state.
+constexpr std::uint32_t SnapshotVersion = 24;
+constexpr std::uint32_t SnapshotPreviousVersion = 23;
+constexpr std::uint32_t SnapshotPreviousSize = 608;
 constexpr std::uint32_t SnapshotPrefixVersion = 21;
 constexpr std::uint32_t SnapshotPrefixSize = offsetof(FFF3FPSnapshot, corruptPackets);
 static_assert(SnapshotPrefixSize == 512, "v21 snapshot prefix changed");
+static_assert(SnapshotPreviousSize == 608, "v23 snapshot size changed");
 // Every snapshot timing field counts 100 ns units; this keeps the new split
 // counters from repeating the duration_cast boilerplate at each site.
 inline std::uint64_t To100ns(const std::chrono::steady_clock::duration& d) noexcept {
@@ -616,7 +623,17 @@ constexpr double PaceWindowLateShare = 0.40;                // late share inside
 // EvaluateVideoSkipRung.
 constexpr std::uint32_t SkipMaxRung = 2;                 // 0 = decode all, 1 = non-reference frames, 2 = keyframes only
 constexpr std::int64_t SkipWindow100ns = 20'000'000;     // 2 s, the same window the thread ladder uses
-constexpr double SkipWasteShare = 0.50;                  // decoded and then discarded: > 50% of the decode is wasted
+// The software look-ahead pool is the first response to load: a pool rung move gets
+// one full evaluation window to show its effect before the skip ladder may change
+// rung. If the pool is already at its ceiling, or the pool verdict says a deeper
+// queue cannot help, no settle is armed and the skip ladder keeps its old timing.
+constexpr std::int64_t PoolSettling100ns = 20'000'000;   // 2 s, one pool evaluation window
+constexpr std::uint64_t SkipPresentationDropMin = 3;     // one-off drops are not a bottleneck
+constexpr std::uint64_t SkipPresentationDropDivisor = 5; // >= 20% of the decoded window
+constexpr double SkipDecodeSaturationShare = 0.70;       // decoder must spend most of the frame budget
+constexpr double SkipDecodeSupplyShare = 0.90;           // decoded fps must actually miss the demand
+constexpr std::uint32_t SkipReasonDecode = 1u << 0;
+constexpr std::uint32_t SkipReasonPresentation = 1u << 1;
 constexpr std::int64_t SkipStarvationGrace100ns = 80'000'000; // 80 ms: a real queue hole, not the normal 1-frame cadence gap
 constexpr std::uint32_t SkipRecoverWindows = 3;          // healthy windows before one rung is given back
 constexpr double SkipKeyframeRateFloor = 4.0;            // NONKEY is a slideshow; only where that is the expected look
@@ -5299,12 +5316,15 @@ std::uint64_t PlayerSession::PresentationCounter() const noexcept {
     std::memcpy(header, destination, sizeof(header));
     const auto [capacity, version] = header;
     const bool prefixRead = version == SnapshotPrefixVersion;
+    const bool previousRead = version == SnapshotPreviousVersion;
     if (prefixRead ? capacity < SnapshotPrefixSize
+                   : previousRead ? capacity < SnapshotPreviousSize
                    : (version != SnapshotVersion || capacity < sizeof(FFF3FPSnapshot)))
         return FFFResult::InvalidArgument;
 
     FFF3FPSnapshot full;
-    auto& output = prefixRead ? full : *static_cast<FFF3FPSnapshot*>(destination);
+    auto& output = (prefixRead || previousRead)
+        ? full : *static_cast<FFF3FPSnapshot*>(destination);
     { std::lock_guard lock(snapshotMutex_); output = publishedSnapshot_; }
     // Presentation completes asynchronously on the dedicated swap-chain owner;
     // expose its live counters even if no later decode-frame snapshot was needed.
@@ -5383,6 +5403,12 @@ std::uint64_t PlayerSession::PresentationCounter() const noexcept {
         output.size = SnapshotPrefixSize;
         output.version = SnapshotPrefixVersion;
         std::memcpy(destination, &output, SnapshotPrefixSize);
+    } else if (previousRead) {
+        // A v23 consumer's buffer is exactly 608 bytes; the two skip fields live
+        // past its end, so it receives the frozen prefix and its own version.
+        output.size = SnapshotPreviousSize;
+        output.version = SnapshotPreviousVersion;
+        std::memcpy(destination, &output, SnapshotPreviousSize);
     }
     return FFFResult::Success;
 }
@@ -6572,16 +6598,26 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
                 static_cast<int>(selectedHardwareFormat), static_cast<void*>(customFramesRef),
                 static_cast<void*>(context->hw_frames_ctx), static_cast<void*>(context->opaque),
                 static_cast<int>(context->pix_fmt), reinterpret_cast<void*>(context->get_format));
+        } else {
+            // FFmpeg's HEVC decoder resolves get_format lazily on the first
+            // slice, after avcodec_open2 returns. The integer stored in
+            // opaque is therefore not enough: keep a process-stable selection
+            // record alive so the lazy callback still sees the requested
+            // hardware format instead of a restored null opaque.
+            ActiveHardwareSelectionStorage.format = selectedHardwareFormat;
+            ActiveHardwareSelectionStorage.frames = nullptr;
+            ActiveHardwareSelection = &ActiveHardwareSelectionStorage;
+            context->opaque = &ActiveHardwareSelectionStorage;
         }
     }
     if (result >= 0) result = avcodec_open2(context, codec, nullptr);
     // Keep the video selection alive for the first decoded slice. Opening the
     // audio decoder must not clear it.
     if (customFramesRef == nullptr && ActiveHardwareSelection != nullptr &&
-        ActiveHardwareSelection->frames == nullptr) {
+        ActiveHardwareSelection->frames == nullptr && !hardwareRequested) {
         ActiveHardwareSelection = nullptr;
     }
-    if (customFramesRef == nullptr) context->opaque = previousDecoderOpaque;
+    if (!hardwareRequested) context->opaque = previousDecoderOpaque;
     if (result >= 0 && customFramesRef != nullptr) {
         const bool kept = context->hw_frames_ctx != nullptr &&
             context->hw_frames_ctx->data == customFramesRef->data;
@@ -8072,6 +8108,33 @@ void PlayerSession::EvaluateDecoderLoad() noexcept {
     const auto sourceFps = SourceVideoFrameRate(format_, videoStream_);
     const auto seconds = static_cast<double>(elapsed) / 10'000'000.0;
     const auto presentedFps = static_cast<double>(presentedDelta) / seconds;
+    static const bool perfTrace = [] {
+        wchar_t value[8]{};
+        const auto written = GetEnvironmentVariableW(L"FFF3FP_PERF_TRACE", value,
+            ARRAYSIZE(value));
+        return written > 0 && value[0] == L'1';
+    }();
+    if (perfTrace) {
+        FFF3FPVideoRenderDiagnostics diag{};
+        videoRenderer_.GetVideoRenderDiagnostics(diag);
+        const auto perFrameMs = [&](const std::uint64_t value) {
+            return diag.bridgeFrames != 0
+                ? static_cast<double>(value) / static_cast<double>(diag.bridgeFrames) / 10000.0
+                : 0.0;
+        };
+        std::fprintf(stderr,
+            "[perf] presented=%.2ffps decodedDelta=%llu presentedDelta=%llu droppedDelta=%llu "
+            "bridgeFrames=%llu process=%.2fms sourceWait=%.2fms consumedWait=%.2fms "
+            "blt=%.2fms signal=%.2fms flush=%.2fms ringWaits=%llu\n",
+            presentedFps, static_cast<unsigned long long>(decodedDelta),
+            static_cast<unsigned long long>(presentedDelta),
+            static_cast<unsigned long long>(droppedDelta),
+            static_cast<unsigned long long>(diag.bridgeFrames),
+            perFrameMs(diag.bridgeProcess100ns), perFrameMs(diag.bridgeSourceWait100ns),
+            perFrameMs(diag.bridgeConsumedWait100ns), perFrameMs(diag.bridgeBltCall100ns),
+            perFrameMs(diag.bridgeReadySignal100ns), perFrameMs(diag.bridgeFlush100ns),
+            static_cast<unsigned long long>(diag.bridgeRingWaits));
+    }
 
     // Two conditions must hold before spending a reopen:
     //  1. Playback is actually missing the source rate.
@@ -8180,6 +8243,7 @@ void PlayerSession::EvaluateDecoderLoad() noexcept {
                  SoftwarePoolRungDepth(target, bytesPerFrame) <=
                      SoftwarePoolRungDepth(softwarePoolRung_, bytesPerFrame));
         softwarePoolRung_ = static_cast<std::uint8_t>(target);
+        poolSettlingUntil100ns_ = now + PoolSettling100ns;
         }
         softwarePoolHealthyWindows_ = 0;
     }
@@ -8195,6 +8259,7 @@ void PlayerSession::EvaluateDecoderLoad() noexcept {
         if (++softwarePoolHealthyWindows_ >= 3 && softwarePoolRung_ > 0) {
             softwarePoolHealthyWindows_ = 0;
             --softwarePoolRung_;
+            poolSettlingUntil100ns_ = now + PoolSettling100ns;
         }
     } else {
         softwarePoolHealthyWindows_ = 0;
@@ -8312,6 +8377,10 @@ void PlayerSession::EvaluateVideoSkipRung() noexcept {
             }
             appliedSkipRung_ = 0;
         }
+        // The effective decoder state is "decode all" while paused/stepping, even
+        // though videoSkipRung_ remembers the playing policy for the resume tick.
+        snapshot_.decodeSkipRung = 0;
+        snapshot_.decodeSkipReason = 0;
         skipWindowStart100ns_ = 0;
         skipWindowMaxEmpty100ns_ = 0;
         skipEmptySince100ns_ = 0;
@@ -8325,10 +8394,37 @@ void PlayerSession::EvaluateVideoSkipRung() noexcept {
         ApplyVideoSkipRung();
     }
     const auto now = CurrentSteadyTicks();
+    // Opt-in ladder diagnosis. Only rung changes print, so this stays quiet during
+    // normal playback but answers "why did it skip when the machine had headroom?"
+    // with the exact counters that moved.
+    static const bool ladderTrace = [] {
+        wchar_t value[8]{};
+        const auto written = GetEnvironmentVariableW(L"FFF_LADDER_TRACE", value,
+            ARRAYSIZE(value));
+        return written > 0 && value[0] == L'1';
+    }();
+    // The pool is the first response to load. A pool rung move arms this deadline;
+    // until it expires the skip ladder keeps the current rung and starts a fresh
+    // window, so pool depth and skip policy never change in the same evaluation.
+    if (poolSettlingUntil100ns_ != 0) {
+        if (now < poolSettlingUntil100ns_) {
+            skipWindowStart100ns_ = 0;
+            skipWindowMaxEmpty100ns_ = 0;
+            skipEmptySince100ns_ = 0;
+            skipWindowStarvedIterations_ = 0;
+            skipDeficitWindows_ = 0;
+            skipHealthyWindows_ = 0;
+            return;
+        }
+        poolSettlingUntil100ns_ = 0;
+    }
     if (skipWindowStart100ns_ == 0) {
         skipWindowStart100ns_ = now;
         skipWindowDecoded_ = snapshot_.decodedVideoFrames;
         skipWindowPresented_ = snapshot_.presentedVideoFrames;
+        skipWindowDropped_ = snapshot_.droppedVideoFrames;
+        skipWindowPipelineLate_ = pipelineLateDiscardedFrames_.load(std::memory_order_relaxed);
+        skipWindowDecode100ns_ = videoDecode100ns_.load(std::memory_order_relaxed);
         skipWindowIterations_ = 0;
         skipWindowStarvedIterations_ = 0;
         return;
@@ -8337,16 +8433,28 @@ void PlayerSession::EvaluateVideoSkipRung() noexcept {
 
     const auto decodedDelta = snapshot_.decodedVideoFrames - skipWindowDecoded_;
     const auto presentedDelta = snapshot_.presentedVideoFrames - skipWindowPresented_;
+    const auto droppedDelta = snapshot_.droppedVideoFrames - skipWindowDropped_;
+    const auto pipelineLateDelta = pipelineLateDiscardedFrames_.load(std::memory_order_relaxed) -
+        skipWindowPipelineLate_;
+    const auto decodeDelta100ns = videoDecode100ns_.load(std::memory_order_relaxed) -
+        skipWindowDecode100ns_;
+    const auto window100ns = now - skipWindowStart100ns_;
     auto maxEmpty100ns = skipWindowMaxEmpty100ns_;
     if (skipEmptySince100ns_ != 0)
         maxEmpty100ns = (std::max)(maxEmpty100ns, now - skipEmptySince100ns_);
     skipWindowStart100ns_ = now;
     skipWindowDecoded_ = snapshot_.decodedVideoFrames;
     skipWindowPresented_ = snapshot_.presentedVideoFrames;
+    skipWindowDropped_ = snapshot_.droppedVideoFrames;
+    skipWindowPipelineLate_ = pipelineLateDiscardedFrames_.load(std::memory_order_relaxed);
+    skipWindowDecode100ns_ = videoDecode100ns_.load(std::memory_order_relaxed);
     skipWindowIterations_ = 0;
     skipWindowStarvedIterations_ = 0;
     skipWindowMaxEmpty100ns_ = 0;
     if (decodedDelta == 0) {
+        // No decode output is not evidence of a decode or presentation bottleneck:
+        // the decoder may be stopped, the input may be starving, or the window may
+        // simply cover a pause boundary. Leave the rung alone and start clean.
         skipDeficitWindows_ = 0;
         skipHealthyWindows_ = 0;
         return;
@@ -8357,24 +8465,85 @@ void PlayerSession::EvaluateVideoSkipRung() noexcept {
     const auto maxRung = playbackRate_.load() >= SkipKeyframeRateFloor ? SkipMaxRung : 1u;
     if (videoSkipRung_ > maxRung) {
         videoSkipRung_ = maxRung;
+        if (videoSkipRung_ == 0) videoSkipReason_ = 0;
         skipHealthyWindows_ = 0;
         ApplyVideoSkipRung();
     }
-    const auto wasteShare = 1.0 - static_cast<double>(presentedDelta) / static_cast<double>(decodedDelta);
-    // Starvation only escalates from full decode. At rung 1/2 the decoder is
-    // deliberately dropping frames, so the queue is empty between the frames it does
-    // produce; treating that as a supply deficit would make the ladder lock itself in.
-    const bool starved = videoSkipRung_ == 0 && maxEmpty100ns >= SkipStarvationGrace100ns;
-    const auto deficit = starved || wasteShare >= SkipWasteShare;
+    // A skip rung is only allowed when the window contains evidence of a real decode
+    // or presentation bottleneck. Queue holes alone are not enough: the input lane can
+    // starve (network/disk), and the software pool can be re-priming after its own rung
+    // change. Both look like an empty video queue while the decoder is healthy.
+    const bool inputStarved =
+        snapshot_.waitingForInput != 0 || inputStarvedSinceMs_ != 0;
+    const auto playbackRate = playbackRate_.load();
+    const auto sourceFps = SourceVideoFrameRate(format_, videoStream_);
+    const auto decodeBudget100ns = sourceFps > 0.0 && playbackRate > 0.0
+        ? 10'000'000.0 / (sourceFps * playbackRate) : 0.0;
+    const auto decodeTime100ns =
+        static_cast<double>(decodeDelta100ns) / static_cast<double>(decodedDelta);
+    const auto decodedFps = window100ns > 0
+        ? static_cast<double>(decodedDelta) * 10'000'000.0 /
+            static_cast<double>(window100ns) : 0.0;
+    const auto demandFps = sourceFps * playbackRate;
+    const bool decodeSupplyDeficit = demandFps > 0.0 &&
+        decodedFps < demandFps * SkipDecodeSupplyShare;
+    // A software decoder's own timing is the resource proof: a queue hole while it
+    // still spends most of the frame budget decoding means it is the constraint; a
+    // queue hole with plenty of decode headroom is scheduling/input/pool noise and
+    // must not move the rung. Hardware decode has no CPU-side decode cost to read,
+    // so its supply deficit is the evidence instead.
+    const bool softwareDecode = snapshot_.decodeMode == FFF3FPDecodeMode::Cpu;
+    const bool decodeSaturated = !softwareDecode || (decodeBudget100ns > 0.0 &&
+        decodeTime100ns >= decodeBudget100ns * SkipDecodeSaturationShare);
+    // Decode bottleneck: full decode is active, the input is feeding, the queue still
+    // runs dry for the full grace interval, and the decoder actually delivers less
+    // than the demand. A queue hole alone is not enough: a decoder with headroom can
+    // leave the queue empty between pictures and still hit the source rate.
+    const bool decodeConfirmed = videoSkipRung_ == 0 && !inputStarved &&
+        maxEmpty100ns >= SkipStarvationGrace100ns && decodeSupplyDeficit && decodeSaturated;
+    // Presentation bottleneck: only classic pipeline-late drops count. Deliberate
+    // high-rate/panel-rate discards and the pacer's own handbacks are separate
+    // buckets, so this is not the expected waste of 2x playback or a cadence policy.
+    const auto minPresentationDrops = (std::max)(SkipPresentationDropMin,
+        decodedDelta / SkipPresentationDropDivisor);
+    // At rung 0 a presentation drop only justifies skipping when the decoder is
+    // also failing to deliver the demand. If the decoder is already ahead of the
+    // source rate, the drop is a render/cadence problem that fewer decoded frames
+    // will not fix, and acting on it is exactly the false positive this ladder must
+    // avoid. Once a skip rung is already active, its reference-only output cannot
+    // be compared with the full-frame demand, so the presentation path is allowed
+    // to decide the 1 -> 2 step there.
+    const bool presentationConfirmed = pipelineLateDelta >= minPresentationDrops &&
+        (videoSkipRung_ > 0 || decodeSupplyDeficit);
+    const bool deficit = decodeConfirmed || presentationConfirmed;
     if (!deficit) {
         skipDeficitWindows_ = 0;
         if (videoSkipRung_ > 0) {
             // A transient escalation must be recoverable. Three consecutive healthy
             // windows (6 s) earn one rung back; if full decode really cannot keep up,
-            // the starvation test above re-escalates with the same hysteresis.
+            // the confirmed starvation test above re-escalates with the same hysteresis.
             if (++skipHealthyWindows_ >= SkipRecoverWindows) {
+                const auto from = videoSkipRung_;
                 --videoSkipRung_;
+                if (videoSkipRung_ == 0) videoSkipReason_ = 0;
                 skipHealthyWindows_ = 0;
+                if (ladderTrace) {
+                    std::fprintf(stderr,
+                        "[skip] rung %u->%u recovery decoded=%llu presented=%llu "
+                        "dropped=%llu pipelineLate=%llu decodeMs=%.3f budgetMs=%.3f "
+                        "fps=%.2f/%.2f emptyMs=%.1f inputStarved=%d poolRung=%u "
+                        "queue=%zu rate=%.2f\n",
+                        from, videoSkipRung_,
+                        static_cast<unsigned long long>(decodedDelta),
+                        static_cast<unsigned long long>(presentedDelta),
+                        static_cast<unsigned long long>(droppedDelta),
+                        static_cast<unsigned long long>(pipelineLateDelta),
+                        decodeTime100ns / 10'000.0, decodeBudget100ns / 10'000.0,
+                        decodedFps, demandFps,
+                        static_cast<double>(maxEmpty100ns) / 10'000.0,
+                        inputStarved ? 1 : 0, static_cast<unsigned>(softwarePoolRung_),
+                        videoFrameQueue_.size(), playbackRate);
+                }
                 ApplyVideoSkipRung();
             }
         } else {
@@ -8390,7 +8559,26 @@ void PlayerSession::EvaluateVideoSkipRung() noexcept {
     // playback for a decode saving the user never asked for. Rung 1 (NONREF) leaves
     // every reference frame in the chain and is safe at any rate.
     if (videoSkipRung_ >= maxRung) return;
+    const auto previousRung = videoSkipRung_;
     ++videoSkipRung_;
+    videoSkipReason_ = (decodeConfirmed ? SkipReasonDecode : 0u) |
+                       (presentationConfirmed ? SkipReasonPresentation : 0u);
+    if (ladderTrace) {
+        std::fprintf(stderr,
+            "[skip] rung %u->%u reason=%u decoded=%llu presented=%llu dropped=%llu "
+            "pipelineLate=%llu decodeMs=%.3f budgetMs=%.3f fps=%.2f/%.2f "
+            "emptyMs=%.1f inputStarved=%d poolRung=%u queue=%zu rate=%.2f\n",
+            previousRung, videoSkipRung_, videoSkipReason_,
+            static_cast<unsigned long long>(decodedDelta),
+            static_cast<unsigned long long>(presentedDelta),
+            static_cast<unsigned long long>(droppedDelta),
+            static_cast<unsigned long long>(pipelineLateDelta),
+            decodeTime100ns / 10'000.0, decodeBudget100ns / 10'000.0,
+            decodedFps, demandFps,
+            static_cast<double>(maxEmpty100ns) / 10'000.0,
+            inputStarved ? 1 : 0, static_cast<unsigned>(softwarePoolRung_),
+            videoFrameQueue_.size(), playbackRate);
+    }
     ApplyVideoSkipRung();
 }
 
@@ -8411,6 +8599,10 @@ void PlayerSession::ApplyVideoSkipRung() noexcept {
     }
     appliedSkipRung_ = videoSkipRung_;
     appliedSkipDecoder_ = videoDecoder_;
+    // Mirror the effective state, not the remembered policy: pause/seek temporarily
+    // applies DEFAULT, and the information layer must not claim a skip then.
+    snapshot_.decodeSkipRung = appliedSkipRung_;
+    snapshot_.decodeSkipReason = appliedSkipRung_ != 0 ? videoSkipReason_ : 0;
 }
 
 void PlayerSession::RestoreSeekSkipRung() noexcept {
@@ -11054,6 +11246,16 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     // its drift budget, shown at the slower cadence the renderer is holding. The
     // bucketing below runs for both outcomes because it decides which is which.
     bool discardLateFrame = false;
+    // True when the source cadence is already at the panel cadence (60 on 60 Hz,
+    // 59.94 on 59.94 Hz). The occasional late picture there is phase/scheduling
+    // noise, not a pipeline bottleneck: fewer decoded frames cannot make the panel
+    // scan out more pictures. It stays in the user-visible dropped counter but must
+    // not feed the decode-skip ladder.
+    bool cadenceLimited = false;
+    // True when the pacer, not the pipeline, chose to hand this late picture back
+    // to the discard path. Those drops are cadence policy, not evidence of a
+    // decode/present bottleneck.
+    bool paceManagedDiscard = false;
     // True only when the panel is the binding constraint. That frame belongs to
     // displayRateDiscardedFrames_ alone: it must not also move the traditional counter
     // or feed the adaptive-downscale policy (the panel owns the limit, a smaller
@@ -11082,6 +11284,8 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
         // panel was the binding constraint", which is what a caller acts on, and it is
         // reported separately so the traditional reading stays clean.
         const auto displayHz = videoRenderer_.DisplayCadenceHz();
+        cadenceLimited = videoRenderer_.HasOutputWindow() &&
+            contentHz >= displayHz * 0.98;
         // HasOutputWindow() is part of the test, not decoration: with no window the renderer
         // never runs a display detection, so DisplayCadenceHz() falls back to its 60.0f
         // construction default and headless/clip playback of anything faster than 60 fps would
@@ -11110,6 +11314,7 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
                 // hand the frame back to the discard path, which burns the lag down.
                 ReleasePresentationPace("drift-cap");
                 discardLateFrame = true;
+                paceManagedDiscard = true;
             } else {
                 ++pacePacedFrames_;
                 ++paceOverDeliverStreak_;
@@ -11120,6 +11325,7 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
                     // back and let the discard path rebalance the queue.
                     ReleasePresentationPace("over-delivery");
                     discardLateFrame = true;
+                    paceManagedDiscard = true;
                 }
                 // else: show this picture. It falls through to the render path; the
                 // renderer's pace floor is what holds it on screen longer.
@@ -11179,6 +11385,8 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
         if (discardLateFrame) {
             if (!displayRateDiscard) {
                 ++snapshot_.droppedVideoFrames;
+                if (!paceManagedDiscard && !cadenceLimited)
+                    pipelineLateDiscardedFrames_.fetch_add(1, std::memory_order_relaxed);
                 // Feed the drop to the adaptive-downscale policy. Only software decoding can
                 // benefit, because a hardware frame never crosses PCIe as CPU planes.
                 if (!IsHardwareFrame(frame))
@@ -13702,6 +13910,9 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     lastPacketDts_.clear();
     videoSkipRung_ = 0;
     appliedSkipRung_ = 0;
+    videoSkipReason_ = 0;
+    snapshot_.decodeSkipRung = 0;
+    snapshot_.decodeSkipReason = 0;
     appliedSkipDecoder_ = nullptr;
     skipWindowStart100ns_ = 0;
     skipDeficitWindows_ = 0;
@@ -13831,6 +14042,7 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     decoderThreads_ = 0;
     softwarePoolRung_ = 0;
     softwarePoolHealthyWindows_ = 0;
+    poolSettlingUntil100ns_ = 0;
     // The pacer is per-media state as well, and its floor lives in the renderer: a
     // close must clear it there or the next session would inherit the cadence.
     if (paceEngaged_) ReleasePresentationPace("close");
@@ -13846,6 +14058,7 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
         snapshot_.isExternalAudio = 0; snapshot_.externalAudioOffset100ns = 0;
         snapshot_.decodedVideoFrames = snapshot_.presentedVideoFrames = snapshot_.droppedVideoFrames = 0;
         displayRateDiscardedFrames_.store(0, std::memory_order_relaxed);
+        pipelineLateDiscardedFrames_.store(0, std::memory_order_relaxed);
         snapshot_.decodedAudioFrames = snapshot_.audioUnderruns = 0;
         snapshot_.audioPosition100ns = snapshot_.bufferedAudio100ns = 0;
         snapshot_.audioTimestampJitterFrames = snapshot_.audioDiscontinuities = 0;

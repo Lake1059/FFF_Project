@@ -718,7 +718,25 @@ Friend NotInheritable Class 播放器信息图层呈现器
             $"缓冲池 {快照.视频队列帧数}帧",
             $"实时丢帧 {最近实时丢帧数}",
             $"总丢帧 {计算总丢帧数(快照)}",
+            解码跳帧文本(快照),
             If(最近媒体速度 < 0.95, $"媒体时钟 {最近媒体速度:0.00}x", String.Empty))
+    End Function
+
+    ''' <summary>把内核确认的解码跳帧档位并入“丢帧”一组，档位为 0 时不占位。</summary>
+    Private Shared Function 解码跳帧文本(快照 As 播放器快照) As String
+        Dim 档位 = 快照.解码跳帧档位
+        If 档位 <= 0 Then Return String.Empty
+        Dim 模式 = If(档位 = 1, "非参考帧", "仅关键帧")
+        Return $"解码跳帧 {模式}（{解码跳帧原因文本(快照.解码跳帧原因)}）"
+    End Function
+
+    Private Shared Function 解码跳帧原因文本(原因 As Integer) As String
+        Select Case 原因
+            Case 1 : Return "解码瓶颈"
+            Case 2 : Return "呈现瓶颈"
+            Case 3 : Return "解码+呈现瓶颈"
+            Case Else : Return "压力确认"
+        End Select
     End Function
 
     Private Shared Function 计算总丢帧数(快照 As 播放器快照) As ULong
