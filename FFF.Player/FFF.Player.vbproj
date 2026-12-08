@@ -234,17 +234,17 @@
     <Error Condition="'$(_KernelConfigFields)' != '$(_HostConfigFields)'" Text="发布中止：配置结构体字段数不一致（内核 $(_KernelConfigFields) vs 宿主 $(_HostConfigFields)）。宿主会因 size 不足被 FFF3FP_Create 拒绝。请在 原生播放器接口.vb 的 原生播放器配置 末尾补齐缺失字段。" />
   </Target>
 
-  <Target Name="VerifyPlayerNativeRuntime" BeforeTargets="CopyNativeRuntime;CopyProductNativeToPublish;ComputeFilesToPublish">
+  <Target Name="VerifyPlayerNativeRuntime" BeforeTargets="CopyNativeRuntime;CopyProductNativeToPublish;ComputeFilesToPublish" Condition="'$(SkipNativeRuntime)' != 'true'">
     <Error Condition="!Exists('@(ProductNative)')" Text="请先构建 FFF.Native 的 x64 $(Configuration) 配置。" />
     <Error Condition="'@(LibassMainRuntime)' == ''" Text="缺少 libass 运行库；请先运行 tools\准备Libass.ps1。" />
     <Error Condition="'@(LibRawRuntime)' == ''" Text="缺少 LibRaw 运行库；请先运行 tools\准备LibRaw.ps1。" />
   </Target>
 
-  <Target Name="CopyNativeRuntime" AfterTargets="Build">
+  <Target Name="CopyNativeRuntime" AfterTargets="Build" Condition="'$(SkipNativeRuntime)' != 'true'">
     <Copy SourceFiles="@(PlayerNativeRuntime)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 
-  <Target Name="CopyProductNativeToPublish" AfterTargets="Publish" Condition="'$(PublishSingleFile)' != 'true'">
+  <Target Name="CopyProductNativeToPublish" AfterTargets="Publish" Condition="'$(SkipNativeRuntime)' != 'true' and '$(PublishSingleFile)' != 'true'">
     <Copy SourceFiles="@(PlayerNativeRuntime)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
   </Target>
 

@@ -1,13 +1,18 @@
 fdk-aac — 当前链接闭包说明
-2026-11-13
+2026-11-30
 
-`FFF.Native.vcxproj` 保留 `fdk-aac.lib` 链接行，`tools/准备Libiamf.ps1` 也会
-staging 该预编译件；但对当前成品 `FFF.Native.dll` 的符号串核对显示 fdk-aac
-代码零进包，因此当前不产生随包分发义务。
+`FFF.Native.vcxproj` 已删除 `fdk-aac.lib` 链接行；`tools/准备Libiamf.ps1`
+仍会为 libiamf 的构建缓存 staging 该预编译件，但它不再进入 3FP 本体链接闭包。
 
-- fdk-aac 的许可原文不在 libiamf 仓的 `dep_codecs/` 内（该目录只给
-  bin/include/lib 预编译件）。
-- 若未来链接闭包变化使 fdk-aac 成员被抽取，必须先取得并随包附上上游许可原文，
-  再重新评估分发条件；不要把“当前零进包”当成永久豁免。
+libiamf 的 AAC multistream 适配对象会引用 fdk-aac C API；公开本体用
+`FFF.Native/3FP/Audio/FdkAacStub.cpp` 提供拒绝桩，使链接不拉入任何
+fdk-aac 实现。对 2026-11-30 Release 成品 `FFF.Native.dll` 的符号串核对：
+`fdk`、`fdk-aac`、`aacDecoder`、`FRANZHOFER` 均为 0。
+
+- 公开本体因此不支持 AAC-in-IAMF；Opus/FLAC/PCM IAMF 不受影响。
+- 拒绝桩 `FdkAacStub.cpp` 未 `#include` 任何 fdk-aac 头文件，也未复制其头文件常量、宏或数据结构；仅在本仓内定义与桩签名同名的符号，不构成对 fdk-aac 源码的衍生使用。
+- fdk-aac 的许可原文不随包分发，也不应把本说明当成许可文本。
+- 若未来重新引入 AAC-in-IAMF 或重新链接 fdk-aac，必须先取得并随包附上
+  上游许可原文，重新评估分发条件。
 
 本说明不是许可文本，也不是法律意见。

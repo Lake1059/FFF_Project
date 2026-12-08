@@ -4,6 +4,7 @@
 #include "3FP/Api/FFF.Player.AudioRenderPlug.h"
 #include "3FP/Api/FFF.Player.AudioTap.h"
 #include "3FP/Api/FFF.Player.CpuPlacement.h"
+#include "3FP/Api/FFF.Player.DecodeAdapter.h"
 #include "3FP/Core/PlacementPolicy.h"
 #include "3FP/Core/PlayerSession.h"
 #include "3FP/Render/VideoRenderer.h"
@@ -101,6 +102,43 @@ FFFResult FFF3FP_Create(const FFF3FPConfiguration* configuration, FFF3FPHandle* 
 
 FFFResult FFF3FP_Open(const FFF3FPHandle player, const char* path) noexcept { return player ? static_cast<PlayerSession*>(player)->Open(path) : FFFResult::InvalidArgument; }
 FFFResult FFF3FP_OpenNetwork(const FFF3FPHandle player, const char* path) noexcept { return player ? static_cast<PlayerSession*>(player)->OpenNetwork(path) : FFFResult::InvalidArgument; }
+FFFResult FFF3FP_OpenEx(const FFF3FPHandle player, const char* path,
+    const FFF3FPIoOptions* options) noexcept {
+    if (player == nullptr || path == nullptr) return FFFResult::InvalidArgument;
+    if (options != nullptr &&
+        (options->size < sizeof(FFF3FPIoOptions) || options->version != 1))
+        return FFFResult::InvalidArgument;
+    // IoOptions ctor defaults: CorrectnessFirst, allowReconnect=true, 30 s idle.
+    // Those defaults apply whether or not `options` is null; the flags below only
+    // opt OUT of a default or opt INTO realtime-first. A null block keeps the
+    // legacy FFF3FP_Open / FFF3FP_OpenNetwork behavior (network allowed).
+    FFFPlayer::Io::IoOptions io;
+    bool allowNetwork = true;
+    if (options != nullptr) {
+        io.mode = (options->flags & FFF3FPIoRealtime) != 0
+            ? FFFPlayer::Io::IoMode::Realtime
+            : FFFPlayer::Io::IoMode::CorrectnessFirst;
+        // 0 is the derive sentinel: the IO layer computes the idle timeout from
+        // measured RTT / goodput. It must NOT be coerced to a fixed "never
+        // times out" value; pass 0 through verbatim.
+        io.readIdleTimeoutMs = options->readIdleTimeoutMs;
+        io.openDeadlineMs = options->openDeadlineMs == 0
+            ? io.openDeadlineMs : options->openDeadlineMs;
+        io.seekDeadlineMs = options->seekDeadlineMs == 0
+            ? io.seekDeadlineMs : options->seekDeadlineMs;
+        io.maxBytesInFlight = options->maxBytesInFlight == 0
+            ? io.maxBytesInFlight : options->maxBytesInFlight;
+        // allowReconnect defaults to true: DisableReconnect opts out, and
+        // AllowReconnect stays a harmless alias of the default.
+        io.allowReconnect = (options->flags & FFF3FPIoDisableReconnect) == 0;
+        io.allowDegrade = (options->flags & FFF3FPIoAllowDegrade) != 0;
+        io.allowRealtimeUdpFallback =
+            (options->flags & FFF3FPIoAllowRtspUdpFallback) != 0;
+        // Network remains an explicit opt-in for a non-null options block.
+        allowNetwork = (options->flags & FFF3FPIoAllowNetwork) != 0;
+    }
+    return static_cast<PlayerSession*>(player)->OpenEx(path, io, allowNetwork);
+}
 FFFResult FFF3FP_ConfigurePlaybackPerformance(const FFF3FPHandle player,
     const std::int32_t decodeAdapterIndex, const std::uint32_t videoBufferPolicy,
     const std::uint32_t audioBufferPolicy) noexcept {
@@ -145,6 +183,11 @@ FFFResult FFF3FP_SetColorMode(const FFF3FPHandle player, const FFF3FPColorMode m
 FFFResult FFF3FP_SetPresentConfig(const FFF3FPHandle player, const std::uint32_t enableTearing) noexcept {
     return player && enableTearing <= 1 ?
         static_cast<PlayerSession*>(player)->SetPresentConfig(enableTearing != 0) :
+        FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetVrrConfig(const FFF3FPHandle player, const std::uint32_t enableVrr) noexcept {
+    return player && enableVrr <= 1 ?
+        static_cast<PlayerSession*>(player)->SetVrrEnabled(enableVrr != 0) :
         FFFResult::InvalidArgument;
 }
 // Presentation cadence lock. Appended after the v20 surface like the readback and VSR
@@ -542,6 +585,16 @@ FFFResult FFF3FP_SetAuxiliaryComposition(const FFF3FPHandle player,
     return static_cast<PlayerSession*>(player)->SetAuxiliaryComposition(*composition);
 }
 
+// Auxiliary-layer metadata forwarding. Additive like the entry points above:
+// PlayerApiVersion is unchanged and a caller that never resolves this export
+// keeps the exact pre-existing single-stream behaviour. The flag is session
+// scoped; only the caller decides when it is no longer needed.
+FFFResult FFF3FP_RequestAuxiliaryMetadata(const FFF3FPHandle player,
+    const std::uint32_t enabled) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->RequestAuxiliaryMetadata(enabled)
+        : FFFResult::InvalidArgument;
+}
+
 // External bed render plug. Appended after the v20 surface like the readback, VSR,
 // rotation and side-data entries before it: additive entry points, so
 // PlayerApiVersion stays at 20 and a host that never resolves these two keeps
@@ -718,4 +771,20 @@ FFFResult FFF3FP_GetCpuPlacementSnapshot(const FFF3FPHandle player,
         return FFFResult::InvalidArgument;
     }
     return static_cast<PlayerSession*>(player)->GetCpuPlacementSnapshot(*snapshot);
+}
+
+// Actual decode-adapter read-back (3FP/Api/FFF.Player.DecodeAdapter.h), appended additively
+// at the tail like the CPU-placement entry above: PlayerApiVersion/SnapshotVersion unchanged,
+// no snapshot field added, hosts resolve it by name and fall back to "unknown" when an older
+// kernel does not export it.
+FFFResult FFF3FP_GetDecodeAdapterInfo(const FFF3FPHandle player,
+    FFF3FPDecodeAdapterInfo* info) noexcept {
+    if (player == nullptr || info == nullptr) return FFFResult::InvalidArgument;
+    // Reject an ABI mismatch before the session overwrites the caller's struct with the
+    // version-1 layout (same guard the placement snapshot uses).
+    if (info->version != FFF3FP_DECODE_ADAPTER_VERSION ||
+        info->size < sizeof(FFF3FPDecodeAdapterInfo)) {
+        return FFFResult::InvalidArgument;
+    }
+    return static_cast<PlayerSession*>(player)->GetDecodeAdapterInfo(*info);
 }

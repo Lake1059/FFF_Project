@@ -1048,7 +1048,7 @@ FFFResult HdrProcessor::EvaluateProbe(FFF3FPHdrProcessingProbe& probe) noexcept 
     probe.outputFormat = state.format;
     probe.outputCompatibility = state.compatibility;
     probe.outputProcessingPath = state.processingPath;
-    probe.outputEnhancementLayer = FFF3FPHDRdpEnhancementLayer::None;  // deprecated field; no layer is ever reported
+    probe.outputEnhancementLayer = FFF3FPReservedEnhancementLayer::None;  // reserved legacy field
     probe.outputDynamicMetadata = state.dynamicMetadata ? 1u : 0u;
     probe.outputFallback = state.fallback ? 1u : 0u;
     probe.outputTargetPeakNits = static_cast<std::uint32_t>(std::lround(state.targetPeakNits));

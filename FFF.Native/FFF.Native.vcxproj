@@ -88,7 +88,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalLibraryDirectories>$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\debug\lib;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>ass.lib;avcodec-63.lib;avformat-63.lib;avutil-61.lib;swresample-7.lib;swscale-10.lib;avfilter-12.lib;delayimp.lib;libraw.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;dxguid.lib;d2d1.lib;dwrite.lib;ole32.lib;runtimeobject.lib;propsys.lib;avrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>ass-9.dll;avcodec-63.dll;avformat-63.dll;avutil-61.dll;swresample-7.dll;swscale-10.dll;avfilter-12.dll;libraw.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
@@ -129,11 +129,39 @@
     </ClCompile>
     <Link>
       <AdditionalLibraryDirectories>$(LibiamfLibraryDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>iamf.lib;oar.lib;obr_capi.lib;obr.lib;pffft.lib;FLAC.lib;opus.lib;fdk-aac.lib;absl\absl_base.lib;absl\absl_city.lib;absl\absl_civil_time.lib;absl\absl_cord_internal.lib;absl\absl_cord.lib;absl\absl_cordz_functions.lib;absl\absl_cordz_handle.lib;absl\absl_cordz_info.lib;absl\absl_crc_cord_state.lib;absl\absl_crc_cpu_detect.lib;absl\absl_crc_internal.lib;absl\absl_crc32c.lib;absl\absl_debugging_internal.lib;absl\absl_decode_rust_punycode.lib;absl\absl_demangle_internal.lib;absl\absl_demangle_rust.lib;absl\absl_die_if_null.lib;absl\absl_examine_stack.lib;absl\absl_exponential_biased.lib;absl\absl_graphcycles_internal.lib;absl\absl_hash.lib;absl\absl_hashtablez_sampler.lib;absl\absl_int128.lib;absl\absl_kernel_timeout_internal.lib;absl\absl_leak_check.lib;absl\absl_log_globals.lib;absl\absl_log_internal_check_op.lib;absl\absl_log_internal_conditions.lib;absl\absl_log_internal_fnmatch.lib;absl\absl_log_internal_format.lib;absl\absl_log_internal_globals.lib;absl\absl_log_internal_log_sink_set.lib;absl\absl_log_internal_message.lib;absl\absl_log_internal_nullguard.lib;absl\absl_log_internal_proto.lib;absl\absl_log_internal_structured_proto.lib;absl\absl_log_severity.lib;absl\absl_log_sink.lib;absl\absl_low_level_hash.lib;absl\absl_malloc_internal.lib;absl\absl_raw_hash_set.lib;absl\absl_raw_logging_internal.lib;absl\absl_spinlock_wait.lib;absl\absl_stacktrace.lib;absl\absl_status.lib;absl\absl_statusor.lib;absl\absl_str_format_internal.lib;absl\absl_strerror.lib;absl\absl_string_view.lib;absl\absl_strings_internal.lib;absl\absl_strings.lib;absl\absl_symbolize.lib;absl\absl_synchronization.lib;absl\absl_throw_delegate.lib;absl\absl_time_zone.lib;absl\absl_time.lib;absl\absl_tracing_internal.lib;absl\absl_utf8_for_code_point.lib;absl\absl_vlog_config_internal.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>iamf.lib;oar.lib;obr_capi.lib;obr.lib;pffft.lib;FLAC.lib;opus.lib;absl\absl_base.lib;absl\absl_city.lib;absl\absl_civil_time.lib;absl\absl_cord_internal.lib;absl\absl_cord.lib;absl\absl_cordz_functions.lib;absl\absl_cordz_handle.lib;absl\absl_cordz_info.lib;absl\absl_crc_cord_state.lib;absl\absl_crc_cpu_detect.lib;absl\absl_crc_internal.lib;absl\absl_crc32c.lib;absl\absl_debugging_internal.lib;absl\absl_decode_rust_punycode.lib;absl\absl_demangle_internal.lib;absl\absl_demangle_rust.lib;absl\absl_die_if_null.lib;absl\absl_examine_stack.lib;absl\absl_exponential_biased.lib;absl\absl_graphcycles_internal.lib;absl\absl_hash.lib;absl\absl_hashtablez_sampler.lib;absl\absl_int128.lib;absl\absl_kernel_timeout_internal.lib;absl\absl_leak_check.lib;absl\absl_log_globals.lib;absl\absl_log_internal_check_op.lib;absl\absl_log_internal_conditions.lib;absl\absl_log_internal_fnmatch.lib;absl\absl_log_internal_format.lib;absl\absl_log_internal_globals.lib;absl\absl_log_internal_log_sink_set.lib;absl\absl_log_internal_message.lib;absl\absl_log_internal_nullguard.lib;absl\absl_log_internal_proto.lib;absl\absl_log_internal_structured_proto.lib;absl\absl_log_severity.lib;absl\absl_log_sink.lib;absl\absl_low_level_hash.lib;absl\absl_malloc_internal.lib;absl\absl_raw_hash_set.lib;absl\absl_raw_logging_internal.lib;absl\absl_spinlock_wait.lib;absl\absl_stacktrace.lib;absl\absl_status.lib;absl\absl_statusor.lib;absl\absl_str_format_internal.lib;absl\absl_strerror.lib;absl\absl_string_view.lib;absl\absl_strings_internal.lib;absl\absl_strings.lib;absl\absl_symbolize.lib;absl\absl_synchronization.lib;absl\absl_throw_delegate.lib;absl\absl_time_zone.lib;absl\absl_time.lib;absl\absl_tracing_internal.lib;absl\absl_utf8_for_code_point.lib;absl\absl_vlog_config_internal.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="3FP\Api\FFF.Player.Api.h" />
+    <ClInclude Include="3FP\Api\FFF.Player.AudioRenderPlug.h" />
+    <ClInclude Include="3FP\Api\FFF.Player.CpuPlacement.h" />
+    <ClInclude Include="3FP\Api\FFF.Player.DecodeAdapter.h" />
+    <ClInclude Include="3FP\IO\BudgetController.h" />
+    <ClInclude Include="3FP\IO\ByteWindow.h" />
+    <ClInclude Include="3FP\IO\Deadline.h" />
+    <ClInclude Include="3FP\IO\FileMediaSource.h" />
+    <ClInclude Include="3FP\IO\HttpMediaSource.h" />
+    <ClInclude Include="3FP\IO\IMediaSource.h" />
+    <ClInclude Include="3FP\IO\IoBudgetMath.h" />
+    <ClInclude Include="3FP\IO\IoOptions.h" />
+    <ClInclude Include="3FP\IO\IoStatus.h" />
+    <ClInclude Include="3FP\IO\InputPacketPump.h" />
+    <ClInclude Include="3FP\IO\PacketCache.h" />
+    <ClInclude Include="3FP\IO\ProgressWatchdog.h" />
+    <ClInclude Include="3FP\IO\ReadLedger.h" />
+    <ClInclude Include="3FP\IO\RouteBudgetArbiter.h" />
+    <ClInclude Include="3FP\IO\SessionBudgetLease.h" />
+    <ClInclude Include="3FP\IO\SourceCapabilities.h" />
+    <ClInclude Include="3FP\IO\StepGate.h" />
+    <ClInclude Include="3FP\Stream\DashManifest.h" />
+    <ClInclude Include="3FP\Stream\DashAvailability.h" />
+    <ClInclude Include="3FP\Stream\DashSegmentPlan.h" />
+    <ClInclude Include="3FP\Stream\DashSegmentSource.h" />
+    <ClInclude Include="3FP\Stream\HlsLiveWindow.h" />
+    <ClInclude Include="3FP\Stream\HlsPlaylist.h" />
+    <ClInclude Include="3FP\Stream\HlsSegmentLoader.h" />
+    <ClInclude Include="3FP\Stream\SegmentCache.h" />
     <ClInclude Include="3FP\Api\FFF.Player.AudioPassthrough.h" />
     <ClInclude Include="3FP\Api\FFF.Player.AudioTap.h" />
     <ClInclude Include="3FP\Api\FFF.Player.Prefetch.h" />
@@ -144,9 +172,16 @@
     <ClInclude Include="3FP\Audio\AsrAudioTap.h" />
     <ClInclude Include="3FP\Audio\AsrAudioReadAhead.h" />
     <ClInclude Include="3FP\Audio\AudioPassthrough.h" />
+    <ClInclude Include="3FP\Audio\IamfAudioDecoder.h" />
     <ClInclude Include="3FP\Audio\WasapiRenderer.h" />
     <ClInclude Include="3FP\Audio\RealtimeLoudness.h" />
     <ClInclude Include="3FP\Core\RawStillSource.h" />
+    <ClInclude Include="3FP\Core\Fmp4FragmentScanner.h" />
+    <ClInclude Include="3FP\Core\GainMapAppleMeta.h" />
+    <ClInclude Include="3FP\Core\IccProfileParser.h" />
+    <ClInclude Include="3FP\Core\MemoryBudgetArbiter.h" />
+    <ClInclude Include="3FP\Core\MemoryBudgetMath.h" />
+    <ClInclude Include="3FP\Core\ThreadNaming.h" />
     <ClInclude Include="3FP\Core\PlayerSession.h" />
     <ClInclude Include="3FP\Core\AvifIlocShim.h" />
     <ClInclude Include="3FP\Core\AvifItemProbe.h" />
@@ -167,11 +202,14 @@
     <ClInclude Include="3FP\Hdr\HdrMetadataParse.h" />
     <ClInclude Include="3FP\Hdr\HdrToneCurve.h" />
     <ClInclude Include="3FP\Render\ShaderBytecode.h" />
+    <ClInclude Include="3FP\Render\CicpSupport.h" />
+    <ClInclude Include="3FP\Render\SdrShaderBytecode.h" />
     <ClInclude Include="3FP\Render\SmtcController.h" />
     <ClInclude Include="3FP\Render\VideoRenderer.h" />
     <ClInclude Include="3FP\Render\VideoShaderSettings.h" />
     <ClInclude Include="3FP\Render\TimedTextStrokeStyle.h" />
     <ClInclude Include="3FP\Render\D3D12\D3D12VideoRenderer.h" />
+    <ClInclude Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.h" />
     <ClInclude Include="3FP\Render\D3D12\BackdropBlurBytecode.h" />
     <None Include="3FP\Render\D3D12\BackdropBlur.hlsl" />
     <ClInclude Include="3FR\Api\FFF.Native.Api.h" />
@@ -182,6 +220,7 @@
     <ClInclude Include="3FR\Core\Session.h" />
     <ClInclude Include="3FR\Ffmpeg\VideoMuxer.h" />
     <ClInclude Include="Shared\Ffmpeg\SharedFileInput.h" />
+    <ClInclude Include="Shared\Ffmpeg\HttpMediaReader.h" />
     <ClInclude Include="Shared\Ffmpeg\IocpMediaReader.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="pch.h" />
@@ -189,6 +228,17 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="3FP\Api\PlayerApi.cpp" />
+    <ClCompile Include="3FP\IO\FileMediaSource.cpp" />
+    <ClCompile Include="3FP\IO\HttpMediaSource.cpp" />
+    <ClCompile Include="3FP\IO\IoV2.cpp" />
+    <ClCompile Include="3FP\IO\InputPacketPump.cpp" />
+    <ClCompile Include="3FP\IO\PacketCache.cpp" />
+    <ClCompile Include="3FP\Stream\HlsPlaylist.cpp" />
+    <ClCompile Include="3FP\Stream\HlsLiveWindow.cpp" />
+    <ClCompile Include="3FP\Stream\DashManifest.cpp" />
+    <ClCompile Include="3FP\Stream\DashAvailability.cpp" />
+    <ClCompile Include="3FP\Stream\DashSegmentSource.cpp" />
+    <ClCompile Include="3FP\Stream\HlsSegmentLoader.cpp" />
     <ClCompile Include="3FP\Prefetch\PrefetchService.cpp" />
     <ClCompile Include="3FP\Prefetch\MemoryGuard.cpp" />
     <ClCompile Include="3FP\Disc\DiscInput.cpp" />
@@ -198,6 +248,7 @@
     <ClCompile Include="3FP\Audio\AudioPassthrough.cpp" />
     <ClCompile Include="3FP\Audio\WasapiRenderer.cpp" />
     <ClCompile Include="3FP\Audio\IamfAudioDecoder.cpp" />
+    <ClCompile Include="3FP\Audio\FdkAacStub.cpp" />
     <ClCompile Include="3FP\Core\PlayerSession.cpp" />
     <ClCompile Include="3FP\Core\RawStillSource.cpp" />
     <ClCompile Include="3FP\Core\Fmp4FragmentScanner.cpp" />
@@ -218,6 +269,7 @@
     <ClCompile Include="3FP\Hdr\HdrToneCurve.cpp" />
     <ClCompile Include="3FP\Render\VideoRenderer.cpp" />
     <ClCompile Include="3FP\Render\D3D12\D3D12VideoRenderer.cpp" />
+    <ClCompile Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.cpp" />
     <ClCompile Include="3FP\Render\SmtcController.cpp" />
     <ClCompile Include="3FP\Render\NvidiaVideoExtensions.cpp" />
     <ClCompile Include="3FP\Render\CudaD3D11Interop.cpp" />
@@ -233,6 +285,7 @@
     <ClCompile Include="3FR\Ffmpeg\VideoMuxer.cpp" />
     <ClCompile Include="Shared\Ffmpeg\FfmpegRuntime.cpp" />
     <ClCompile Include="Shared\Ffmpeg\SharedFileInput.cpp" />
+    <ClCompile Include="Shared\Ffmpeg\HttpMediaReader.cpp" />
     <ClCompile Include="Shared\Ffmpeg\IocpMediaReader.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>

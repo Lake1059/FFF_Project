@@ -28,8 +28,8 @@ Public Enum HDR格式 As UInteger
     HDR10 = 1
     HDR10Plus = 2
     HLG = 3
-    ' DEPRECATED ABI mirror: never produced by the kernel any more.
-    HDRdp = 4
+    ' 保留的旧 ABI 槽位：内核不再产生此值。
+    ReservedHdrFormat4 = 4
     HDRVivid = 5
 End Enum
 
@@ -38,18 +38,18 @@ Public Enum HDR处理路径 As UInteger
     HDR10静态元数据 = 1
     HDR10Plus动态映射 = 2
     HLG显示器映射 = 3
-    ' DEPRECATED ABI mirror: never produced by the kernel any more.
-    HDRdp兼容基础层回退 = 4
-    HDRdp层回退 = 5
+    ' 保留的旧 ABI 槽位：内核不再产生此值。
+    ReservedHdrPath4 = 4
+    ReservedHdrPath5 = 5
     HDRVivid动态映射 = 6
     外部色彩变换 = 7
 End Enum
 
-' DEPRECATED ABI mirror: never produced by the kernel any more.
-Public Enum HDRdp增强层类型 As UInteger
+' 保留的旧 ABI 镜像：内核不再产生此值。
+Public Enum 保留增强层类型 As UInteger
     无 = 0
-    无残差 = 1
-    有残差 = 2
+    保留1 = 1
+    保留2 = 2
     未知 = 3
 End Enum
 
@@ -234,12 +234,12 @@ Public NotInheritable Class 播放器快照
         HDR规格 = CType(值.HDR格式, HDR格式)
         兼容HDR规格 = 值.兼容HDR格式
         HDR处理路径 = CType(值.HDR处理路径, HDR处理路径)
-        ' 以下为废弃 ABI 镜像：内核不再分类，恒为 0 / False / 无。
-        HDRdp配置档次 = CInt(值.HDRdp配置档次)
-        HDRdp级别 = CInt(值.HDRdp级别)
-        有HDRdp元数据 = 值.有HDRdp元数据 <> 0
-        有HDRdp增强层 = 值.有HDRdp增强层 <> 0
-        HDRdp增强层类型 = CType(值.HDRdp增强层类型, HDRdp增强层类型)
+        ' 以下为旧 ABI 的保留槽位：内核不再分类，恒为 0 / False / 无。
+        保留HDR配置档次 = CInt(值.保留HDR配置档次)
+        保留HDR级别 = CInt(值.保留HDR级别)
+        有保留HDR元数据 = 值.有保留HDR元数据 <> 0
+        有保留增强层 = 值.有保留增强层 <> 0
+        保留增强层类型 = CType(值.保留增强层类型, 保留增强层类型)
         动态HDR元数据有效 = 值.动态HDR元数据有效 <> 0
         HDR回退有效 = 值.HDR回退有效 <> 0
         显示器最小亮度 = 值.显示器最小亮度毫尼特 / 1000.0F
@@ -345,12 +345,12 @@ Public NotInheritable Class 播放器快照
     Public ReadOnly Property HDR规格 As HDR格式
     Public ReadOnly Property 兼容HDR规格 As UInteger
     Public ReadOnly Property HDR处理路径 As HDR处理路径
-    ' DEPRECATED ABI mirror: the kernel no longer classifies these.
-    Public ReadOnly Property HDRdp配置档次 As Integer
-    Public ReadOnly Property HDRdp级别 As Integer
-    Public ReadOnly Property 有HDRdp元数据 As Boolean
-    Public ReadOnly Property 有HDRdp增强层 As Boolean
-    Public ReadOnly Property HDRdp增强层类型 As HDRdp增强层类型
+    ' 保留的旧 ABI 镜像：内核不再分类这些值。
+    Public ReadOnly Property 保留HDR配置档次 As Integer
+    Public ReadOnly Property 保留HDR级别 As Integer
+    Public ReadOnly Property 有保留HDR元数据 As Boolean
+    Public ReadOnly Property 有保留增强层 As Boolean
+    Public ReadOnly Property 保留增强层类型 As 保留增强层类型
     Public ReadOnly Property 动态HDR元数据有效 As Boolean
     Public ReadOnly Property HDR回退有效 As Boolean
     Public ReadOnly Property 显示器最小亮度 As Single
@@ -852,15 +852,15 @@ Public NotInheritable Class 媒体流信息
     Public Property HDR兼容规格 As String = String.Empty
     <JsonPropertyName("hdrProcessingPath")>
     Public Property HDR处理说明 As String = String.Empty
-    ' DEPRECATED ABI mirror: always zero now; kept so the JSON schema is stable.
-    <JsonPropertyName("hdrDpProfile")>
-    Public Property HDRdp配置档次 As Integer
-    <JsonPropertyName("hdrDpLevel")>
-    Public Property HDRdp级别 As Integer
-    <JsonPropertyName("hdrDpMetadata")>
-    Public Property 有HDRdp元数据 As Boolean
-    <JsonPropertyName("hdrDpEnhancementLayer")>
-    Public Property HDRdp增强层 As String = String.Empty
+    ' 保留的旧 ABI 镜像：恒为 0；字段保留，避免 JSON 布局漂移。
+    <JsonPropertyName("reservedHdrProfile")>
+    Public Property 保留HDR配置档次 As Integer
+    <JsonPropertyName("reservedHdrLevel")>
+    Public Property 保留HDR级别 As Integer
+    <JsonPropertyName("reservedHdrMetadata")>
+    Public Property 有保留HDR元数据 As Boolean
+    <JsonPropertyName("reservedEnhancementLayer")>
+    Public Property 保留增强层 As String = String.Empty
     <JsonPropertyName("hdrFallback")>
     Public Property HDR回退 As Boolean
     <JsonPropertyName("dynamicHdrMetadata")>
@@ -931,6 +931,59 @@ Public NotInheritable Class 媒体流信息
                 $"{色彩范围应用}:{色彩范围应用来源}"
         End Get
     End Property
+
+    ''' <summary>
+    ''' 旧 JSON 键兼容回填。四个保留镜像键曾用 hdrDp* 名：hdrDpProfile / hdrDpLevel /
+    ''' hdrDpMetadata / hdrDpEnhancementLayer，现改为 reserved* 名。读取时新键优先，
+    ''' 新键缺失（仍为类型默认值）时回退旧键；序列化只写新键，旧键不进输出。
+    ''' 兼容窗口：随旧配置/旧内核 JSON 一并保留，确认现场无旧数据后可移除。
+    ''' </summary>
+    Friend Shared Sub 回填旧版保留键(信息 As 媒体信息, 原始JSON As String)
+        If 信息 Is Nothing OrElse 信息.流 Is Nothing OrElse String.IsNullOrWhiteSpace(原始JSON) Then Return
+        Try
+            Using 文档 = JsonDocument.Parse(原始JSON)
+                Dim 流数组 As JsonElement
+                If Not 文档.RootElement.TryGetProperty("streams", 流数组) OrElse
+                   流数组.ValueKind <> JsonValueKind.Array Then Return
+                Dim 序号 = 0
+                For Each 原生流 In 流数组.EnumerateArray()
+                    If 序号 >= 信息.流.Count Then Exit For
+                    Dim 模型流 = 信息.流(序号)
+                    回填整数(原生流, "hdrDpProfile", 模型流.保留HDR配置档次)
+                    回填整数(原生流, "hdrDpLevel", 模型流.保留HDR级别)
+                    回填布尔(原生流, "hdrDpMetadata", 模型流.有保留HDR元数据)
+                    回填文本(原生流, "hdrDpEnhancementLayer", 模型流.保留增强层)
+                    序号 += 1
+                Next
+            End Using
+        Catch
+            ' 兼容回填失败不得影响主链路：保留反序列化得到的值。
+        End Try
+    End Sub
+
+    Private Shared Sub 回填整数(元素 As JsonElement, 旧键 As String, ByRef 目标 As Integer)
+        If 目标 <> 0 Then Return
+        Dim 旧值 As JsonElement
+        If 元素.TryGetProperty(旧键, 旧值) AndAlso 旧值.ValueKind = JsonValueKind.Number Then
+            目标 = 旧值.GetInt32()
+        End If
+    End Sub
+
+    Private Shared Sub 回填布尔(元素 As JsonElement, 旧键 As String, ByRef 目标 As Boolean)
+        If 目标 Then Return
+        Dim 旧值 As JsonElement
+        If 元素.TryGetProperty(旧键, 旧值) AndAlso 旧值.ValueKind = JsonValueKind.True Then
+            目标 = True
+        End If
+    End Sub
+
+    Private Shared Sub 回填文本(元素 As JsonElement, 旧键 As String, ByRef 目标 As String)
+        If Not String.IsNullOrEmpty(目标) Then Return
+        Dim 旧值 As JsonElement
+        If 元素.TryGetProperty(旧键, 旧值) AndAlso 旧值.ValueKind = JsonValueKind.String Then
+            目标 = 旧值.GetString()
+        End If
+    End Sub
 End Class
 
 ''' <summary>

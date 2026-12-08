@@ -1,4 +1,4 @@
-Imports System.Runtime.InteropServices
+﻿Imports System.Runtime.InteropServices
 
 ' 外部模块门面：只保留中性入口，模块实现与注入在外部 DLL。
 
@@ -29,6 +29,8 @@ Friend Enum 外部模块能力位 As UInteger
     音频直通 = 1UI << 2
     处理器 = 1UI << 3
     色彩分析 = 1UI << 4
+    ''' <summary>模块自有的扩展设置项，宿主只渲染，不解释任何领域语义。</summary>
+    扩展设置 = 1UI << 6
 End Enum
 
 ''' <summary>getCapability 的能力编号。</summary>
@@ -38,6 +40,7 @@ Friend Enum 外部模块能力编号 As UInteger
     音频直通 = 3UI
     处理器 = 4UI
     色彩分析 = 5UI
+    扩展设置 = 7UI
 End Enum
 
 ''' <summary>注入泵快照（184 B）。</summary>
@@ -146,6 +149,47 @@ Friend Structure 音频直通能力表
     Public 释放 As IntPtr
 End Structure
 
+''' <summary>扩展设置项（核心 40 B，兼容旧模块；新模块可带 56 B 扩展尾）。
+''' 字符串是模块内存，取项时立即拷贝；kind 0 = 布尔开关，kind 1 = 单选，
+''' kind 2 = 只读状态行；扩展尾携带换行分隔的选项和启用标志。</summary>
+<StructLayout(LayoutKind.Sequential)>
+Friend Structure 外部设置项原生
+    Public 大小 As UInteger
+    Public 版本 As UInteger
+    Public 标识 As IntPtr
+    Public 标题 As IntPtr
+    Public 说明 As IntPtr
+    Public 类型 As UInteger
+    Public 默认值 As UInteger
+    Public 选项列表 As IntPtr
+    Public 标志 As UInteger
+    Public 保留 As UInteger
+End Structure
+
+''' <summary>扩展设置能力表（48 B），镜像模块 FffHubSettingsApi。</summary>
+<StructLayout(LayoutKind.Sequential)>
+Friend Structure 扩展设置能力表
+    Public 大小 As UInteger
+    Public 版本 As UInteger
+    Public 上下文 As IntPtr
+    Public 项目数 As IntPtr
+    Public 取项目 As IntPtr
+    Public 取值 As IntPtr
+    Public 设值 As IntPtr
+End Structure
+
+''' <summary>托管侧设置项。</summary>
+Friend Structure 外部设置项
+    Public 标识 As String
+    Public 标题 As String
+    Public 说明 As String
+    Public 类型 As UInteger
+    Public 值 As Boolean
+    Public 选择索引 As Integer
+    Public 选项 As IReadOnlyList(Of String)
+    Public 启用 As Boolean
+End Structure
+
 <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
 Friend Delegate Function 取外部模块Api原型(abiVersion As UInteger, ByRef outApi As 外部模块Api) As Integer
 
@@ -174,6 +218,21 @@ Friend Delegate Sub 外部处理器停止原型(context As IntPtr)
 <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
 Friend Delegate Sub 外部处理器取状态原型(context As IntPtr, ByRef 状态 As 外部处理器状态)
 
+<UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+Friend Delegate Function 设置项目数原型(context As IntPtr) As UInteger
+
+<UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+Friend Delegate Function 设置取项原型(context As IntPtr, index As UInteger,
+                                       ByRef 项 As 外部设置项原生) As Integer
+
+<UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+Friend Delegate Function 设置取值原型(context As IntPtr, idUtf8 As IntPtr,
+                                       ByRef 值 As UInteger) As Integer
+
+<UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+Friend Delegate Function 设置设值原型(context As IntPtr, idUtf8 As IntPtr,
+                                       值 As UInteger) As Integer
+
 ''' <summary>中性外部模块实例的统一接口。</summary>
 Friend Interface 外部模块实例
     Inherits IDisposable
@@ -186,6 +245,12 @@ Friend Interface 外部模块实例
     Sub 标记直通表所有权已转移()
     Function 尝试取音频渲染表(ByRef 原因 As String) As Nullable(Of 音频渲染能力表)
     Function 尝试取音频直通表(ByRef 原因 As String) As Nullable(Of 音频直通能力表)
+    ''' <summary>模块自有的扩展设置项；模块缺席/未授权/未声明能力时返回空表。</summary>
+    Function 读取扩展设置(ByRef 原因 As String) As IReadOnlyList(Of 外部设置项)
+    ''' <summary>把某个开关的新值交回模块；返回值表示模块是否接受。</summary>
+    Function 设置扩展开关(标识 As String, 值 As Boolean, ByRef 原因 As String) As Boolean
+    ''' <summary>把单选项的新索引交回模块；返回 false 表示模块拒绝或列表已变化。</summary>
+    Function 设置扩展选择(标识 As String, 值 As UInteger, ByRef 原因 As String) As Boolean
     Function 启动处理器(会话句柄 As IntPtr) As Boolean
     Function 停止处理器(会话句柄 As IntPtr) As Boolean
     Function 读取注入状态(ByRef 状态 As 注入状态) As Boolean
@@ -220,6 +285,7 @@ Friend Class NeutralExternalModule
 
     Private _音频表 As Nullable(Of 音频渲染能力表)
     Private _直通表 As Nullable(Of 音频直通能力表)
+    Private _设置表 As Nullable(Of 扩展设置能力表)
 
     Private _音频所有权 As Boolean
     Private _直通所有权 As Boolean
@@ -370,6 +436,140 @@ Friend Class NeutralExternalModule
             End If
             _直通表 = 表
             Return _直通表
+        End SyncLock
+    End Function
+
+    ''' <summary>只回答扩展设置能力是否存在；不读取设置项，不解释原因。</summary>
+    Friend Function 扩展设置能力存在(ByRef 原因 As String) As Boolean
+        Return 尝试取扩展设置表(原因).HasValue
+    End Function
+
+    Public Function 读取扩展设置(ByRef 原因 As String) As IReadOnlyList(Of 外部设置项) Implements 外部模块实例.读取扩展设置
+        原因 = Nothing
+        Dim 表 = 尝试取扩展设置表(原因)
+        If Not 表.HasValue Then Return Array.Empty(Of 外部设置项)()
+        Try
+            Dim 计数 = CType(Marshal.GetDelegateForFunctionPointer(表.Value.项目数, GetType(设置项目数原型)), 设置项目数原型)
+            Dim 取项 = CType(Marshal.GetDelegateForFunctionPointer(表.Value.取项目, GetType(设置取项原型)), 设置取项原型)
+            Dim 取值 = CType(Marshal.GetDelegateForFunctionPointer(表.Value.取值, GetType(设置取值原型)), 设置取值原型)
+            Dim 数量 = Math.Min(CInt(计数.Invoke(表.Value.上下文)), 32)
+            Dim 列表 As New List(Of 外部设置项)(数量)
+            For i = 0 To 数量 - 1
+                Dim 原生 As New 外部设置项原生 With {
+                    .大小 = CUInt(Marshal.SizeOf(Of 外部设置项原生)())}
+                If 取项.Invoke(表.Value.上下文, CUInt(i), 原生) <> 0 Then Continue For
+                If 原生.大小 < 40UI OrElse 原生.版本 <> 1UI Then
+                    原因 = "扩展设置项尺寸/版本不合格（size=" & 原生.大小.ToString() &
+                        " version=" & 原生.版本.ToString() & "）"
+                    Continue For
+                End If
+                Dim 标识 = If(原生.标识 = IntPtr.Zero, "", Marshal.PtrToStringUTF8(原生.标识))
+                If String.IsNullOrEmpty(标识) Then Continue For
+                Dim 值 As UInteger = 原生.默认值
+                Dim 标识指针 = Marshal.StringToCoTaskMemUTF8(标识)
+                Try
+                    If 取值.Invoke(表.Value.上下文, 标识指针, 值) <> 0 Then 值 = 原生.默认值
+                Finally
+                    Marshal.FreeCoTaskMem(标识指针)
+                End Try
+
+                Dim 选项 As IReadOnlyList(Of String) = Array.Empty(Of String)()
+                If 原生.大小 >= 48UI AndAlso 原生.选项列表 <> IntPtr.Zero Then
+                    Dim 选项文本 = Marshal.PtrToStringUTF8(原生.选项列表)
+                    If Not String.IsNullOrEmpty(选项文本) Then
+                        Dim 解析 As New List(Of String)()
+                        For Each 行 In 选项文本.Split(New Char() {ControlChars.Lf})
+                            Dim 文本 = 行.TrimEnd(ControlChars.Cr)
+                            If 文本.Length > 0 Then 解析.Add(文本)
+                        Next
+                        选项 = 解析
+                    End If
+                End If
+                Dim 启用 As Boolean = True
+                If 原生.大小 >= 56UI Then
+                    启用 = (原生.标志 And 1UI) <> 0UI
+                End If
+                Dim 选择索引 As Integer = -1
+                If 原生.类型 = 1UI AndAlso 值 <> UInteger.MaxValue AndAlso
+                   值 <= CUInt(Integer.MaxValue) Then
+                    选择索引 = CInt(值)
+                End If
+                列表.Add(New 外部设置项 With {
+                    .标识 = 标识,
+                    .标题 = If(原生.标题 = IntPtr.Zero, 标识, Marshal.PtrToStringUTF8(原生.标题)),
+                    .说明 = If(原生.说明 = IntPtr.Zero, "", Marshal.PtrToStringUTF8(原生.说明)),
+                    .类型 = 原生.类型,
+                    .值 = 值 <> 0UI,
+                    .选择索引 = 选择索引,
+                    .选项 = 选项,
+                    .启用 = 启用})
+            Next
+            Return 列表
+        Catch ex As Exception
+            原因 = "扩展设置读取异常 " & ex.GetType().Name
+            Return Array.Empty(Of 外部设置项)()
+        End Try
+    End Function
+
+    Public Function 设置扩展开关(标识 As String, 值 As Boolean, ByRef 原因 As String) As Boolean Implements 外部模块实例.设置扩展开关
+        Return 设置扩展值(标识, If(值, 1UI, 0UI), 原因)
+    End Function
+
+    Public Function 设置扩展选择(标识 As String, 值 As UInteger, ByRef 原因 As String) As Boolean Implements 外部模块实例.设置扩展选择
+        Return 设置扩展值(标识, 值, 原因)
+    End Function
+
+    Private Function 设置扩展值(标识 As String, 值 As UInteger, ByRef 原因 As String) As Boolean
+        原因 = Nothing
+        If String.IsNullOrEmpty(标识) Then
+            原因 = "设置项标识为空"
+            Return False
+        End If
+        Dim 表 = 尝试取扩展设置表(原因)
+        If Not 表.HasValue Then Return False
+        Dim 设值 = CType(Marshal.GetDelegateForFunctionPointer(表.Value.设值, GetType(设置设值原型)), 设置设值原型)
+        Dim 标识指针 = Marshal.StringToCoTaskMemUTF8(标识)
+        Try
+            Dim 码 = 设值.Invoke(表.Value.上下文, 标识指针, 值)
+            If 码 <> 0 Then
+                原因 = "模块拒绝该设置项（" & 码.ToString() & "）"
+                Return False
+            End If
+            Return True
+        Finally
+            Marshal.FreeCoTaskMem(标识指针)
+        End Try
+    End Function
+
+    Private Function 尝试取扩展设置表(ByRef 原因 As String) As Nullable(Of 扩展设置能力表)
+        原因 = Nothing
+        SyncLock _锁
+            If _已释放 Then Return Nothing
+            If _设置表.HasValue Then Return _设置表
+            If (_描述符.能力 And CUInt(外部模块能力位.扩展设置)) = 0UI Then
+                原因 = "descriptor 未声明扩展设置能力"
+                Return Nothing
+            End If
+            Dim 指针 As IntPtr = IntPtr.Zero
+            If Not Try取能力(CUInt(外部模块能力编号.扩展设置), 1UI, 指针) Then
+                原因 = "getCapability(扩展设置) 失败"
+                Return Nothing
+            End If
+            Dim 表 As 扩展设置能力表
+            Try
+                表 = CType(Marshal.PtrToStructure(指针, GetType(扩展设置能力表)), 扩展设置能力表)
+            Catch ex As Exception
+                原因 = "扩展设置表读取异常 " & ex.GetType().Name
+                Return Nothing
+            End Try
+            If 表.大小 < 48UI OrElse 表.版本 <> 1UI OrElse 表.上下文 = IntPtr.Zero OrElse
+               表.项目数 = IntPtr.Zero OrElse 表.取项目 = IntPtr.Zero OrElse
+               表.取值 = IntPtr.Zero OrElse 表.设值 = IntPtr.Zero Then
+                原因 = "扩展设置表不合格（size=" & 表.大小.ToString() & " version=" & 表.版本.ToString() & "）"
+                Return Nothing
+            End If
+            _设置表 = 表
+            Return _设置表
         End SyncLock
     End Function
 
@@ -619,6 +819,18 @@ Friend Module 外部模块接口
         Dim 中性 = 尝试装载中性模块(中性原因, 目录覆盖)
         If 中性 Is Nothing Then 原因 = 中性原因
         Return 中性
+    End Function
+
+    ''' <summary>只用来决定高级页是否存在；不返回原因，也不读取模块文案。</summary>
+    Friend Function 扩展设置可用() As Boolean
+        Dim 原因 As String = Nothing
+        Dim 中性 = 尝试装载中性模块(原因)
+        If 中性 Is Nothing Then Return False
+        Try
+            Return 中性.扩展设置能力存在(原因)
+        Finally
+            中性.Dispose()
+        End Try
     End Function
 
     Friend Function 模块在盘上(Optional 目录覆盖 As String = Nothing) As Boolean

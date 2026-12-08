@@ -49,10 +49,20 @@ OUTPUT_HEADER = os.path.join(
     TREE_ROOT, "FFF.Native", "3FP", "Render", "ShaderBytecode.h"
 )
 
-# (HLSL constant in VideoRenderer.cpp, generated array name, shader profile)
+# (HLSL constant in VideoRenderer.cpp, generated array name, shader profile,
+#  optional #defines prepended before compilation)
 SHADERS = [
     ("VertexShaderSource", "FFFVertexShaderBytecode", "vs_5_0"),
     ("PixelShaderSource", "FFFPixelShaderBytecode", "ps_5_0"),
+    # D3D12 native-decode path: sample the decoder's texture-array slice directly.
+    # Kept as a separate permutation so every existing 2D-source pipeline remains
+    # bit-identical and the direct path can be gated by an environment variable.
+    ("PixelShaderSource", "FFFDirectPixelShaderBytecode", "ps_5_0", "#define FFF_D3D12_SOURCE_ARRAY 1\n"),
+    # Same HLSL, one compile-time switch: the auxiliary layer arrives as a hardware
+    # P010 surface (chroma interleaved in one R16G16 view) instead of three CPU
+    # uploads. Kept as a separate array so the planar bytecode stays bit-identical
+    # for every stream that has no auxiliary layer.
+    ("PixelShaderSource", "FFFPixelPackedShaderBytecode", "ps_5_0", "#define FFF_EL_PACKED 1\n"),
     ("ScalePixelShaderSource", "FFFScalePixelShaderBytecode", "ps_5_0"),
     ("CoverBackdropPixelShaderSource", "FFFCoverBackdropPixelShaderBytecode", "ps_5_0"),
     ("TimedTextPixelShaderSource", "FFFTimedTextPixelShaderBytecode", "ps_5_0"),
@@ -68,7 +78,7 @@ DECLARATION = re.compile(
 
 def extract_sources(cpp_text: str) -> dict[str, str]:
     found = {name: body for name, body in DECLARATION.findall(cpp_text)}
-    missing = [name for name, _, _ in SHADERS if name not in found]
+    missing = [entry[0] for entry in SHADERS if entry[0] not in found]
     if missing:
         raise SystemExit(
             "VideoRenderer.cpp does not declare: " + ", ".join(missing)
@@ -117,7 +127,7 @@ def format_array(name: str, blob: bytes) -> str:
     # another. The ragged widths are why this is spelled out instead of a single
     # format string. Getting it wrong rewrites all 24k lines of the header for a
     # one-shader change, which makes the generated blob unreviewable in a patch.
-    lines = [f"const BYTE {name}[] =", "{"]
+    lines = [f"inline const BYTE {name}[] =", "{"]
     last = len(blob) - 1
     for offset in range(0, len(blob), 6):
         parts = []
@@ -168,7 +178,8 @@ def main() -> int:
         if args.output == OUTPUT_HEADER:
             args.output = os.path.join(os.path.dirname(OUTPUT_HEADER), "SdrShaderBytecode.h")
     if args.dry_run:
-        for name, array, profile in shaders:
+        for entry in shaders:
+            name, array, profile = entry[0], entry[1], entry[2]
             print(f"{name} -> {array} ({profile}), {len(sources[name])} bytes of HLSL")
         return 0
 
@@ -177,10 +188,12 @@ def main() -> int:
 
     blocks = []
     with tempfile.TemporaryDirectory() as workdir:
-        for index, (name, array, profile) in enumerate(shaders):
-            hlsl = sources[name]
+        for index, entry in enumerate(shaders):
+            name, array, profile = entry[0], entry[1], entry[2]
+            defines = entry[3] if len(entry) > 3 else ""
+            hlsl = defines + sources[name]
             if args.sdr_specializations:
-                hlsl = f"#define FFF_SDR_LAYOUT {index}\n" + hlsl
+                hlsl = f"#define FFF_SDR_LAYOUT {index}\n" + sources[name]
             blob = compile_shader(fxc, hlsl, profile, workdir)
             print(f"{array}: {len(blob)} bytes ({profile})")
             block = format_array(array, blob)

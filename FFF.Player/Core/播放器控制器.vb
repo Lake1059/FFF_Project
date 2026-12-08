@@ -63,9 +63,30 @@ Public NotInheritable Class 播放器控制器
     ' 无意义的 re-seek。失败时不记账，等下一轮轮询/打开完成再试。
     Private 上次蓝牙补偿100纳秒 As Long = Long.MinValue
     Private 蓝牙补偿信息行 As String = String.Empty
+    ' 解码设备名缓存：键 = 内核回报的 DXGI 索引。信息层每 200ms 刷一次，
+    ' 不能每刷都建一次 DXGI 工厂（枚举适配器要实例化 IDXGIFactory1）。
+    ' 初值 -2 是"还没有键"，与合法的 -1（软解/未知）以及 >=0 的索引都不同。
+    Private 解码设备缓存索引 As Integer = -2
+    Private 解码设备缓存名称 As String = String.Empty
 
     Friend Function 实际渲染引擎() As 播放器渲染引擎?
         Return 安全读取会话(Function(目标) 目标.实际渲染引擎())
+    End Function
+
+    ''' <summary>信息层"视频"行的解码设备名：内核当前实际解码所在的显卡。
+    ''' <para>自动选卡（设置未指定设备）与手动指定都以内核回报为准：打开路径会按
+    ''' 候选计划在主卡之外再试其它适配器，最终落到哪张只有内核知道。</para>
+    ''' <para>名称复用设置页的同一份 GPU 枚举（<see cref="GPU解码设备.按索引名称"/>），
+    ''' 并按索引缓存，避免每 200ms 重建 DXGI 工厂。取不到（软解 / 旧内核 / 枚举失败）
+    ''' 返回空字符串，信息层据此退回只显示"GPU"。</para></summary>
+    Friend Function 解码GPU显示文本() As String
+        Dim 索引 = 安全读取会话(Function(目标) 目标.实际解码适配器索引(), -1)
+        If 索引 < 0 Then Return String.Empty
+        If 索引 = 解码设备缓存索引 Then Return 解码设备缓存名称
+        Dim 名称 = GPU解码设备.按索引名称(索引)
+        解码设备缓存索引 = 索引
+        解码设备缓存名称 = If(名称, String.Empty)
+        Return 解码设备缓存名称
     End Function
 
     Friend Function 蓝牙补偿图层文本() As String
@@ -456,6 +477,9 @@ Public NotInheritable Class 播放器控制器
     Friend Function 读取视频超分辨率图层文本() As String
         Dim 目标 = 会话
         If 已释放 OrElse 目标 Is Nothing Then Return Nothing
+        ' 图片和纯音频没有视频处理通道；图层不显示这一行，避免把
+        ' “仅 DX11 可用”之类的后端说明误读成当前媒体的能力结论。
+        If Not 当前媒体是视频 Then Return Nothing
         Try
             Dim 状态 As 原生视频超分辨率状态
             If Not 目标.读取视频超分辨率状态(状态) Then Return Nothing
@@ -483,6 +507,28 @@ Public NotInheritable Class 播放器控制器
         If 已释放 OrElse 目标 Is Nothing Then Return
         Try
             目标.设置视频自动HDR(开启)
+        Catch ex As ObjectDisposedException
+        Catch ex As 播放器异常
+        End Try
+    End Sub
+
+    ''' <summary>本机内核是否提供显式 VRR 策略入口。False 时 UI 应置灰并说明。</summary>
+    Friend ReadOnly Property 支持VRR配置 As Boolean
+        Get
+            Dim 目标 = 会话
+            If 已释放 OrElse 目标 Is Nothing Then Return 播放器原生接口.支持VRR配置
+            Return 目标.支持VRR配置
+        End Get
+    End Property
+
+    ''' <summary>显式 VRR 开关。转发到会话层，失败静默（同 设置视频超分辨率）。
+    ''' 限制：宿主不探测面板 VRR 能力、内核也不自动回退固定刷新率路径；固定刷新率面板
+    ''' 误开会撕裂，需由用户确认显示器处于 VRR 模式后再开。</summary>
+    Friend Sub 设置VRR(启用 As Boolean)
+        Dim 目标 = 会话
+        If 已释放 OrElse 目标 Is Nothing Then Return
+        Try
+            目标.设置VRR(启用)
         Catch ex As ObjectDisposedException
         Catch ex As 播放器异常
         End Try
@@ -552,6 +598,8 @@ Public NotInheritable Class 播放器控制器
     Friend Function 读取视频自动HDR图层文本() As String
         Dim 目标 = 会话
         If 已释放 OrElse 目标 Is Nothing Then Return Nothing
+        ' 与超分行同一口径：只有带视频轨的媒体才显示自动 HDR 判定。
+        If Not 当前媒体是视频 Then Return Nothing
         Try
             Dim 状态 As 原生视频自动HDR状态
             If Not 目标.读取视频自动HDR状态(状态) Then Return Nothing
@@ -1405,7 +1453,12 @@ Public NotInheritable Class 播放器控制器
             RaiseEvent 状态已变化(Me, EventArgs.Empty)
             Return String.Empty
         End If
-        Dim 新解码器 = If(用户解码器偏好 = 解码模式.CPU, 解码模式.GPU, 解码模式.CPU)
+        ' 目标必须从“眼前实际的解码器”翻，而不是从上次请求翻。内核把 GPU
+        ' 回退到 CPU 后，用户偏好仍是 GPU；若按偏好算，第一次点击会再次请求
+        ' CPU（当前已经是 CPU），表现成按钮没反应，第二次才真正请求 GPU。
+        Dim 快照 = 安全读取快照()
+        Dim 基准解码器 = If(快照 IsNot Nothing, 快照.解码器, 当前解码器)
+        Dim 新解码器 = If(基准解码器 = 解码模式.CPU, 解码模式.GPU, 解码模式.CPU)
         If 会话 Is Nothing OrElse String.IsNullOrEmpty(当前文件路径) Then
             用户解码器偏好 = 新解码器
             当前解码器 = 新解码器
@@ -1413,7 +1466,6 @@ Public NotInheritable Class 播放器控制器
             Return 解码器说明(当前解码器)
         End If
 
-        Dim 快照 = 安全读取快照()
         If 快照 Is Nothing Then Return String.Empty
         用户解码器偏好 = 新解码器
         切换媒体会话(当前文件路径, 新解码器, 快照.播放位置,
@@ -1949,6 +2001,15 @@ Public NotInheritable Class 播放器控制器
                 End If
                 重绑输出窗口()
                 If 恢复播放 Then 会话.播放()
+                ' Long 4K HDR seeks are reliable only after the decoder is already
+                ' playing and the output window belongs to this session.  The old
+                ' pre-Play seek could sit forever at the resume position.
+                If 候选恢复位置 > TimeSpan.Zero AndAlso
+                   (原光盘状态 Is Nothing OrElse Not 原光盘状态.已打开) Then
+                    Await Task.Delay(120, 此次取消.Token)
+                    会话.跳转(最小时间(候选恢复位置, If(快照.总时长 > TimeSpan.Zero,
+                                                    快照.总时长, 候选恢复位置)))
+                End If
 
                 ' “媒体已打开”是可操作边界。事件处理器可能立即切换色彩、音轨或跳转，
                 ' 因而不能等到 Finally 才清除切换标记，否则首个操作会被静默忽略。
@@ -2077,6 +2138,12 @@ Public NotInheritable Class 播放器控制器
         })
         Try
             新会话.设置音频响度(设置.实例对象)
+            ' 打开前先把会话级视频增强偏好登记进去：内核在打开解码器时读取
+            ' RequestedVideoSuperResolution/RequestedVideoAutoHdr，决定是否为
+            ' D3D12VA 优先绑定渲染器适配器。若等 媒体已打开 再重放，解码器已经
+            ' 按 Off 选完后端，VSR/HDR 会因拿到非 D3D12VA 纹理而无法接入 bridge。
+            新会话.设置视频超分辨率(设置.实例对象.RTX视频超分辨率)
+            新会话.设置视频自动HDR(设置.实例对象.NVIDIA自动HDR)
             Return 新会话
         Catch
             新会话.释放()
@@ -2283,6 +2350,10 @@ Public NotInheritable Class 播放器控制器
         Catch
         End Try
         If 解码回退 Then
+            ' 内核已经回退到 CPU，但用户偏好和当前会话的“请求配置”仍可能是 GPU。
+            ' 实际解码器必须立刻反映 CPU；偏好保留用户当初的选择，下一次打开仍会
+            ' 尝试 GPU。切换按钮按快照里的实际解码器翻转，不会再被偏好带偏。
+            当前解码器 = 解码模式.CPU
             Dim 说明 = "GPU 解码已回退到 CPU"
             If Not String.IsNullOrWhiteSpace(回退原因) Then 说明 &= $"：{回退原因.Trim()}"
             RaiseEvent 操作提示(Me, New 播放器操作提示事件参数(说明))
@@ -2660,8 +2731,10 @@ Public NotInheritable Class 播放器控制器
             End If
         End If
         If 恢复位置 > TimeSpan.Zero Then
-            目标.跳转(If(初始总时长 > TimeSpan.Zero,
-                         最小时间(恢复位置, 初始总时长), 恢复位置))
+            ' File resume is applied by 打开Async after the new session is playing
+            ' and the output window has been rebound; seeking here, before the
+            ' first Play, could be discarded by the window rebind and leave a
+            ' long seek stuck at its target on some 4K HDR sources.
         End If
     End Function
 

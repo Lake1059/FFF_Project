@@ -136,6 +136,11 @@ public:
     ~PlayerVideoRenderer();
 
     FFFResult SetWindow(HWND window) noexcept;
+    // Start device creation before the decoder needs it. D3D11CreateDevice and
+    // D3D12CreateDevice both spend a few hundred milliseconds in the driver on
+    // first use; the open path can overlap that with demux/probe work instead of
+    // paying it serially at the first hardware-frame bind.
+    FFFResult PrewarmDevice() noexcept;
     // Choose the DXGI adapter for either rendering backend.
     // index = -1 (default) keeps the built-in policy: the adapter driving the monitor
     // that contains the output window. index >= 0 is used as the argument of
@@ -146,6 +151,13 @@ public:
     void SetRenderBackend(std::uint32_t backend) noexcept;
     bool WantsD3D12() const noexcept { return requestedBackend_.load() == 1; }
     std::uint32_t ActiveRenderBackend() const noexcept { return activeBackend_.load(); }
+    // True while at least one decoder still owns a D3D12VA device context created
+    // by this renderer. Unlike a one-shot "tried D3D12" flag, this lets a failed
+    // trial decode fall back to D3D11 without pinning the swap-chain policy.
+    bool HasD3D12DecoderBinding() const noexcept {
+        return d3d12DecoderBindings_ &&
+            d3d12DecoderBindings_->load(std::memory_order_acquire) != 0;
+    }
     void SetDiscAspect(double aspect) noexcept { discAspect_.store(static_cast<float>(aspect)); }
     void SetInteractiveMove(bool enabled) noexcept;
     FFFResult SetScalingQuality(FFF3FPVideoScalingQuality quality) noexcept;
@@ -180,6 +192,12 @@ public:
     FFFResult SetFitLimitToNative(bool enable) noexcept;
     // Presentation policy toggle (PlayerApi exports FFF3FP_SetPresentConfig).
     FFFResult SetPresentConfig(bool enableTearing) noexcept;
+    // Explicit variable-refresh policy (PlayerApi exports FFF3FP_SetVrrConfig).
+    // DXGI has no reliable display-side VRR query, so this is host/user opt-in:
+    // when enabled and the chain carries ALLOW_TEARING, video presents use
+    // SyncInterval 0 and the queue is kept at one frame in flight. On a display
+    // that is not actually VRR-capable this would tear, hence off by default.
+    FFFResult SetVrrEnabled(bool enable) noexcept;
     // Presentation pacing (PlayerApi exports FFF3FP_GetPresentPacingStatus). This layer only
     // produces a ceiling: the window's flip rate is bounded by min(declared panel rate,
     // per-media ceiling), and that ceiling is executed by the presenter's own schedule plus
@@ -343,8 +361,22 @@ public:
     FFFResult CreateD3D11HardwareDeviceContext(AVBufferRef** context) noexcept;
     FFFResult CreateD3D12HardwareDeviceContext(AVBufferRef** context) noexcept;
     bool CanImportD3D12Frame(const AVFrame* frame) const noexcept;
+    /// True when the auxiliary layer's samples can be composed straight out of the
+    /// decoder's own surface, with no CPU round trip. The caller uses it as the
+    /// licence to skip av_hwframe_transfer_data and the planar repack: the layer is
+    /// copied GPU-to-GPU into a surface this renderer owns and sampled through two
+    /// plane views (luma, interleaved chroma). Only the P010 layout is accepted --
+    /// an 8-bit NV12 layer would arrive through views the packed shader variant
+    /// does not describe, and it keeps the CPU path instead.
+    bool CanComposeAuxiliaryFromSurface(const AVFrame* frame) const noexcept;
     void GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept;
     bool OwnsD3D11Texture(ID3D11Texture2D* texture) const noexcept;
+    /// Same question as CanComposeAuxiliaryFromSurface for a caller that already
+    /// holds deviceMutex_ (Render does, for its whole body). Locking it twice is not
+    /// just a stall: std::mutex is not recursive, so the second lock throws inside a
+    /// noexcept frame and the process dies instead of falling back.
+    bool CanComposeAuxiliaryFromSurfaceLocked(const AVFrame* frame) const noexcept;
+    bool OwnsD3D11TextureLocked(ID3D11Texture2D* texture) const noexcept;
     // DXGI index of the adapter owning the playback D3D11 device, resolved by
     // LUID rather than by whatever enumeration order a caller happened to use.
     // -1 when the device was never created or the adapter cannot be identified.
@@ -416,7 +448,13 @@ public:
     FFFResult RecreateDeviceResources() noexcept;
     void ClearDeviceRecoveryRequest() noexcept;
     void ResetMedia() noexcept;
-    void Close() noexcept;
+    // Pause-only cache trim. Keeps the visible frame and source textures,
+    // releases upload/readback staging, scale chains and the NVIDIA bridge.
+    void TrimCachesForPause() noexcept;
+    void Close(bool deferDeviceRelease = false) noexcept;
+    /// Returns the retained D3D11 device after the decoder and every hardware
+    /// frame have been released. Safe to call more than once.
+    void ReturnIdleDevice() noexcept;
 
     FFF3FPColorMode ActualColorMode() const noexcept;
     /// True when the current stream's primaries are wider than Rec.709
@@ -495,6 +533,10 @@ public:
     /// its video-processor pass writes PQ/BT.2020 samples, which VSR's
     /// same-format YUV intermediate contract cannot represent.
     FFFResult SetVideoAutoHdr(FFF3FPVideoAutoHdr mode) noexcept;
+    // Comparison views must never see driver-generated pixels. This is a
+    // hard off independent of the public request, because MapToHdr itself now
+    // implies Auto.
+    void SetComparisonModeActive(bool active) noexcept;
     FFF3FPVideoAutoHdr RequestedVideoAutoHdr() const noexcept;
     bool VideoAutoHdrActive() const noexcept;
     void FillVideoAutoHdrStatus(FFF3FPVideoAutoHdrStatus& status) const noexcept;
@@ -513,6 +555,15 @@ public:
     std::uint32_t HdrMetadataSource() const noexcept;
 
 private:
+    bool VrrActive() const noexcept {
+        return vrrRequested_.load(std::memory_order_acquire) && swapAllowTearing_;
+    }
+    // TrueHDR follows the colour mode unless the host explicitly opts out:
+    // SetColorMode(MapToHdr) is the HDR switch, so it must not also require a
+    // separate SetVideoAutoHdr(Auto) call. An explicit SetVideoAutoHdr(Off)
+    // vetoes that promotion for hosts that want an HDR output chain without
+    // RTX Video HDR's SDR->HDR conversion.
+    FFF3FPVideoAutoHdr EffectiveVideoAutoHdrRequest() const noexcept;
     enum class CoverBackdropRenderResult {
         Complete,
         Deferred,
@@ -574,6 +625,9 @@ private:
     FFFResult EnsureDevice() noexcept;
     FFFResult EnsureD3D11Device() noexcept;
     std::uint32_t PreferredOutputBitDepth(std::uint32_t sourceBitDepth, bool hdr) noexcept;
+    // 0/1/2 are the historical SDR/raw/scRGB shader contracts; 3 is the HDR10
+    // PQ/BT.2020 contract used with an R10G10B10A2 swap chain.
+    std::uint32_t ShaderColorMode() const noexcept;
     FFFResult EnsureSwapChain(std::uint32_t width, std::uint32_t height,
         std::uint32_t sourceBitDepth) noexcept;
     // sourceBitDepth is the depth of the frame the caller is about to render, not the
@@ -584,10 +638,23 @@ private:
     FFFResult CreateSwapChain(std::uint32_t width, std::uint32_t height,
         bool hdr, std::uint32_t outputBits, std::uint32_t sourceBitDepth) noexcept;
     void ReleaseSwapChain() noexcept;
+    void PublishSwapGeometry() noexcept;
+    // Publish the source geometry read by the view APIs. Called under deviceMutex_
+    // whenever the decode/pipeline source size or image-mode flags change, so the
+    // view APIs can serialize on viewMutex_ alone instead of the 4K render lock.
+    void PublishSourceGeometry() noexcept;
+    // Copy the D3D12 renderer's cumulative stats into the lock-free mirrors.
+    // Caller holds deviceMutex_; GetVideoRenderDiagnostics() must not.
+    // Throttled because GetStats() calls Reclaim() and is not a free read.
+    void PublishVideoRenderDiagnostics(bool force = false) noexcept;
+    // Drops the old chain and output-specific HDR/pacing state when the same
+    // HWND has moved to a different monitor. Caller holds presentMutex_.
+    void RebindSwapChainToMonitor(HMONITOR monitor) noexcept;
     HRESULT ResizeSwapChain(std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::uint32_t flags) noexcept;
     FFFResult SubmitD3D12Frame(bool compositesTimedText = false, bool drawVideo = true) noexcept;
     void BuildD3D12Picture(FFF3FPD3D12Picture& picture, std::uint32_t width, std::uint32_t height) noexcept;
+    void PublishD3D12NvidiaStatus() noexcept;
     std::size_t CollectD3D12Overlays(FFF3FPD3D12Overlay* overlays, bool discOnly) noexcept;
     FFFResult ReadD3D12Picture(std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::uint32_t x, std::uint32_t y, std::uint32_t regionWidth, std::uint32_t regionHeight,
@@ -738,8 +805,10 @@ private:
     // Pacing bookkeeping, once per flip, on the presenter thread: mirrors the declared panel
     // rate into the readouts, re-polls it when the calibrated value drifts from it (see the
     // body -- the output window belongs to the host, so this is the only hook available), and
-    // publishes whether the ceiling is in force and why not. Caller must hold
-    // timedTextMutex_, because presentationFrameRate_ is written under it at every other site.
+    // publishes whether the ceiling is in force and why not. Caller must not hold
+    // timedTextMutex_: DetectDisplayRefreshRate() can block in EnumDisplaySettingsExW, and
+    // the status/layer APIs must never queue behind a display query. presentationFrameRate_
+    // is an atomic written by the window/chain paths and by this function.
     void PublishPacingStatus() noexcept;
     // Feeds one swap-chain frame-statistics sample into the panel-period readout, scores the
     // last flip against the ceiling's own cadence, and settles the on-screen hold band. Plain
@@ -785,7 +854,7 @@ private:
         ElCompositionSettings& settings) noexcept;
     void ReleaseElCompositionResources() noexcept;
     void ClearSurface() noexcept;
-    void ReleaseDeviceObjects() noexcept;
+    void ReleaseDeviceObjects(bool releaseDevice = true) noexcept;
     void RequestDeviceRecovery(long result, const char* operation) noexcept;
     bool RequestRecoveryIfDeviceLostLocked() noexcept;
     void SetError(std::string message) noexcept;
@@ -801,12 +870,34 @@ private:
     ID3D11Device* device_;
     ID3D11DeviceContext* context_;
     IDXGISwapChain4* swapChain_;
+    // Owned waitable object from IDXGISwapChain2 when the D3D12 chain carries
+    // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT. SetMaximumFrameLatency
+    // alone does not throttle a waitable chain: Present returns immediately and
+    // the queue can run ahead until this object is waited on.
+    HANDLE swapChainWaitable_ = nullptr;
     std::unique_ptr<D3D12VideoRenderer> d3d12_;
     std::atomic<std::uint32_t> requestedBackend_{0};
     std::atomic<std::uint32_t> activeBackend_{0};
     std::atomic<bool> d3d12Rejected_{false};
-    bool d3d12DecoderBound_ = false;
-    long d3d12FallbackReason_ = 0;
+    // Written on fallback paths; read by the lock-free diagnostics getter.
+    // The shared decoder binding count survives renderer teardown.
+    std::shared_ptr<std::atomic<std::uint32_t>> d3d12DecoderBindings_{
+        std::make_shared<std::atomic<std::uint32_t>>(0) };
+    std::atomic<int32_t> d3d12FallbackReason_{0};
+    std::atomic<std::uint64_t> publishedNativeVideoDraws_{0};
+    std::atomic<std::uint64_t> publishedNativeScalePasses_{0};
+    std::atomic<std::uint64_t> publishedNativeOverlayDraws_{0};
+    std::atomic<std::uint64_t> publishedGpuDraw100ns_{0};
+    std::atomic<std::uint64_t> publishedGpuDrawSamples_{0};
+    std::atomic<std::uint64_t> publishedFenceWait100ns_{0};
+    std::atomic<std::uint64_t> publishedLocalBytes_{0};
+    std::atomic<std::uint64_t> publishedUploadHeapBytes_{0};
+    std::atomic<std::uint64_t> publishedReadbackHeapBytes_{0};
+    std::atomic<std::uint64_t> publishedScaleBudgetSkips_{0};
+    // Device-locked throttle for the stats copy above; 0 means publish on the
+    // next call. Kept out of the atomics because it is only touched by callers
+    // that already hold deviceMutex_.
+    std::uint64_t diagnosticsPublishQpc_ = 0;
     ID3D11VertexShader* vertexShader_;
     ID3D11PixelShader* pixelShader_;
     ID3D11PixelShader* sdrPixelShaders_[3]{};
@@ -858,6 +949,20 @@ private:
         std::uint32_t height = 0;
     };
     ElPlaneTexture elPlanes_[3];
+    // Hardware auxiliary surface (see CanComposeAuxiliaryFromSurface). The decoder's
+    // P010 slice is copied into `texture` -- the same GPU-to-GPU arm the base layer
+    // takes -- and sampled through these two views: luma at t5, interleaved chroma at
+    // t6. `cachedElPacked_` says the current frame composed from them, which also
+    // selects the packed pixel-shader variant.
+    struct ElSurfaceTexture {
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11ShaderResourceView* views[3] = {nullptr, nullptr, nullptr};
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    };
+    ElSurfaceTexture elSurface_;
+    ID3D11PixelShader* elPackedPixelShader_ = nullptr;
+    bool cachedElPacked_ = false;
     ID3D11Buffer* elCompositionBuffer_ = nullptr;
     bool cachedElComposeEnabled_ = false;
     // Set when the caller asked for composition but no auxiliary frame was paired:
@@ -928,7 +1033,7 @@ private:
     // Map(WRITE_DISCARD) fail, which is why this is one predicate and not two tests.
     bool WantsStagingUpload(std::uint32_t width, std::uint32_t height) const noexcept;
     PlaneScaleChain planeScaleChains_[3];
-    std::uint64_t scaledVideoGeneration_;
+    std::atomic<std::uint64_t> scaledVideoGeneration_;
     std::uint32_t scaledOutputWidth_;
     std::uint32_t scaledOutputHeight_;
     // Part of the scaled-video cache key: VSR changes the effective source
@@ -990,16 +1095,47 @@ private:
     std::uint32_t swapWidth_;
     std::uint32_t swapHeight_;
     bool swapHdr_;
+    // Lock-free mirror of the geometry needed by GetRenderTargetInfo(). The
+    // renderer owns the plain fields under deviceMutex_; publishing a release
+    // snapshot lets UI diagnostics read them without waiting for a 4K frame.
+    // Width/height packed in one word, so a resize cannot be observed as a
+    // mixed old/new pair by GetRenderTargetInfo or the view math.
+    std::atomic<std::uint64_t> publishedSwapExtent_{0};
+    std::atomic<std::uint32_t> publishedSwapHdr_{0};
+    std::atomic<bool> swapChainValid_{false};
     // Capability of the *current* swap chain: it was created with
     // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING (so ResizeBuffers must repeat that flag, and
     // Present may pass DXGI_PRESENT_ALLOW_TEARING). Written on the chain-creation path.
-    bool swapAllowTearing_;
+    // Atomic because PublishPacingStatus() reads the VRR decision on the presenter
+    // thread while chain creation runs on the session/API thread.
+    std::atomic<bool> swapAllowTearing_{ false };
     // Host's pacing preference (FFF3FP_SetPresentConfig). Kept apart from the capability
     // above for two reasons: clobbering it would make ResizeBuffers pass a flag the chain
     // was not created with (DXGI_ERROR_INVALID_CALL), and the capability is rewritten by
     // every chain creation, so a merged variable would lose the request on re-creation.
     // Atomic: written on the session worker thread, read on the presenter thread.
     std::atomic<bool> tearingRequested_{ false };
+    // Explicit VRR opt-in (FFF3FP_SetVrrConfig). Kept separate from tearingRequested:
+    // tearing-on-pace-floor is a degradation path, while VRR is a steady-state
+    // presentation contract. The presenter applies SyncInterval 0 and latency 1 only
+    // when this is set and the chain actually carries ALLOW_TEARING.
+    std::atomic<bool> vrrRequested_{ false };
+    // Effective IDXGISwapChain2::SetMaximumFrameLatency for the current chain.
+    // Stored so the presenter can restore it when VRR is switched off without
+    // re-reading the environment or guessing the buffer count.
+    unsigned maxFrameLatency_ = 2;
+    // Buffer-safe latency for this chain, independent of the VRR request. Used
+    // when VRR is switched back off so an 8K two-buffer chain stays at 1 rather
+    // than inheriting the VRR value.
+    unsigned baseMaxFrameLatency_ = 2;
+    // Presenter-thread-only; 0 forces the next PresentCurrentFrame() to apply
+    // maxFrameLatency_ (or 1 while VRR is active) to the current chain.
+    unsigned appliedFrameLatency_ = 0;
+    // Monitor the current chain was created against. A same-HWND move between
+    // monitors must drop the chain: tearing/VRR/HDR capabilities and refresh rate
+    // belong to the old output. Atomic because the presenter re-checks it while
+    // SetWindow writes it under deviceMutex_.
+    std::atomic<HMONITOR> outputMonitor_{ nullptr };
     // ---- Presentation pacing ceiling (see FrameRateBoundHz) ----
     // Written on the session/API thread, read on the presenter thread.
     std::atomic<std::int64_t> contentPeriod100ns_{ 0 };
@@ -1098,6 +1234,12 @@ private:
     // for upscaling, and a smoothing kernel for downscaling. Animated images are not
     // affected -- they play as video and keep the video policy.
     bool sourceImageMode_ = false;
+    // Lock-free mirrors for the view APIs. The plain fields above stay owned by
+    // deviceMutex_; the extent is packed into one atomic so width/height can never
+    // be observed from different pipeline generations. Flags are published after it.
+    std::atomic<std::uint64_t> publishedSourceExtent_{ 0 };
+    std::atomic<bool> publishedSourceImageMode_{ false };
+    std::atomic<bool> publishedSourceLimitedToNativeSize_{ false };
     std::uint32_t coverBackdropWidth_;
     std::uint32_t coverBackdropHeight_;
     std::uint64_t coverBackdropVideoGeneration_;
@@ -1120,6 +1262,11 @@ private:
     // scRGB output path even though their transfer function is SDR.
     std::atomic<bool> sourceWideGamut_;
     std::atomic<FFF3FPVideoScalingMode> actualVideoScalingMode_;
+    // Protects the host-visible VSR/HDR status fields as one snapshot. Recursive
+    // because Apply* publishes through Release* helpers, and the host status
+    // getters must never observe an active bit from one frame with a reason or
+    // geometry from another. Lock order is always deviceMutex_ then this mutex.
+    mutable std::recursive_mutex videoFeatureStatusMutex_;
     // --- RTX Video Super Resolution (opt-in; default Off) ---
     // The host-visible switch. Off keeps the renderer byte-identical to the
     // pre-VSR behaviour, which is what the "video mode does not change"
@@ -1175,6 +1322,11 @@ private:
     // Host-visible switch. Off keeps the renderer byte-identical to the
     // pre-TrueHDR behaviour, same invariant as VSR.
     std::atomic<FFF3FPVideoAutoHdr> requestedVideoAutoHdr_{ FFF3FPVideoAutoHdr::Off };
+    // Set by an explicit Off request. Without it, MapToHdr sessions request
+    // TrueHDR automatically; with it, Off really means off and the HDR chain
+    // is used only as a presentation container.
+    std::atomic<bool> videoAutoHdrExplicitOff_{ false };
+    std::atomic<bool> comparisonModeActive_{ false };
     // Driver capability answer for the current Auto request, probed once per
     // request (the probe needs a live video processor, so it runs on the
     // render path -- latched so a negative answer costs one call, not one
@@ -1252,6 +1404,10 @@ private:
     int adaptiveLines_[4]{};
     FFF3FPColorMode requestedMode_;
     FFF3FPColorMode actualMode_;
+    // HDR10 is never a preference. It is only a fallback when the 16F scRGB
+    // chain cannot be created or its DXGI color space is rejected.
+    bool hdr10FallbackAllowed_ = false;
+    bool hdr10Output_ = false;
     float sdrPeakNits_;
     float hdrPeakNits_;
     float paperWhiteNits_;
@@ -1281,6 +1437,10 @@ private:
     // both a cost and, inside Render's noexcept frame, a std::terminate on bad_alloc.
     std::vector<float> packedFloat_;
     mutable std::mutex deviceMutex_;
+    // Serializes view transform state only. Kept separate from deviceMutex_ so a
+    // wheel/pan event never waits for a 4K render frame; geometry it needs comes
+    // from the published source/swap snapshots.
+    mutable std::mutex viewMutex_;
     mutable std::mutex presentMutex_;
     mutable std::mutex timedTextMutex_;
     mutable std::mutex coverBackdropThreadMutex_;
@@ -1298,7 +1458,10 @@ private:
     bool coverBackdropRequestPending_;
     std::uint64_t coverBackdropRequestGeneration_;
     std::uint64_t presentationGeneration_;
-    float presentationFrameRate_;
+    // Declared panel rate, written by SetWindow/CreateSwapChain/PublishPacingStatus.
+    // Atomic because DisplayCadenceHz() and the diagnostics paths read it without the
+    // timed-text lock; the old "benign race" comment is no longer needed.
+    std::atomic<float> presentationFrameRate_;
     // The producer publishes an immutable layer and renderers retain a shared
     // snapshot. This keeps the timed-text mutex short without copying every
     // command and string again on the video/present thread.
@@ -1319,6 +1482,12 @@ private:
     std::atomic<std::uint64_t> backBufferAcquisitionCount_;
     bool timedTextPipelineQueryInFlight_[5];
     std::uint64_t timedTextCompositePixelInvocations_[5];
+    // The alpha-coverage probe is a full-surface readback (4K BGRA = 33 MiB).
+    // Cache its result for the rendered sequence so status polling does not
+    // repeat a GPU copy/map for an unchanged overlay.
+    std::uint64_t timedTextVisiblePixelCacheSequence_[5]{};
+    std::uint64_t timedTextVisiblePixelCacheCount_[5]{};
+    std::atomic<bool> timedTextVisiblePixelCacheValid_[5]{};
     std::atomic<float> discAspect_{0};
     VideoShaderSettings cachedVideoSettings_;
     bool hasCachedVideo_;

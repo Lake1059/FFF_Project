@@ -23,12 +23,60 @@ function Remove-PublishStagingDirectory {
     Remove-Item -LiteralPath $directory.FullName -Recurse -Force
 }
 
+function Assert-NoFdkAacClosure {
+    param([string]$DllPath)
+    if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
+        throw "Native DLL not found for fdk-aac closure check: $DllPath"
+    }
+    $bytes = [IO.File]::ReadAllBytes($DllPath)
+    foreach ($encoding in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode)) {
+        $text = $encoding.GetString($bytes)
+        foreach ($needle in @('fdk-aac', 'aacDecoder_', 'FRANZHOFER')) {
+            if ($text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Public body contains fdk-aac closure marker '$needle': $DllPath"
+            }
+        }
+    }
+}
+
+function Assert-NoDolbyHostBranding {
+    param([string]$Directory)
+    foreach ($name in @('FFF.Player.exe', 'FFF.Player.dll', 'FFF.Native.dll')) {
+        $path = Join-Path $Directory $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $bytes = [IO.File]::ReadAllBytes($path)
+        foreach ($encoding in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode, [Text.Encoding]::UTF8)) {
+            $text = $encoding.GetString($bytes)
+            foreach ($needle in @('Dolby', '杜比')) {
+                if ($text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    throw "Host body contains forbidden Dolby branding '$needle': $path"
+                }
+            }
+        }
+    }
+}
+
 function Assert-NoExternalPublishModules {
     param([string]$Directory)
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
+
+    # A module is a separately licensed artifact, never part of the public 3FP
+    # body. Reject the whole directory as well as any stray module/ticket file:
+    # a production module can have an arbitrary DLL name and would otherwise
+    # slip past the *ExternalModule* / *.Test.dll name checks.
+    $forbiddenDirs = @(Get-ChildItem -LiteralPath $Directory -Directory -Recurse -Force |
+        Where-Object { $_.Name -eq 'Modules' })
+    if ($forbiddenDirs.Count) {
+        throw "External module directory found in ${Directory}: $($forbiddenDirs.FullName -join ', ')"
+    }
+
     $forbidden = @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Force |
-        Where-Object { $_.Name -like '*ExternalModule*.dll' -or $_.Name -like '*.Test.dll' })
-    if ($forbidden.Count) { throw "External module DLLs found in ${Directory}: $($forbidden.FullName -join ', ')" }
+        Where-Object {
+            $_.Name -like '*ExternalModule*.dll' -or
+            $_.Name -like '*.Test.dll' -or
+            $_.Name -like '*.ticket'
+        })
+    if ($forbidden.Count) { throw "External module artifacts found in ${Directory}: $($forbidden.FullName -join ', ')" }
 }
 
 function Publish-SingleExecutable {

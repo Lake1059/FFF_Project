@@ -51,6 +51,20 @@ bld/
 *.lib
 *.exp
 
+# I/O 2.0 local test artifacts: compiled probes, downloaded test servers,
+# generated HLS/DASH assets, and server logs are reproducible and not source.
+/FFF.Native.Tests/*_build/
+/FFF.Native.Tests/*build*/
+/FFF.Native.Tests/http_stats.txt
+/FFF.Native.Tests/http_latency.txt
+/FFF.Native.Tests/assets/
+/FFF.Native.Tests/tools/
+/FFF.Native.Tests/*.log
+/FFF.Native.Tests/*.err
+/FFF.Native.Tests/*.out
+/FFF.Native.Tests/_out/
+/FFF.Native.Tests/p1_file_source.bin
+
 publish/
 runtime/
 # Prepared dependencies and download caches stay local.
@@ -403,8 +417,13 @@ FodyWeavers.xsd
 # These are NEVER source of this repo and must never enter a published layout
 # or a patch: the module ships separately, out of tree, and is only ever placed
 # next to the exe by hand (or pointed at with FC_COLORTRANSFORM_DIR).
-# Belt-and-braces: the ignore patterns below catch accidental drops even though
-# no build/publish step references these names.
+# Belt-and-braces: the ignore patterns below catch accidental drops of the
+# test module; production modules are always separate and out of tree.
+# Both the neutral test name and the legacy HDRdp test name are covered so a
+# renamed or stale build can never be staged by accident.
+FFF.AuxLayer.Test.dll
+FFF.AuxLayer.Test.ticket
+FFF.AuxLayer.Test.*
 FFF.HDRdp.Test.dll
 FFF.HDRdp.Test.ticket
 FFF.HDRdp.Test.*

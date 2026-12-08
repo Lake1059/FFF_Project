@@ -56,3 +56,16 @@
 - `licenses/vcpkg-*.txt`：发布脚本收集的 vcpkg 版权文件（若有）。
 
 本文件是合规操作说明，不构成法律意见；如与上游许可原文冲突，以许可原文为准。
+
+## 5. LibRaw（同样适用书面提供承诺）
+
+`libraw.dll` 以独立 DLL 形式随本体分发，许可为 LGPL-2.1-only 或
+CDDL-1.0（任选其一）。上游源码归档与哈希：
+
+- <https://www.libraw.org/data/LibRaw-0.22.3.zip>
+- SHA-256 `114CA5CF9F774114CB99CE7ACBB521AF5F6895E76372098EA4BEF5741BD089AC`
+
+第 3 节的三年书面提供承诺同样适用于 LibRaw；用户可用同版本或兼容构建
+替换 `libraw.dll`。LibRaw 的许可原文与版权归属见
+`licenses/libraw-LICENSE.LGPL.txt`、`licenses/libraw-LICENSE.CDDL.txt`、
+`licenses/libraw-COPYRIGHT.txt`。
