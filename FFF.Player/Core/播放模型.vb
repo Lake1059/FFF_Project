@@ -210,6 +210,8 @@ Public NotInheritable Class 播放器快照
         已呈现视频帧数 = 值.已呈现视频帧数
         已丢弃视频帧数 = 值.已丢弃视频帧数
         视频队列帧数 = CInt(值.视频队列帧数)
+        解码跳帧档位 = CInt(值.解码跳帧档位)
+        解码跳帧原因 = CInt(值.解码跳帧原因)
         源峰值尼特 = 值.源峰值尼特
         已解码音频帧数 = 值.已解码音频帧数
         音频位置 = TimeSpan.FromTicks(值.音频位置100纳秒)
@@ -319,6 +321,10 @@ Public NotInheritable Class 播放器快照
     Public ReadOnly Property 已呈现视频帧数 As ULong
     Public ReadOnly Property 已丢弃视频帧数 As ULong
     Public ReadOnly Property 视频队列帧数 As Integer
+    ''' <summary>解码跳帧的生效档位：0=全解，1=仅丢非参考帧，2=仅解关键帧。</summary>
+    Public ReadOnly Property 解码跳帧档位 As Integer
+    ''' <summary>跳帧原因位：1=确认解码瓶颈，2=确认呈现瓶颈；0=未跳帧。</summary>
+    Public ReadOnly Property 解码跳帧原因 As Integer
     Public ReadOnly Property 源峰值尼特 As UInteger
     Public ReadOnly Property 已解码音频帧数 As ULong
     ''' <summary>床由外部渲染器拥有；缺席或未解锁时为假。</summary>

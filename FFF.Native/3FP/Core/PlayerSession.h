@@ -246,7 +246,7 @@ public:
     // necessarily the host's preferred index: the open path falls through the
     // candidate plan. Read-only and lock-free (worker-owned atomics).
     FFFResult GetDecodeAdapterInfo(FFF3FPDecodeAdapterInfo& info) const noexcept;
-    // Live swap-chain flip count, read without copying the 608-byte snapshot.
+    // Live swap-chain flip count, read without copying the 616-byte snapshot.
     // Used by the still-image view timer to align submissions with flips.
     std::uint64_t PresentationCounter() const noexcept;
     // HDR presentation diagnostics (see FFF3FPHdrSignalDiagnostics in
@@ -954,6 +954,10 @@ private:
     // the pump loop calls the evaluator thousands of times per second, so an
     // iteration-count guard (the earlier design) expired in milliseconds.
     std::int64_t ladderSettlingUntil100ns_ = 0;
+    // A software-pool rung move is being measured. While this deadline is in the
+    // future, EvaluateVideoSkipRung keeps its current rung and restarts its window;
+    // the pool is the first response to load and the skip ladder must not race it.
+    std::int64_t poolSettlingUntil100ns_ = 0;
     std::int32_t audioStream_;
     std::int32_t coverArtStream_;
     AVFrame* coverArtFrame_;
@@ -1189,11 +1193,18 @@ private:
     // fresh AVCodecContext) re-applies it on the next playback tick.
     std::uint32_t videoSkipRung_ = 0;
     std::uint32_t appliedSkipRung_ = 0;
+    // Why the current rung was entered: bit 0 = confirmed decode bottleneck,
+    // bit 1 = confirmed presentation bottleneck. Worker-thread-only; mirrored into
+    // the snapshot so the information layer can name the active skip.
+    std::uint32_t videoSkipReason_ = 0;
     AVCodecContext* appliedSkipDecoder_ = nullptr;
     std::uint32_t skipWindowIterations_ = 0;
     std::uint32_t skipWindowStarvedIterations_ = 0;
     std::uint64_t skipWindowDecoded_ = 0;
     std::uint64_t skipWindowPresented_ = 0;
+    std::uint64_t skipWindowDropped_ = 0;
+    std::uint64_t skipWindowPipelineLate_ = 0;
+    std::uint64_t skipWindowDecode100ns_ = 0;
     std::int64_t skipWindowStart100ns_ = 0;
     std::int64_t skipWindowMaxEmpty100ns_ = 0;
     std::int64_t skipEmptySince100ns_ = 0;
@@ -1232,6 +1243,11 @@ private:
     // apart from snapshot_.droppedVideoFrames (which means "the pipeline fell behind the
     // media clock"). Read from the API thread, written on the worker thread.
     std::atomic<std::uint64_t> displayRateDiscardedFrames_{ 0 };
+    // Late pictures discarded by the classic pipeline path, excluding both the
+    // panel-limited bucket and the pacer's own over-delivery/drift-cap handbacks.
+    // Only this bucket is evidence that playback, not cadence policy, missed the
+    // media clock. Read from the worker/API-adjacent paths, written on the worker.
+    std::atomic<std::uint64_t> pipelineLateDiscardedFrames_{ 0 };
     // Cumulative stage timings in the same 100 ns base as the snapshot fields of
     // the same name. Written from the decode/demux worker threads with relaxed
     // fetch_add (same pattern as VideoRenderer's timing atomics), read by

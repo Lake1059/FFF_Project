@@ -483,6 +483,22 @@ struct FFF3FPSnapshot {
     std::uint32_t audioPassthroughActive;
     std::uint32_t audioPassthroughMode;
     std::int32_t audioPassthroughCodec;
+    // Active decode-skip state, mirrored from the effective AVCodecContext. This is
+    // the answer to "is the player deliberately skipping decodable pictures right
+    // now?", which the decoded/presented/dropped counters cannot express: pictures
+    // discarded by skip_frame never reach QueueVideoFrame and therefore never enter
+    // decodedVideoFrames.
+    //   decodeSkipRung   - 0 = decode all (AVDISCARD_DEFAULT)
+    //                      1 = decode non-reference frames only (AVDISCARD_NONREF)
+    //                      2 = decode keyframes only (AVDISCARD_NONKEY)
+    //   decodeSkipReason - bit 0 = confirmed decode bottleneck,
+    //                      bit 1 = confirmed presentation bottleneck,
+    //                      0 while no skip is active. A pause/seek temporarily applies
+    //                      DEFAULT, so the rung reads 0 even though the remembered
+    //                      policy survives for the resume tick.
+    // Appended at the end for the offset reason above.
+    std::uint32_t decodeSkipRung;
+    std::uint32_t decodeSkipReason;
 };
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
@@ -490,7 +506,7 @@ struct FFF3FPSnapshot {
 // shifting a host's view of the struct at runtime.
 // Values below were measured by compiling a probe against this header (cl /std:c++20,
 // offsetof/sizeof printed) -- not derived from a field table.
-static_assert(sizeof(FFF3FPSnapshot) == 608,
+static_assert(sizeof(FFF3FPSnapshot) == 616,
     "FFF3FPSnapshot size changed: hosts and probes read it by fixed offset");
 static_assert(offsetof(FFF3FPSnapshot, externalAudioOffset100ns) == 88, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, iamfActive) == 364, "offset pin");
@@ -524,6 +540,10 @@ static_assert(offsetof(FFF3FPSnapshot, audioFailures) == 584, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, audioPassthroughActive) == 592, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, audioPassthroughMode) == 596, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, audioPassthroughCodec) == 600, "offset pin");
+// Decode-skip tail (2026-12-08): the first field reuses the 4-byte alignment padding
+// left after audioPassthroughCodec, so 608 -> 616 rather than 608 -> 620.
+static_assert(offsetof(FFF3FPSnapshot, decodeSkipRung) == 604, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, decodeSkipReason) == 608, "offset pin");
 
 
 struct FFF3FPAudioPeakLevels {
@@ -843,6 +863,14 @@ enum class FFF3FPVideoSuperResolutionReason : std::uint32_t {
     // an older host reports it as an unknown value.
     YieldedToAutoHdr = 7,
     UnsupportedRenderBackend = 8,
+    // The source runs above 60 fps and VSR could not keep up with its cadence.
+    // Retained for compatibility; current builds keep VSR active and report
+    // CadenceWarning instead.
+    SkippedHighFrameRate = 9,
+    // VSR is still active, but the measured presentation cadence is far below
+    // the source. The host must show this on the original RTX VSR control and
+    // let the user decide whether to turn VSR off. Never an automatic off.
+    CadenceWarning = 10,
 };
 
 struct FFF3FPVideoSuperResolutionStatus {
@@ -924,6 +952,15 @@ enum class FFF3FPVideoAutoHdrReason : std::uint32_t {
     UnsupportedSourceFormat = 6,
     DriverRejected = 7,
     UnsupportedRenderBackend = 8,
+    // Runtime/quality policy skipped AutoHDR to protect the source cadence.
+    // Retained for compatibility; current builds no longer skip AutoHDR and
+    // report CadenceWarning instead.
+    SkippedHighFrameRate = 9,
+    // AutoHDR is still active, but the measured presentation cadence is far
+    // below the source. The host must show this on the original NV HDR control
+    // and let the user decide whether to turn AutoHDR off. Not an error state
+    // and never a reason to disable the feature automatically.
+    CadenceWarning = 10,
 };
 
 struct FFF3FPVideoAutoHdrStatus {
@@ -1489,7 +1526,7 @@ FFF3FP_API FFFResult FFF3FP_GetVideoRenderBackend(FFF3FPHandle player, std::uint
 // includes backend-owned resources, not the decoder pool or Direct2D internals.
 struct FFF3FPVideoRenderDiagnostics {
     std::uint32_t size;
-    std::uint32_t version; // == 20
+    std::uint32_t version; // == 21
     std::uint32_t requestedBackend;
     std::uint32_t activeBackend;
     std::int32_t backendFallbackHresult;
@@ -1504,6 +1541,20 @@ struct FFF3FPVideoRenderDiagnostics {
     std::uint64_t uploadHeapBytes;
     std::uint64_t readbackHeapBytes;
     std::uint64_t scaleBudgetSkips;
+    // NVIDIA D3D12->D3D11 bridge, split by stage. These are the P0 baseline
+    // counters: process is the wall time of one bridge frame, sourceWait is the
+    // decoder-fence wait, consumedWait is the output-ring reuse wait, bltCall is
+    // VideoProcessorBlt itself, and readySignal/flush are the hand-back costs.
+    std::uint64_t bridgeFrames;
+    std::uint64_t bridgeSourceWaits;
+    std::uint64_t bridgeConsumedWaits;
+    std::uint64_t bridgeRingWaits;
+    std::uint64_t bridgeProcess100ns;
+    std::uint64_t bridgeSourceWait100ns;
+    std::uint64_t bridgeConsumedWait100ns;
+    std::uint64_t bridgeBltCall100ns;
+    std::uint64_t bridgeReadySignal100ns;
+    std::uint64_t bridgeFlush100ns;
 };
 FFF3FP_API FFFResult FFF3FP_GetVideoRenderDiagnostics(FFF3FPHandle player,
     FFF3FPVideoRenderDiagnostics* status) noexcept;

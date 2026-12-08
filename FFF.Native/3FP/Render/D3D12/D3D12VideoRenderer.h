@@ -71,6 +71,14 @@ public:
         UINT64 localBytes = 0, uploadBytes = 0, readbackBytes = 0;
         UINT64 scaleBudgetSkips = 0;
         UINT64 nativeVpDraws = 0, nativeVpSkips = 0, nativeVpCpu100ns = 0;
+        // NVIDIA D3D12->D3D11 bridge, split by stage. These are cumulative and
+        // copied from the bridge on the render thread; GetStats() never touches
+        // the D3D11 context.
+        UINT64 bridgeFrames = 0, bridgeSourceWaits = 0, bridgeConsumedWaits = 0;
+        UINT64 bridgeRingWaits = 0;
+        UINT64 bridgeProcessCpu100ns = 0, bridgeSourceWait100ns = 0;
+        UINT64 bridgeConsumedWait100ns = 0, bridgeBltCall100ns = 0;
+        UINT64 bridgeReadySignal100ns = 0, bridgeFlush100ns = 0;
     };
 
     D3D12VideoRenderer() = default;
@@ -371,6 +379,7 @@ private:
     bool nvidiaBridgeVendorNvidia_ = false;
     NvidiaD3D12VideoBridge::Request nvidiaRequest_{};
     NvidiaD3D12VideoBridge::Status nvidiaStatus_{};
+    NvidiaD3D12VideoBridge::Stats nvidiaBridgeStats_{};
     bool nvidiaDrawActive_ = false;
     UINT nvidiaOutputSlot_ = UINT_MAX;
     ID3D12Resource* nvidiaOutput_ = nullptr;

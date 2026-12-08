@@ -253,6 +253,12 @@ Friend Structure 原生播放器快照
     Public 音频直通已接管 As UInteger
     Public 音频直通模式 As UInteger
     Public 音频直通编解码 As Integer
+    ' 解码跳帧的生效状态（2026-12-08 尾追加）：
+    '   档位 —— 0=全解，1=仅丢非参考帧，2=仅解关键帧。
+    '   原因 —— 位 0=确认解码瓶颈，位 1=确认呈现瓶颈；档位为 0 时为 0。
+    ' 暂停/seek 时内核临时回到全解，所以档位读 0；播放策略仍保留到恢复的那一 tick。
+    Public 解码跳帧档位 As UInteger
+    Public 解码跳帧原因 As UInteger
 End Structure
 
 <StructLayout(LayoutKind.Sequential)>

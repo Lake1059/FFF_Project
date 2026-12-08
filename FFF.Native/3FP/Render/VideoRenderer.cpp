@@ -105,6 +105,33 @@ template<class T> void ReleaseCom(T*& resource) noexcept {
     if (resource != nullptr) { resource->Release(); resource = nullptr; }
 }
 
+DXGI_RATIONAL FrameRateRational(const double hz) noexcept {
+    if (!(hz > 0.0) || !std::isfinite(hz)) return {60, 1};
+    auto numerator = static_cast<UINT>(std::lround(std::clamp(hz, 1.0, 240.0) * 1000.0));
+    UINT denominator = 1000;
+    auto a = numerator;
+    auto b = denominator;
+    while (b != 0) {
+        const auto remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    const auto divisor = a != 0 ? a : 1;
+    return {numerator / divisor, denominator / divisor};
+}
+
+UINT TrueHdrMaxDimension() noexcept {
+    static const UINT value = [] {
+        wchar_t text[16]{};
+        const auto written = GetEnvironmentVariableW(
+            L"FFF3FP_TRUEHDR_MAX_DIM", text, ARRAYSIZE(text));
+        if (written == 0 || written >= ARRAYSIZE(text)) return 1080u;
+        if (_wcsicmp(text, L"source") == 0 || _wcsicmp(text, L"src") == 0) return 1u;
+        return static_cast<UINT>(_wtoi(text));
+    }();
+    return value;
+}
+
 // QPC pair used by the presenter's pacing bookkeeping. Declared here because the presenter
 // thread (TimedTextThread) is defined a few thousand lines before that code lives.
 std::int64_t QpcTicks() noexcept {
@@ -3916,6 +3943,16 @@ void PlayerVideoRenderer::PublishVideoRenderDiagnostics(const bool force) noexce
         publishedUploadHeapBytes_.store(0, std::memory_order_relaxed);
         publishedReadbackHeapBytes_.store(0, std::memory_order_relaxed);
         publishedScaleBudgetSkips_.store(0, std::memory_order_relaxed);
+        publishedBridgeFrames_.store(0, std::memory_order_relaxed);
+        publishedBridgeSourceWaits_.store(0, std::memory_order_relaxed);
+        publishedBridgeConsumedWaits_.store(0, std::memory_order_relaxed);
+        publishedBridgeRingWaits_.store(0, std::memory_order_relaxed);
+        publishedBridgeProcess100ns_.store(0, std::memory_order_relaxed);
+        publishedBridgeSourceWait100ns_.store(0, std::memory_order_relaxed);
+        publishedBridgeConsumedWait100ns_.store(0, std::memory_order_relaxed);
+        publishedBridgeBltCall100ns_.store(0, std::memory_order_relaxed);
+        publishedBridgeReadySignal100ns_.store(0, std::memory_order_relaxed);
+        publishedBridgeFlush100ns_.store(0, std::memory_order_relaxed);
         diagnosticsPublishQpc_ = 0;
         return;
     }
@@ -3939,12 +3976,22 @@ void PlayerVideoRenderer::PublishVideoRenderDiagnostics(const bool force) noexce
     publishedUploadHeapBytes_.store(stats.uploadBytes, std::memory_order_release);
     publishedReadbackHeapBytes_.store(stats.readbackBytes, std::memory_order_release);
     publishedScaleBudgetSkips_.store(stats.scaleBudgetSkips, std::memory_order_release);
+    publishedBridgeFrames_.store(stats.bridgeFrames, std::memory_order_release);
+    publishedBridgeSourceWaits_.store(stats.bridgeSourceWaits, std::memory_order_release);
+    publishedBridgeConsumedWaits_.store(stats.bridgeConsumedWaits, std::memory_order_release);
+    publishedBridgeRingWaits_.store(stats.bridgeRingWaits, std::memory_order_release);
+    publishedBridgeProcess100ns_.store(stats.bridgeProcessCpu100ns, std::memory_order_release);
+    publishedBridgeSourceWait100ns_.store(stats.bridgeSourceWait100ns, std::memory_order_release);
+    publishedBridgeConsumedWait100ns_.store(stats.bridgeConsumedWait100ns, std::memory_order_release);
+    publishedBridgeBltCall100ns_.store(stats.bridgeBltCall100ns, std::memory_order_release);
+    publishedBridgeReadySignal100ns_.store(stats.bridgeReadySignal100ns, std::memory_order_release);
+    publishedBridgeFlush100ns_.store(stats.bridgeFlush100ns, std::memory_order_release);
 }
 
 void PlayerVideoRenderer::GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
     status = {};
     status.size = sizeof(status);
-    status.version = 20;
+    status.version = 21;
     status.requestedBackend = requestedBackend_.load(std::memory_order_acquire);
     status.activeBackend = activeBackend_.load(std::memory_order_acquire);
     status.backendFallbackHresult = d3d12FallbackReason_.load(std::memory_order_acquire);
@@ -3958,6 +4005,16 @@ void PlayerVideoRenderer::GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics
     status.uploadHeapBytes = publishedUploadHeapBytes_.load(std::memory_order_acquire);
     status.readbackHeapBytes = publishedReadbackHeapBytes_.load(std::memory_order_acquire);
     status.scaleBudgetSkips = publishedScaleBudgetSkips_.load(std::memory_order_acquire);
+    status.bridgeFrames = publishedBridgeFrames_.load(std::memory_order_acquire);
+    status.bridgeSourceWaits = publishedBridgeSourceWaits_.load(std::memory_order_acquire);
+    status.bridgeConsumedWaits = publishedBridgeConsumedWaits_.load(std::memory_order_acquire);
+    status.bridgeRingWaits = publishedBridgeRingWaits_.load(std::memory_order_acquire);
+    status.bridgeProcess100ns = publishedBridgeProcess100ns_.load(std::memory_order_acquire);
+    status.bridgeSourceWait100ns = publishedBridgeSourceWait100ns_.load(std::memory_order_acquire);
+    status.bridgeConsumedWait100ns = publishedBridgeConsumedWait100ns_.load(std::memory_order_acquire);
+    status.bridgeBltCall100ns = publishedBridgeBltCall100ns_.load(std::memory_order_acquire);
+    status.bridgeReadySignal100ns = publishedBridgeReadySignal100ns_.load(std::memory_order_acquire);
+    status.bridgeFlush100ns = publishedBridgeFlush100ns_.load(std::memory_order_acquire);
 }
 
 namespace {
@@ -4584,9 +4641,11 @@ void PlayerVideoRenderer::BuildD3D12Picture(FFF3FPD3D12Picture& picture,
     const std::uint32_t width, const std::uint32_t height) noexcept {
     if (hdrInputsDirty_.exchange(false)) RefreshHdrShaderInputs();
     const auto destination = LayoutPicture(width, height);
-    const bool vsrRequested = requestedVideoSuperResolution_.load(std::memory_order_acquire) !=
-        FFF3FPVideoSuperResolution::Off;
-    const bool hdrRequested = EffectiveVideoAutoHdrRequest() != FFF3FPVideoAutoHdr::Off;
+    const bool vsrRequested =
+        requestedVideoSuperResolution_.load(std::memory_order_acquire) !=
+            FFF3FPVideoSuperResolution::Off;
+    const bool hdrRequestedBase = EffectiveVideoAutoHdrRequest() != FFF3FPVideoAutoHdr::Off;
+    const bool hdrRequested = hdrRequestedBase;
     // Do not clear the active bits here. The host polls the status block from
     // another thread while this frame is being built; clearing them before the
     // bridge has processed the frame exposed a transient "inactive + no reason"
@@ -4643,10 +4702,70 @@ void PlayerVideoRenderer::BuildD3D12Picture(FFF3FPD3D12Picture& picture,
             viewRotation_.load(std::memory_order_acquire) == 0;
         request.hdrOutputAvailable = actualMode_ == FFF3FPColorMode::MapToHdr && swapHdr_;
         request.sourceSdr = decodedTransfer_.load(std::memory_order_acquire) == 0;
+        static const bool requestTrace = [] {
+            char value[8]{};
+            const auto length = GetEnvironmentVariableA("FFF3FP_PERF_TRACE", value, 8);
+            return length > 0 && length < 8 && value[0] == '1';
+        }();
+        if (requestTrace) {
+            static bool lastRgb = false;
+            static bool lastVsr = false;
+            static bool lastHdr = false;
+            if (request.rgbRequested != lastRgb || vsrRequested != lastVsr ||
+                hdrRequested != lastHdr) {
+                lastRgb = request.rgbRequested;
+                lastVsr = vsrRequested;
+                lastHdr = hdrRequested;
+                std::fprintf(stderr,
+                    "[perf] request vsr=%d hdr=%d rgb=%d hdrRgb=%d mode=%d swap=%d full=%d "
+                    "transfer=%d cs=%d rot=%u\n",
+                    vsrRequested ? 1 : 0, hdrRequested ? 1 : 0, request.rgbRequested ? 1 : 0,
+                    request.hdrRgbRequested ? 1 : 0, static_cast<int>(actualMode_),
+                    swapHdr_ ? 1 : 0, sourceFullRange_ ? 1 : 0,
+                    decodedTransfer_.load(std::memory_order_acquire),
+                    static_cast<int>(sourceColorSpace_),
+                    viewRotation_.load(std::memory_order_acquire));
+            }
+        }
         request.sourceWidth = sourceWidth_;
         request.sourceHeight = sourceHeight_;
         request.targetWidth = targetWidth;
         request.targetHeight = targetHeight;
+        const auto frameRate = FrameRateRational(MediaFrameRateCeilingHz());
+        request.sourceFrameRateNum = frameRate.Numerator;
+        request.sourceFrameRateDen = frameRate.Denominator;
+        // TrueHDR at 4K is the dominant cost. Above 60 fps, cap the pass at
+        // 1080p (or the source size, whichever is smaller) and let the picture
+        // shader upscale. 24/30 fps film keeps the full-resolution pass.
+        if (hdrRequested && MediaFrameRateCeilingHz() > 60.0) {
+            const UINT cap = TrueHdrMaxDimension();
+            if (cap != 0) {
+                UINT maxWidth = targetWidth;
+                UINT maxHeight = targetHeight;
+                if (cap == 1u) {
+                    maxWidth = sourceWidth_;
+                    maxHeight = sourceHeight_;
+                } else {
+                    // The cap names the output height; keep a 16:9 width budget
+                    // so 1080 means 1920x1080 rather than 1080x541 on a 2:1
+                    // target.
+                    const UINT capWidth = cap >= 1440u ? 2560u : 1920u;
+                    maxWidth = std::min(maxWidth, capWidth);
+                    maxHeight = std::min(maxHeight, cap);
+                }
+                if (maxWidth > 0 && maxHeight > 0 &&
+                    (maxWidth < targetWidth || maxHeight < targetHeight)) {
+                    const auto scale = std::min({
+                        1.0f,
+                        static_cast<float>(maxWidth) / static_cast<float>(targetWidth),
+                        static_cast<float>(maxHeight) / static_cast<float>(targetHeight)});
+                    request.processingWidth = std::max(2u,
+                        static_cast<UINT>(std::lround(targetWidth * scale)) & ~1u);
+                    request.processingHeight = std::max(2u,
+                        static_cast<UINT>(std::lround(targetHeight * scale)) & ~1u);
+                }
+            }
+        }
         request.rotation = viewRotation_.load(std::memory_order_acquire);
         d3d12_->SetNvidiaRequests(request);
     }
@@ -4708,9 +4827,14 @@ void PlayerVideoRenderer::PublishD3D12NvidiaStatus() noexcept {
     std::lock_guard<std::recursive_mutex> statusLock(videoFeatureStatusMutex_);
     const auto& bridge = d3d12_->NvidiaStatus();
     const auto nvidia = nvidiaAdapter_.load(std::memory_order_acquire);
-    const auto vsrRequested = requestedVideoSuperResolution_.load(std::memory_order_acquire) !=
-        FFF3FPVideoSuperResolution::Off;
+    const auto vsrRequested =
+        requestedVideoSuperResolution_.load(std::memory_order_acquire) !=
+            FFF3FPVideoSuperResolution::Off;
     const auto hdrRequested = EffectiveVideoAutoHdrRequest() != FFF3FPVideoAutoHdr::Off;
+    const auto vsrCadenceWarning =
+        videoSuperResolutionCadenceWarning_.load(std::memory_order_acquire);
+    const auto hdrCadenceWarning =
+        videoAutoHdrCadenceWarning_.load(std::memory_order_acquire);
     const auto stageContains = [&](const char* text) noexcept {
         return bridge.lastStage != nullptr && std::strstr(bridge.lastStage, text) != nullptr;
     };
@@ -4726,8 +4850,11 @@ void PlayerVideoRenderer::PublishD3D12NvidiaStatus() noexcept {
         videoSuperResolutionTargetHeight_.store(0, std::memory_order_release);
     } else {
         auto reason = FFF3FPVideoSuperResolutionReason::DriverRejected;
-        if (bridge.vsrActive) reason = FFF3FPVideoSuperResolutionReason::None;
-        else if (bridge.vsrYieldedToHdr) reason = FFF3FPVideoSuperResolutionReason::YieldedToAutoHdr;
+        if (bridge.vsrActive) {
+            reason = vsrCadenceWarning
+                ? FFF3FPVideoSuperResolutionReason::CadenceWarning
+                : FFF3FPVideoSuperResolutionReason::None;
+        } else if (bridge.vsrYieldedToHdr) reason = FFF3FPVideoSuperResolutionReason::YieldedToAutoHdr;
         else if (bridge.vsrNotUpscaling) reason = FFF3FPVideoSuperResolutionReason::NotUpscaling;
         else if (bridge.vsrResolutionOutOfRange)
             reason = FFF3FPVideoSuperResolutionReason::SourceResolutionOutOfRange;
@@ -4766,8 +4893,11 @@ void PlayerVideoRenderer::PublishD3D12NvidiaStatus() noexcept {
         videoTrueHdrOutputHeight_.store(0, std::memory_order_release);
     } else {
         auto reason = FFF3FPVideoAutoHdrReason::DriverRejected;
-        if (bridge.hdrActive) reason = FFF3FPVideoAutoHdrReason::None;
-        else if (!nvidia) reason = FFF3FPVideoAutoHdrReason::NotNvidiaAdapter;
+        if (bridge.hdrActive) {
+            reason = hdrCadenceWarning
+                ? FFF3FPVideoAutoHdrReason::CadenceWarning
+                : FFF3FPVideoAutoHdrReason::None;
+        } else if (!nvidia) reason = FFF3FPVideoAutoHdrReason::NotNvidiaAdapter;
         else if (!bridge.initialized) reason = FFF3FPVideoAutoHdrReason::UnsupportedRenderBackend;
         else if (!bridge.hdrOutputAvailable) reason = FFF3FPVideoAutoHdrReason::OutputPathNotHdr;
         else if (!bridge.sourceSdr) reason = FFF3FPVideoAutoHdrReason::NotSdrSource;
@@ -4787,6 +4917,40 @@ void PlayerVideoRenderer::PublishD3D12NvidiaStatus() noexcept {
             std::memory_order_release);
         videoTrueHdrOutputHeight_.store(bridge.hdrActive ? bridge.outputHeight : 0,
             std::memory_order_release);
+    }
+    static const bool perfTrace = [] {
+        char value[8]{};
+        const auto length = GetEnvironmentVariableA("FFF3FP_PERF_TRACE", value, 8);
+        return length > 0 && length < 8 && value[0] == '1';
+    }();
+    if (perfTrace) {
+        static std::uint64_t traceFrames = 0;
+        static auto traceStart = std::chrono::steady_clock::now();
+        ++traceFrames;
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - traceStart).count();
+        if (elapsed >= 1000) {
+            const auto stats = d3d12_->GetStats();
+            const auto perFrame = [&](std::uint64_t total) {
+                return stats.bridgeFrames != 0
+                    ? static_cast<double>(total) / static_cast<double>(stats.bridgeFrames) / 10000.0 : 0.0;
+            };
+            std::fprintf(stderr,
+                "[perf] pub=%.1ffps hdr=%d vsr=%d stage=%s hr=0x%08X init=%d out=%ux%u bridge=%llu proc=%.2f srcWait=%.2f "
+                "consWait=%.2f blt=%.2f signal=%.2f flush=%.2f ringWaits=%llu\n",
+                static_cast<double>(traceFrames) * 1000.0 / static_cast<double>(elapsed),
+                bridge.hdrActive ? 1 : 0, bridge.vsrActive ? 1 : 0,
+                bridge.lastStage != nullptr ? bridge.lastStage : "?",
+                static_cast<unsigned>(bridge.lastHr), bridge.initialized ? 1 : 0,
+                bridge.outputWidth, bridge.outputHeight,
+                static_cast<unsigned long long>(stats.bridgeFrames),
+                perFrame(stats.bridgeProcessCpu100ns), perFrame(stats.bridgeSourceWait100ns),
+                perFrame(stats.bridgeConsumedWait100ns), perFrame(stats.bridgeBltCall100ns),
+                perFrame(stats.bridgeReadySignal100ns), perFrame(stats.bridgeFlush100ns),
+                static_cast<unsigned long long>(stats.bridgeRingWaits));
+            traceFrames = 0;
+            traceStart = now;
+        }
     }
 }
 
@@ -4823,6 +4987,110 @@ FFFResult PlayerVideoRenderer::SubmitD3D12Frame(const bool compositesTimedText,
         scalePass100ns_.fetch_add(scale.second - previous.second, std::memory_order_relaxed);
         mainDraw100ns_.fetch_add(To100ns(std::chrono::steady_clock::now() - start), std::memory_order_relaxed);
         PublishD3D12NvidiaStatus();
+        // P4 cadence probe: TrueHDR's GPU cost can exceed the source cadence by
+        // a wide margin. If a >60 fps source is presented below 80% of its
+        // cadence for one second, latch a user-visible warning on the original
+        // NV HDR line. AutoHDR itself stays active: the user decides whether to
+        // turn it off. The warning clears as soon as the cadence returns to
+        // 80%, so the prompt follows the stated condition.
+        // FFF3FP_TRUEHDR_FORCE=1 suppresses the probe for tests.
+        if (videoTrueHdrActive_.load(std::memory_order_acquire)) {
+            static const bool force = [] {
+                wchar_t value[8]{};
+                const auto written = GetEnvironmentVariableW(L"FFF3FP_TRUEHDR_FORCE", value,
+                    ARRAYSIZE(value));
+                return written > 0 && value[0] == L'1';
+            }();
+            const auto sourceHz = MediaFrameRateCeilingHz();
+            if (!force && sourceHz > 60.0) {
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                const auto startMs = autoHdrWindowStartMs_.load(std::memory_order_acquire);
+                if (startMs == 0) {
+                    autoHdrWindowStartMs_.store(nowMs, std::memory_order_release);
+                    autoHdrWindowFrames_.store(0, std::memory_order_release);
+                }
+                const auto frames = autoHdrWindowFrames_.fetch_add(1,
+                    std::memory_order_acq_rel) + 1;
+                if (startMs != 0 && nowMs - startMs >= 1000) {
+                    const auto presented = static_cast<double>(frames) * 1000.0 /
+                        static_cast<double>(nowMs - startMs);
+                    if (presented < sourceHz * 0.8) {
+                        // Do not disable the user's AutoHDR. Latch a warning
+                        // that the host renders on the original NV HDR line;
+                        // the user chooses whether to trade quality for rate.
+                        if (!videoAutoHdrCadenceWarning_.exchange(true,
+                                std::memory_order_acq_rel)) {
+                            std::fprintf(stderr,
+                                "[truehdr] cadence warning: source=%.1ffps presented=%.1ffps\n",
+                                sourceHz, presented);
+                        }
+                    } else if (videoAutoHdrCadenceWarning_.exchange(false,
+                                   std::memory_order_acq_rel)) {
+                        std::fprintf(stderr,
+                            "[truehdr] cadence warning cleared: source=%.1ffps presented=%.1ffps\n",
+                            sourceHz, presented);
+                    }
+                    autoHdrWindowStartMs_.store(0, std::memory_order_release);
+                    autoHdrWindowFrames_.store(0, std::memory_order_release);
+                }
+            } else {
+                videoAutoHdrCadenceWarning_.store(false, std::memory_order_release);
+            }
+        } else {
+            autoHdrWindowStartMs_.store(0, std::memory_order_release);
+            autoHdrWindowFrames_.store(0, std::memory_order_release);
+        }
+        // P5 cadence probe for VSR. HDR has its own window above; while AutoHDR
+        // is off, a 4K VSR pass can still cap a 120 fps source near 100 fps.
+        // Same policy: keep VSR active and warn on the original RTX VSR line.
+        if (videoSuperResolutionActive_.load(std::memory_order_acquire) &&
+            !videoTrueHdrActive_.load(std::memory_order_acquire)) {
+            static const bool forceVsr = [] {
+                wchar_t value[8]{};
+                const auto written = GetEnvironmentVariableW(L"FFF3FP_VSR_FORCE", value,
+                    ARRAYSIZE(value));
+                return written > 0 && value[0] == L'1';
+            }();
+            const auto sourceHz = MediaFrameRateCeilingHz();
+            if (!forceVsr && sourceHz > 60.0) {
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                const auto startMs = vsrWindowStartMs_.load(std::memory_order_acquire);
+                if (startMs == 0) {
+                    vsrWindowStartMs_.store(nowMs, std::memory_order_release);
+                    vsrWindowFrames_.store(0, std::memory_order_release);
+                }
+                const auto frames = vsrWindowFrames_.fetch_add(1,
+                    std::memory_order_acq_rel) + 1;
+                if (startMs != 0 && nowMs - startMs >= 1000) {
+                    const auto presented = static_cast<double>(frames) * 1000.0 /
+                        static_cast<double>(nowMs - startMs);
+                    if (presented < sourceHz * 0.8) {
+                        // VSR stays on. The host shows the warning next to the
+                        // original RTX VSR control; no silent downgrade.
+                        if (!videoSuperResolutionCadenceWarning_.exchange(true,
+                                std::memory_order_acq_rel)) {
+                            std::fprintf(stderr,
+                                "[vsr] cadence warning: source=%.1ffps presented=%.1ffps\n",
+                                sourceHz, presented);
+                        }
+                    } else if (videoSuperResolutionCadenceWarning_.exchange(false,
+                                   std::memory_order_acq_rel)) {
+                        std::fprintf(stderr,
+                            "[vsr] cadence warning cleared: source=%.1ffps presented=%.1ffps\n",
+                            sourceHz, presented);
+                    }
+                    vsrWindowStartMs_.store(0, std::memory_order_release);
+                    vsrWindowFrames_.store(0, std::memory_order_release);
+                }
+            } else {
+                videoSuperResolutionCadenceWarning_.store(false, std::memory_order_release);
+            }
+        } else {
+            vsrWindowStartMs_.store(0, std::memory_order_release);
+            vsrWindowFrames_.store(0, std::memory_order_release);
+        }
         actualVideoScalingMode_.store(
             videoSuperResolutionActive_.load(std::memory_order_acquire) ||
             videoTrueHdrActive_.load(std::memory_order_acquire)
@@ -4835,6 +5103,30 @@ FFFResult PlayerVideoRenderer::SubmitD3D12Frame(const bool compositesTimedText,
         actualVideoScalingMode_.store(FFF3FPVideoScalingMode::Shader);
     }
     PublishVideoRenderDiagnostics();
+    static const bool submitTrace = [] {
+        char value[8]{};
+        const auto length = GetEnvironmentVariableA("FFF3FP_PERF_TRACE", value, 8);
+        return length > 0 && length < 8 && value[0] == '1';
+    }();
+    if (submitTrace && video) {
+        static std::uint64_t submitFrames = 0;
+        static auto submitStart = std::chrono::steady_clock::now();
+        ++submitFrames;
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - submitStart).count();
+        if (elapsed >= 1000) {
+            const auto bridge = d3d12_->NvidiaStatus();
+            std::fprintf(stderr,
+                "[perf] submit=%.1ffps hdr=%d vsr=%d stage=%s out=%ux%u\n",
+                static_cast<double>(submitFrames) * 1000.0 / static_cast<double>(elapsed),
+                bridge.hdrActive ? 1 : 0, bridge.vsrActive ? 1 : 0,
+                bridge.lastStage != nullptr ? bridge.lastStage : "?",
+                bridge.outputWidth, bridge.outputHeight);
+            submitFrames = 0;
+            submitStart = now;
+        }
+    }
     return FFFResult::Success;
 }
 
@@ -5519,6 +5811,9 @@ void PlayerVideoRenderer::ReleaseSuperResolutionResources() noexcept {
     videoSuperResolutionReason_.store(FFF3FPVideoSuperResolutionReason::NotRequested,
         std::memory_order_release);
     videoSuperResolutionActive_.store(false, std::memory_order_release);
+    videoSuperResolutionCadenceWarning_.store(false, std::memory_order_release);
+    vsrWindowStartMs_.store(0, std::memory_order_release);
+    vsrWindowFrames_.store(0, std::memory_order_release);
 }
 
 void PlayerVideoRenderer::ReleaseTrueHdrResources() noexcept {
@@ -5567,6 +5862,9 @@ void PlayerVideoRenderer::ReleaseTrueHdrResources() noexcept {
     videoTrueHdrReason_.store(FFF3FPVideoAutoHdrReason::NotRequested,
         std::memory_order_release);
     videoTrueHdrActive_.store(false, std::memory_order_release);
+    videoAutoHdrCadenceWarning_.store(false, std::memory_order_release);
+    autoHdrWindowStartMs_.store(0, std::memory_order_release);
+    autoHdrWindowFrames_.store(0, std::memory_order_release);
 }
 
 // A video processor always consumes the decoded planes in their native
@@ -11522,6 +11820,11 @@ FFFResult PlayerVideoRenderer::SetVideoSuperResolution(
             comparisonModeActive_.load(std::memory_order_acquire))
             return FFFResult::InvalidState;
         requestedVideoSuperResolution_.store(mode, std::memory_order_release);
+        // A fresh request re-arms the cadence warning. The warning never turns
+        // VSR off; it only tells the host to prompt on the original control.
+        videoSuperResolutionCadenceWarning_.store(false, std::memory_order_release);
+        vsrWindowStartMs_.store(0, std::memory_order_release);
+        vsrWindowFrames_.store(0, std::memory_order_release);
         if (clearRejection)
             videoSuperResolutionRejected_.store(false, std::memory_order_release);
         if (mode == FFF3FPVideoSuperResolution::Off) {
@@ -11591,6 +11894,11 @@ FFFResult PlayerVideoRenderer::SetVideoAutoHdr(
                 std::memory_order_release);
         }
         requestedVideoAutoHdr_.store(mode, std::memory_order_release);
+        // A fresh request (Auto or Off) clears the stale cadence warning. The
+        // warning never disables AutoHDR by itself.
+        videoAutoHdrCadenceWarning_.store(false, std::memory_order_release);
+        autoHdrWindowStartMs_.store(0, std::memory_order_release);
+        autoHdrWindowFrames_.store(0, std::memory_order_release);
         if (mode == FFF3FPVideoAutoHdr::Off) {
             videoTrueHdrReason_.store(FFF3FPVideoAutoHdrReason::NotRequested,
                 std::memory_order_release);

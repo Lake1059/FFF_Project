@@ -18,6 +18,20 @@ Public Class Form设置_视频超分辨率
             MB_自动HDR调整与读数.Enabled = MCK_启用视频自动HDR.Enabled
             MCK_启用RTX视频超分辨率.Checked = 主窗体 IsNot Nothing AndAlso 主窗体.视频超分辨率已启用()
             MCK_启用视频自动HDR.Checked = 主窗体 IsNot Nothing AndAlso 主窗体.视频自动HDR已启用()
+            ' 帧率不足时只提示，不替用户关闭：提示直接写在原来的超分 / 自动 HDR
+            ' 控件下方，和开关在同一个位置，用户自己决定是否关掉。
+            HCL_超分使用条件.Text = "超分辨率是否生效取决于源视频尺寸、像素格式和驱动支持。"
+            HCL_自动HDR使用条件.Text = "自动 HDR 适用于 SDR 视频，需要 10 位 HDR 输出。"
+            If 主窗体 IsNot Nothing Then
+                Dim 超分读数 = 主窗体.读取视频超分辨率状态()
+                If 超分读数 IsNot Nothing AndAlso 超分读数.Contains("帧率明显低于片源") Then
+                    HCL_超分使用条件.Text &= " <span style=""color:#FFB74D"">当前帧率不足，建议关闭超分。</span>"
+                End If
+                Dim HDR读数 = 主窗体.读取视频自动HDR状态()
+                If HDR读数 IsNot Nothing AndAlso HDR读数.Contains("帧率明显低于片源") Then
+                    HCL_自动HDR使用条件.Text &= " <span style=""color:#FFB74D"">当前帧率不足，建议关闭自动 HDR。</span>"
+                End If
+            End If
         Finally
             正在初始化 = False
         End Try

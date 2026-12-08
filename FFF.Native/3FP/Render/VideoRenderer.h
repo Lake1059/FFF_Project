@@ -894,6 +894,16 @@ private:
     std::atomic<std::uint64_t> publishedUploadHeapBytes_{0};
     std::atomic<std::uint64_t> publishedReadbackHeapBytes_{0};
     std::atomic<std::uint64_t> publishedScaleBudgetSkips_{0};
+    std::atomic<std::uint64_t> publishedBridgeFrames_{0};
+    std::atomic<std::uint64_t> publishedBridgeSourceWaits_{0};
+    std::atomic<std::uint64_t> publishedBridgeConsumedWaits_{0};
+    std::atomic<std::uint64_t> publishedBridgeRingWaits_{0};
+    std::atomic<std::uint64_t> publishedBridgeProcess100ns_{0};
+    std::atomic<std::uint64_t> publishedBridgeSourceWait100ns_{0};
+    std::atomic<std::uint64_t> publishedBridgeConsumedWait100ns_{0};
+    std::atomic<std::uint64_t> publishedBridgeBltCall100ns_{0};
+    std::atomic<std::uint64_t> publishedBridgeReadySignal100ns_{0};
+    std::atomic<std::uint64_t> publishedBridgeFlush100ns_{0};
     // Device-locked throttle for the stats copy above; 0 means publish on the
     // next call. Kept out of the atomics because it is only touched by callers
     // that already hold deviceMutex_.
@@ -1330,6 +1340,17 @@ private:
     // TrueHDR automatically; with it, Off really means off and the HDR chain
     // is used only as a presentation container.
     std::atomic<bool> videoAutoHdrExplicitOff_{ false };
+    // User-visible cadence warning: AutoHDR stays active, but the renderer
+    // observed that it cannot hold the source rate. The host should prompt the
+    // user on the original NV HDR control instead of silently disabling it.
+    std::atomic<bool> videoAutoHdrCadenceWarning_{ false };
+    std::atomic<std::int64_t> autoHdrWindowStartMs_{ 0 };
+    std::atomic<std::uint32_t> autoHdrWindowFrames_{ 0 };
+    // Same signal for VSR: it stays active and the user decides whether to
+    // trade frame rate for the enhancement. Cleared by a fresh Auto request.
+    std::atomic<bool> videoSuperResolutionCadenceWarning_{ false };
+    std::atomic<std::int64_t> vsrWindowStartMs_{ 0 };
+    std::atomic<std::uint32_t> vsrWindowFrames_{ 0 };
     std::atomic<bool> comparisonModeActive_{ false };
     // Driver capability answer for the current Auto request, probed once per
     // request (the probe needs a live video processor, so it runs on the
