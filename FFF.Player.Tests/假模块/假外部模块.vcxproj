@@ -35,7 +35,7 @@
   <PropertyGroup>
     <OutDir>$(ProjectDir)bin\$(Configuration)\</OutDir>
     <IntDir>$(ProjectDir)obj\$(Configuration)\</IntDir>
-    <TargetName>FFF.HDRdp.Test</TargetName>
+    <TargetName>FFF.FakeModule.Test</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>

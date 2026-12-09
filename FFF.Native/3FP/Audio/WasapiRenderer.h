@@ -153,15 +153,20 @@ public:
     void SetVolume(float volume, bool muted) noexcept;
     void SetLoudness(bool enabled, int targetLufs, int rangeLu) noexcept;
     void SetMonoAudio(bool enabled) noexcept;
-    // A-02: external hard upper bound on resident decoded-PCM bytes.
-    // hardCapBytes == 0 disables the cap and restores the previous unbounded
-    // queue; targetBytes is advisory only (logging/self-check) and never alters
-    // the existing 60->240 ms water-level logic. Called on the session worker.
-    // Setting the cap also rescales the reusable-buffer pool (A-06) under the
-    // queue lock.
-    void SetPcmBudgetBytes(std::uint64_t hardCapBytes, std::uint64_t targetBytes) noexcept;
+    // A-02: dynamic pool ceiling for resident decoded-PCM bytes. Unlike the old
+    // hard cap, exceeding the ceiling never rejects a decoded frame: the pool
+    // compacts the oldest queued PCM into logical silence (timeline preserved) and
+    // keeps accepting. poolLimitBytes == 0 disables the ceiling and restores the
+    // historical unbounded queue; targetBytes is the adaptive drain watermark the
+    // pool compacts back to after crossing the ceiling. Called on the session worker.
+    void SetPcmBudgetBytes(std::uint64_t poolLimitBytes, std::uint64_t targetBytes) noexcept;
+    // Legacy aliases kept for existing callers/probes. `PcmHardCapBytes` now
+    // reports the dynamic pool ceiling, and `PcmCapRejectedFrames` reports frames
+    // compacted by the pool (never enqueue rejections).
     std::uint64_t PcmHardCapBytes() const noexcept;
     std::uint64_t PcmCapRejectedFrames() const noexcept;
+    std::uint64_t PcmPoolCompactedFrames() const noexcept;
+    std::size_t ResidentPcmBytes() const noexcept;
     // 0 = automatic (2-channel endpoint => binaural default; multichannel =>
     // matrix fold-down), 1 = force binaural, 2 = force stereo.
     // Read per bed frame, so a change lands on the next frame boundary without
@@ -179,6 +184,12 @@ public:
     // Raw EndpointFormFactor read when this instance opened its device.
     std::uint32_t EndpointFormFactor() const noexcept;
     std::int64_t Position100ns() const noexcept;
+    /// True once the endpoint has started and the media clock is advancing. A
+    /// session must not treat Position100ns() as the clock before this, or an
+    /// endpoint that is slow to open freezes video at the resume position.
+    bool ClockRunning() const noexcept {
+        return clockRunning_.load(std::memory_order_acquire);
+    }
     std::int64_t TimelineLimit100ns() const noexcept;
     std::int64_t Buffered100ns() const noexcept;
     std::uint64_t UnderrunCount() const noexcept;
@@ -294,10 +305,15 @@ private:
     void RequestRestart(std::string message) noexcept;
     void CloseEvents() noexcept;
     void SetError(std::string message) noexcept;
-    // Current resident PCM bytes (queuedBytes_). Used by the Enqueue hard-cap
-    // test and by external observation; caller must hold mutex_ for a precise
-    // value.
+    // Current logical queued bytes (PCM + logical silence), used for buffering
+    // duration and external observation. This is NOT the pool's resident-memory
+    // gauge: long edit gaps are represented as silence and allocate no PCM.
+    // Caller must hold mutex_ for a precise value.
     std::size_t QueuedPcmBytes() const noexcept;
+    // Convert the oldest queued PCM to logical silence until residentBytes_ is at
+    // or below the dynamic pool ceiling. Caller must hold mutex_. Never rejects
+    // or drops timeline duration; only the audio content becomes silence.
+    void CompactPoolLocked() noexcept;
 
     std::wstring endpointId_;
     bool exclusive_;
@@ -317,14 +333,20 @@ private:
     // as logical silence instead of allocating several seconds of zero-filled PCM.
     std::deque<AudioChunk> queue_;
     std::deque<std::vector<std::uint8_t>> reusableBuffers_;
+    // Logical timeline bytes (PCM + silence); drives Buffered100ns and the
+    // water-level policy.
     std::size_t queuedBytes_;
-    // A-02 injected hard cap and the rejected-block counter. pcmHardCapBytes_ is
+    // Actual resident decoded-PCM bytes, excluding logical silence. This is the
+    // only gauge the dynamic pool may compact against, so a multi-second TrueHD
+    // timestamp gap can never masquerade as allocated memory.
+    std::size_t residentBytes_;
+    // Dynamic pool ceiling and the adaptive target watermark. The ceiling is
     // atomic because PcmHardCapBytes() may be read on any thread; Enqueue reads
-    // it under mutex_. pcmTargetBytes_ is advisory (logging) and changes no
-    // scheduling logic.
-    std::atomic<std::uint64_t> pcmHardCapBytes_{0};
+    // it under mutex_. pcmTargetBytes_ is the high-load drain watermark: crossing
+    // the ceiling compacts back to it, so the pool is not pinned at the ceiling.
+    std::atomic<std::uint64_t> pcmPoolLimitBytes_{0};
     std::uint64_t pcmTargetBytes_ = 0;
-    std::atomic<std::uint64_t> pcmCapRejectedFrames_{0};
+    std::atomic<std::uint64_t> pcmPoolCompactedFrames_{0};
     // A-06 reuse-pool targets, rescaled by SetPcmBudgetBytes_. Defaults reproduce
     // the historical 8 x 1 MiB pool. The pool itself is never evicted here: a
     // lower target only stops storing future returns past the cap, so buffers

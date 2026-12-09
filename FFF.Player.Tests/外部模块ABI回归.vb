@@ -32,9 +32,8 @@ Friend Module 外部模块ABI回归
         检查整数("audio render 56 B", Marshal.SizeOf(Of 音频渲染能力表)(), 56)
         检查整数("audio passthrough 48 B", Marshal.SizeOf(Of 音频直通能力表)(), 48)
         检查整数("injection status 184 B", Marshal.SizeOf(Of 注入状态)(), 184)
-        ' 影子镜像：注入状态 镜像模块 legacy FFFInjectionStatus（184 B，无 version 字段）。
-        ' 宿主现行路径不经它跨边界（读取注入状态 先读 192 B hub 状态再逐字段翻译），
-        ' 但字段排布与 C 侧 FFFColorTransformApi.h:384 逐字对齐，留 pin 防止后续漂移。
+        ' 影子镜像：注入状态为宿主内部诊断布局，不跨模块边界保留指针；下方 offset
+        ' 仅用于锁住当前托管镜像，防止后续结构漂移。
         检查整数("injection.contentText offset", CInt(Marshal.OffsetOf(Of 注入状态)(NameOf(注入状态.内容文本字节))), 52)
         检查整数("injection.compositionText offset", CInt(Marshal.OffsetOf(Of 注入状态)(NameOf(注入状态.合成文本字节))), 116)
         检查整数("auxiliary composition 32 B", Marshal.SizeOf(Of 原生辅层合成)(), 32)
@@ -63,7 +62,7 @@ Friend Module 外部模块ABI回归
         ' size 对齐：
         检查整数("config 112 B", Marshal.SizeOf(Of 原生播放器配置)(), 112)
         检查整数("pacing 80 B", Marshal.SizeOf(Of 原生呈现节律状态)(), 80)
-        检查整数("snapshot 608 B", Marshal.SizeOf(Of 原生播放器快照)(), 608)
+        检查整数("snapshot 616 B", Marshal.SizeOf(Of 原生播放器快照)(), 616)
         检查整数("imageInfo 64 B", Marshal.SizeOf(Of 原生图片信息)(), 64)
         检查整数("pixelProbe 48 B", Marshal.SizeOf(Of 原生视频像素探针)(), 48)
         检查整数("audioPeak 80 B", Marshal.SizeOf(Of 原生音频峰值)(), 80)
@@ -99,6 +98,8 @@ Friend Module 外部模块ABI回归
         检查整数("snap.uploadPath offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.上传路径))), 456)
         检查整数("snap.playbackRate offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.播放速度))), 576)
         检查整数("snap.ptActive offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.音频直通已接管))), 592)
+        检查整数("snap.decodeSkipRung offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧档位))), 604)
+        检查整数("snap.decodeSkipReason offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧原因))), 608)
 
         ' imageInfo：
         检查整数("imgInfo.frameCount offset", CInt(Marshal.OffsetOf(Of 原生图片信息)(NameOf(原生图片信息.帧数))), 8)
@@ -231,12 +232,12 @@ Friend Module 外部模块ABI回归
 
     Private Function 假模块目录() As String
         Dim 目录 = IO.Path.Combine(IO.Path.GetTempPath(), "FFF3FP-FakeModule")
-        Dim 模块 = IO.Path.Combine(目录, "FFF.HDRdp.Test.dll")
+        Dim 模块 = IO.Path.Combine(目录, "FFF.FakeModule.Test.dll")
         If IO.File.Exists(模块) Then Return 目录
         Return Nothing
     End Function
 
-    Private Sub 设假模块环境(分支 As Integer, Optional 文件名 As String = "FFF.HDRdp.Test.dll")
+    Private Sub 设假模块环境(分支 As Integer, Optional 文件名 As String = "FFF.FakeModule.Test.dll")
         原分支 = Environment.GetEnvironmentVariable("FFF_TEST_MODULE_BRANCH")
         原文件名 = Environment.GetEnvironmentVariable(外部模块接口.模块文件名环境变量)
         Environment.SetEnvironmentVariable("FFF_TEST_MODULE_BRANCH", 分支.ToString())
@@ -249,7 +250,7 @@ Friend Module 外部模块ABI回归
     End Sub
 
     Private Function 装载假模块(分支 As Integer, ByRef 原因 As String,
-                                Optional 文件名 As String = "FFF.HDRdp.Test.dll") As 外部模块实例
+                                Optional 文件名 As String = "FFF.FakeModule.Test.dll") As 外部模块实例
         设假模块环境(分支, 文件名)
         Try
             Return 外部模块接口.尝试装载(原因, 假模块目录())
@@ -291,7 +292,7 @@ Friend Module 外部模块ABI回归
         Dim 旧分支 = Environment.GetEnvironmentVariable("FFF_TEST_MODULE_BRANCH")
         Try
             Environment.SetEnvironmentVariable(外部模块接口.模块目录环境变量, 目录)
-            Environment.SetEnvironmentVariable(外部模块接口.模块文件名环境变量, "FFF.HDRdp.Test.dll")
+            Environment.SetEnvironmentVariable(外部模块接口.模块文件名环境变量, "FFF.FakeModule.Test.dll")
             Environment.SetEnvironmentVariable("FFF_TEST_MODULE_BRANCH", "9")
             原因 = Nothing
             检查文本("未落盘解锁：初始锁定", 外部模块接口.探测(原因).ToString(), 外部模块接口.模块在场形态.已锁定.ToString())
@@ -364,7 +365,7 @@ Friend Module 外部模块ABI回归
         Dim 原目录 = Environment.GetEnvironmentVariable(外部模块接口.模块目录环境变量)
         Dim 原名 = Environment.GetEnvironmentVariable(外部模块接口.模块文件名环境变量)
         Dim 原值 = Environment.GetEnvironmentVariable("FFF_TEST_MODULE_BRANCH")
-        IO.File.Copy(IO.Path.Combine(假目录, "FFF.HDRdp.Test.dll"), 目标)
+        IO.File.Copy(IO.Path.Combine(假目录, "FFF.FakeModule.Test.dll"), 目标)
         Try
             Environment.SetEnvironmentVariable("FFF_TEST_MODULE_BRANCH", "7")
             Environment.SetEnvironmentVariable(外部模块接口.模块目录环境变量, Nothing)

@@ -39,7 +39,8 @@ enum class FFF3FPHdrFormat : std::uint32_t {
     Hdr10 = 1,
     Hdr10Plus = 2,
     Hlg = 3,
-    HDRdp = 4,
+    // Reserved legacy ABI slot. Never produced; do not assign a format meaning.
+    ReservedHdrFormat4 = 4,
     HdrVivid = 5,
 };
 
@@ -47,7 +48,8 @@ enum class FFF3FPHdrCompatibility : std::uint32_t {
     None = 0,
     Hdr10 = 1u << 0,
     Hlg = 1u << 1,
-    HDRdp = 1u << 2,
+    // Reserved legacy ABI slot. Never produced; do not assign a format meaning.
+    ReservedHdrCompatibility4 = 1u << 2,
     HdrVivid = 1u << 3,
 };
 
@@ -56,19 +58,21 @@ enum class FFF3FPHdrProcessingPath : std::uint32_t {
     StaticHdr10 = 1,
     Hdr10PlusDynamic = 2,
     HlgDisplayMapped = 3,
-    HDRdpHdr10Fallback = 4,
-    HDRdpLayerFallback = 5,
+    // Reserved legacy ABI slots. Never produced.
+    ReservedHdrPath4 = 4,
+    ReservedHdrPath5 = 5,
     HdrVividDynamic = 6,
     ExternalDynamic = 7,
 };
 
-// DEPRECATED ABI (values retained, never produced): the external enhancement layer
-// is no longer decoded or reported by the player. Kept so snapshot and probe
+// Reserved legacy ABI (values retained, never produced): the player does not
+// report a legacy enhancement-layer classification. The generic auxiliary
+// composition path is separate from this enum. Kept so snapshot and probe
 // layouts stay byte-identical for hosts built against earlier headers.
-enum class FFF3FPHDRdpEnhancementLayer : std::uint32_t {
+enum class FFF3FPReservedEnhancementLayer : std::uint32_t {
     None = 0,
-    ResidualFree = 1,
-    ResidualFull = 2,
+    Reserved1 = 1,
+    Reserved2 = 2,
     Unknown = 3,
 };
 
@@ -274,13 +278,13 @@ struct FFF3FPSnapshot {
     FFF3FPHdrFormat hdrFormat;
     std::uint32_t compatibleHdrFormats;
     FFF3FPHdrProcessingPath hdrProcessingPath;
-    // DEPRECATED ABI (slots retained, always zero): the stream is no longer
+    // Reserved legacy ABI slots (always zero / None): the stream is no longer
     // classified as carrying external metadata; its base layer is plain HDR10.
-    std::uint32_t hdrDpProfile;
-    std::uint32_t hdrDpLevel;
-    std::uint32_t hasHdrDpMetadata;
-    std::uint32_t hasHDRdpEnhancementLayer;
-    FFF3FPHDRdpEnhancementLayer hdrDpEnhancementLayer;
+    std::uint32_t reservedHdrProfile;
+    std::uint32_t reservedHdrLevel;
+    std::uint32_t hasReservedHdrMetadata;
+    std::uint32_t hasReservedEnhancementLayer;
+    FFF3FPReservedEnhancementLayer reservedEnhancementLayer;
     std::uint32_t dynamicHdrMetadataActive;
     std::uint32_t hdrFallbackActive;
     std::uint32_t displayMinLuminanceMilliNits;
@@ -479,6 +483,22 @@ struct FFF3FPSnapshot {
     std::uint32_t audioPassthroughActive;
     std::uint32_t audioPassthroughMode;
     std::int32_t audioPassthroughCodec;
+    // Active decode-skip state, mirrored from the effective AVCodecContext. This is
+    // the answer to "is the player deliberately skipping decodable pictures right
+    // now?", which the decoded/presented/dropped counters cannot express: pictures
+    // discarded by skip_frame never reach QueueVideoFrame and therefore never enter
+    // decodedVideoFrames.
+    //   decodeSkipRung   - 0 = decode all (AVDISCARD_DEFAULT)
+    //                      1 = decode non-reference frames only (AVDISCARD_NONREF)
+    //                      2 = decode keyframes only (AVDISCARD_NONKEY)
+    //   decodeSkipReason - bit 0 = confirmed decode bottleneck,
+    //                      bit 1 = confirmed presentation bottleneck,
+    //                      0 while no skip is active. A pause/seek temporarily applies
+    //                      DEFAULT, so the rung reads 0 even though the remembered
+    //                      policy survives for the resume tick.
+    // Appended at the end for the offset reason above.
+    std::uint32_t decodeSkipRung;
+    std::uint32_t decodeSkipReason;
 };
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
@@ -486,7 +506,7 @@ struct FFF3FPSnapshot {
 // shifting a host's view of the struct at runtime.
 // Values below were measured by compiling a probe against this header (cl /std:c++20,
 // offsetof/sizeof printed) -- not derived from a field table.
-static_assert(sizeof(FFF3FPSnapshot) == 608,
+static_assert(sizeof(FFF3FPSnapshot) == 616,
     "FFF3FPSnapshot size changed: hosts and probes read it by fixed offset");
 static_assert(offsetof(FFF3FPSnapshot, externalAudioOffset100ns) == 88, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, iamfActive) == 364, "offset pin");
@@ -520,6 +540,10 @@ static_assert(offsetof(FFF3FPSnapshot, audioFailures) == 584, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, audioPassthroughActive) == 592, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, audioPassthroughMode) == 596, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, audioPassthroughCodec) == 600, "offset pin");
+// Decode-skip tail (2026-12-08): the first field reuses the 4-byte alignment padding
+// left after audioPassthroughCodec, so 608 -> 616 rather than 608 -> 620.
+static_assert(offsetof(FFF3FPSnapshot, decodeSkipRung) == 604, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, decodeSkipReason) == 608, "offset pin");
 
 
 struct FFF3FPAudioPeakLevels {
@@ -763,20 +787,19 @@ struct FFF3FPColorTransform {
 };
 
 // Deterministic ABI-v1 probe for HDR classification and luminance policy.
-// The hdrDp* inputs below are DEPRECATED ABI (slots retained): they are
-// validated but no longer influence the result -- a stream carrying external
-// classified through its transfer characteristic alone. HdrDp residual:
-// 0=unknown/not present, 1=dual layer without residual, 2=dual layer with residual.
+// The reservedHdr* inputs below are legacy ABI slots retained for layout:
+// they are validated but ignored. A source carrying external metadata is
+// classified through its transfer characteristic alone.
 struct FFF3FPHdrProcessingProbe {
     std::uint32_t size;
     std::uint32_t version;
     FFF3FPColorTransfer transfer;
-    std::uint32_t hdrDpProfile;
-    std::uint32_t hdrDpLevel;
-    std::uint32_t hdrDpCompatibilityId;
-    std::uint32_t hdrDpMetadata;
-    std::uint32_t hdrDpEnhancementLayer;
-    std::uint32_t hdrDpResidual;
+    std::uint32_t reservedHdrProfile;
+    std::uint32_t reservedHdrLevel;
+    std::uint32_t reservedHdrCompatibilityId;
+    std::uint32_t reservedHdrMetadata;
+    std::uint32_t reservedHdrEnhancementLayer;
+    std::uint32_t reservedHdrResidual;
     std::uint32_t hdr10PlusMetadata;
     std::uint32_t hdrVividMetadata;
     float displayPeakNits;
@@ -785,7 +808,7 @@ struct FFF3FPHdrProcessingProbe {
     FFF3FPHdrFormat outputFormat;
     std::uint32_t outputCompatibility;
     FFF3FPHdrProcessingPath outputProcessingPath;
-    FFF3FPHDRdpEnhancementLayer outputEnhancementLayer;  // deprecated: always None
+    FFF3FPReservedEnhancementLayer outputEnhancementLayer;  // reserved: always None
     std::uint32_t outputDynamicMetadata;
     std::uint32_t outputFallback;
     std::uint32_t outputTargetPeakNits;
@@ -840,6 +863,14 @@ enum class FFF3FPVideoSuperResolutionReason : std::uint32_t {
     // an older host reports it as an unknown value.
     YieldedToAutoHdr = 7,
     UnsupportedRenderBackend = 8,
+    // The source runs above 60 fps and VSR could not keep up with its cadence.
+    // Retained for compatibility; current builds keep VSR active and report
+    // CadenceWarning instead.
+    SkippedHighFrameRate = 9,
+    // VSR is still active, but the measured presentation cadence is far below
+    // the source. The host must show this on the original RTX VSR control and
+    // let the user decide whether to turn VSR off. Never an automatic off.
+    CadenceWarning = 10,
 };
 
 struct FFF3FPVideoSuperResolutionStatus {
@@ -886,17 +917,25 @@ struct FFF3FPVideoSuperResolutionStatus {
 //     (R10G10B10A2_UNORM, HDR10). mpv 0.41.0 shipped the trap: it enabled the
 //     extension but never retagged, and the frames came out identical
 //     (byte-identical screenshots). The renderer therefore only engages this
-//     path when it already presents the scRGB/10-bit HDR output contract, and
-//     feeds the PQ surface into the normal HDR colour pipeline.
+//     path when it already presents an HDR output chain (MapToHdr + an HDR-capable
+//     display), and feeds the PQ surface into the normal HDR colour pipeline.
+//     Since TrueHDR's input is SDR, an 8-bit SDR source is promoted onto that
+//     scRGB chain when TrueHDR is active; without it the source keeps the classic
+//     SDR path.
 //
-// Like VSR: a switch, NOT a default; Off keeps the renderer byte-identical to
-// the pre-enhancement behaviour, and the renderer refuses to enable it while a
-// comparison-style mode is active.
+// Unlike VSR, MapToHdr itself is the switch: a session that requests MapToHdr
+// also requests TrueHDR automatically, so enabling HDR output does not require
+// a second call. A host that wants an HDR presentation container without
+// NVIDIA's SDR->HDR conversion can explicitly call SetVideoAutoHdr(Off) while
+// MapToHdr is active; that Off is honoured as an opt-out. Off sent before
+// MapToHdr is merely the default and does not veto the automatic request.
 enum class FFF3FPVideoAutoHdr : std::uint32_t {
-    // Default. SDR frames take the classic path exactly as before.
+    // Classic path. In MapToHdr sessions this also means an explicit opt-out;
+    // in SDR sessions it is the default.
     Off = 0,
     // Attempt the driver's SDR->HDR conversion whenever the source and the
-    // output path satisfy the conditions above.
+    // output path satisfy the conditions above. MapToHdr implies Auto unless
+    // the host explicitly opted out with Off.
     Auto = 1,
 };
 
@@ -913,11 +952,22 @@ enum class FFF3FPVideoAutoHdrReason : std::uint32_t {
     UnsupportedSourceFormat = 6,
     DriverRejected = 7,
     UnsupportedRenderBackend = 8,
+    // Runtime/quality policy skipped AutoHDR to protect the source cadence.
+    // Retained for compatibility; current builds no longer skip AutoHDR and
+    // report CadenceWarning instead.
+    SkippedHighFrameRate = 9,
+    // AutoHDR is still active, but the measured presentation cadence is far
+    // below the source. The host must show this on the original NV HDR control
+    // and let the user decide whether to turn AutoHDR off. Not an error state
+    // and never a reason to disable the feature automatically.
+    CadenceWarning = 10,
 };
 
 struct FFF3FPVideoAutoHdrStatus {
     std::uint32_t size;
     std::uint32_t version; // == 20
+    // Effective request, not merely the last SetVideoAutoHdr argument:
+    // MapToHdr reports Auto unless the host explicitly opted out with Off.
     FFF3FPVideoAutoHdr requested;
     // The adapter backing the renderer's D3D11 device is NVIDIA.
     std::uint32_t nvidiaAdapter;
@@ -936,6 +986,43 @@ struct FFF3FPVideoAutoHdrStatus {
     std::uint32_t sourceHeight;
     std::uint32_t outputWidth;
     std::uint32_t outputHeight;
+};
+
+// Additive OpenEx options. Existing FFF3FP_Open / FFF3FP_OpenNetwork keep
+// their contracts; a host resolves this export dynamically. Flags (the mode and
+// reconnect defaults below apply whether or not `options` is null):
+//   1 = allow network/UNC/HTTP input. Explicit opt-in: a non-null options block
+//       without this bit refuses network paths; a null options block keeps the
+//       legacy FFF3FP_Open/FFF3FP_OpenNetwork behavior (network allowed).
+//   2 = correctness-first mode. This IS the default; the bit is kept as a
+//       harmless explicit alias and never opts into realtime-first.
+//   4 = allow reconnect/retry. This IS the default; DisableReconnect opts out.
+//   8 = allow degradation when the source cannot keep up
+//  16 = allow RTSP UDP fallback after a TCP setup failure
+//  32 = realtime-first mode (explicit opt-in; overrides the default
+//       correctness-first policy)
+//  64 = disable reconnect/retry (overrides the default allow-reconnect)
+struct FFF3FPIoOptions {
+    std::uint32_t size;       // sizeof(FFF3FPIoOptions)
+    std::uint32_t version;    // 1
+    std::uint32_t flags;      // FFF3FPIoOptionsFlags
+    std::uint32_t readIdleTimeoutMs; // 0 = derive from measured RTT
+    std::uint32_t openDeadlineMs;
+    std::uint32_t seekDeadlineMs;
+    std::uint64_t maxBytesInFlight;
+};
+
+enum FFF3FPIoOptionsFlags : std::uint32_t {
+    FFF3FPIoAllowNetwork = 1u << 0,
+    FFF3FPIoCorrectnessFirst = 1u << 1,
+    FFF3FPIoAllowReconnect = 1u << 2,
+    FFF3FPIoAllowDegrade = 1u << 3,
+    FFF3FPIoAllowRtspUdpFallback = 1u << 4,
+    // Explicit opt-in to realtime-first scheduling. Unset keeps the default
+    // correctness-first policy.
+    FFF3FPIoRealtime = 1u << 5,
+    // Explicit opt-out of reconnect/retry. Unset keeps the default reconnect-on.
+    FFF3FPIoDisableReconnect = 1u << 6,
 };
 
 #ifdef FFFNATIVE_EXPORTS
@@ -962,6 +1049,13 @@ FFF3FP_API FFFResult FFF3FP_Open(FFF3FPHandle player, const char* localPathUtf8)
 // paths) while keeping device, pipe, extended and scheme URLs rejected.
 // FFF3FP_Open keeps its original local-only contract.
 FFF3FP_API FFFResult FFF3FP_OpenNetwork(FFF3FPHandle player, const char* networkPathUtf8) noexcept;
+// Additive I/O 2.0 entry. Accepts local, UNC and HTTP/HTTPS paths according to
+// the flags. A null `options` block keeps the legacy FFF3FP_Open /
+// FFF3FP_OpenNetwork behavior: network allowed, kernel-default I/O policy
+// (correctness-first, reconnect-on). The struct is size/version checked, so an
+// older host cannot pass a shorter layout by accident.
+FFF3FP_API FFFResult FFF3FP_OpenEx(FFF3FPHandle player, const char* pathUtf8,
+    const FFF3FPIoOptions* options) noexcept;
 // Configure before Open. Appended export: existing ABI layouts stay unchanged.
 // Profiles: 0 balanced, 1 more, 2 stress. Decode and render adapters are independent.
 FFF3FP_API FFFResult FFF3FP_ConfigurePlaybackPerformance(FFF3FPHandle player,
@@ -1005,24 +1099,43 @@ FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mo
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;
 // Present pacing (VRR / G-SYNC / FreeSync low-latency path):
-// enableTearing = 1 requests Present(0, DXGI_PRESENT_ALLOW_TEARING) so a VRR display
-// can scan out on its own schedule; 0 keeps the default vsync-locked Present(1, 0).
-// The request alone does not change the present mode: the off-vblank flip is only
-// ever issued while the adaptive pacer is holding a pace floor -- that is, the
-// cadence has deliberately slowed because the pipeline is behind the media clock --
-// so healthy playback stays vsync-locked for every host regardless of this request.
+// enableTearing = 1 requests Present(0, DXGI_PRESENT_ALLOW_TEARING) for the
+// adaptive-pacer path; 0 keeps that path vsync-locked. The request alone does
+// not change steady-state present mode: off-vblank is issued on this path only
+// while the adaptive pacer is holding a pace floor -- that is, the cadence has
+// deliberately slowed because the pipeline is behind the media clock -- so
+// healthy playback stays vsync-locked for every host regardless of this request.
+// Two latency-relief paths intentionally bypass the pace-floor gate while the
+// chain carries ALLOW_TEARING: the system window-move loop and a short
+// still-image zoom/pan gesture window (250 ms after the last Redraw). Both are
+// bounded, interactive paths, not steady playback. If the chain was created
+// without the ALLOW_TEARING flag, every one of these paths stays on Present(1,0);
+// the renderer never issues Present(0,0) on a non-tearing chain.
 // Swap chains are created with the ALLOW_TEARING capability flag whenever the OS
-// reports support, so a later request does not require chain recreation. The request
-// is remembered across device/chain re-creation, and where the chain was created
-// without the ALLOW_TEARING flag (the OS reports no support) the renderer simply
-// keeps the vsync-locked path. Only enableTearing > 1 is rejected
+// reports support, so a later request does not require chain recreation. The
+// request is remembered across device/chain re-creation, and where the chain was
+// created without the ALLOW_TEARING flag (the OS reports no support) the renderer
+// simply keeps the vsync-locked path. Only enableTearing > 1 is rejected
 // (InvalidArgument); a successful call does not by itself prove tearing will happen.
 // There is no setter for the pace floor: it is internal session state, which also
 // means this call is a preference, not a switch -- to observe what the renderer is
-// actually doing, read GetPresentPacingStatus (pacingBypass == 1 marks the flips
-// that do go out off-vblank).
+// actually doing, read GetPresentPacingStatus (pacingBypass == 1 marks flips that
+// go out off-vblank).
 FFF3FP_API FFFResult FFF3FP_SetPresentConfig(FFF3FPHandle player,
     std::uint32_t enableTearing) noexcept;
+// Explicit variable-refresh (G-SYNC / FreeSync) policy. DXGI exposes tearing
+// capability but has no reliable query for whether the attached panel is actually
+// variable-refresh, so this is deliberately an opt-in rather than detection:
+// enableVrr = 1 means the host/user has confirmed the display is in VRR mode.
+// When enabled and the chain carries ALLOW_TEARING, every video and overlay
+// flip uses SyncInterval 0 with DXGI_PRESENT_ALLOW_TEARING and the queue is
+// kept at one frame in flight. When disabled, steady playback uses Present(1,0)
+// and the buffer-safe latency. Only enableVrr > 1 is rejected (InvalidArgument).
+// On a fixed-refresh display, enabling this will tear; it is not a "try it and see"
+// switch. The setting is remembered across device/chain re-creation and can be
+// changed at runtime; the renderer applies it on the next present.
+FFF3FP_API FFFResult FFF3FP_SetVrrConfig(FFF3FPHandle player,
+    std::uint32_t enableVrr) noexcept;
 // The window's flip-rate bound is automatic and not configurable:
 //     bound = min(display refresh rate, video frame rate)
 // Expressed as a period that is the longer of the two, so 60 fps content on a 144 Hz panel
@@ -1057,9 +1170,11 @@ struct FFF3FPPresentPacingStatus {
                                     // below applies
     // Why the flip-rate bound is not in charge when gridLocked is 0:
     //   0 = the bound is in charge, or there was nothing to pace against
-    //   1 = variable-refresh path active: tearing requested AND the adaptive pacer
-    //       holds a floor (the display paces itself; snapping to a fixed grid would
-    //       only add latency). A request without a floor never lands here.
+    //   1 = variable-refresh path active: either FFF3FP_SetVrrConfig(1) is in
+    //       force on a tearing-capable chain, or tearing is requested and the
+    //       adaptive pacer holds a floor (the display paces itself; snapping to
+    //       a fixed grid would only add latency). A tearing request without a
+    //       floor never lands here unless VRR was explicitly enabled.
     //   2 = no output window, or the declared panel rate could not be read
     //   3 = the native window-move loop owns the cadence for this flip
     std::uint32_t pacingBypass;
@@ -1411,7 +1526,7 @@ FFF3FP_API FFFResult FFF3FP_GetVideoRenderBackend(FFF3FPHandle player, std::uint
 // includes backend-owned resources, not the decoder pool or Direct2D internals.
 struct FFF3FPVideoRenderDiagnostics {
     std::uint32_t size;
-    std::uint32_t version; // == 20
+    std::uint32_t version; // == 21
     std::uint32_t requestedBackend;
     std::uint32_t activeBackend;
     std::int32_t backendFallbackHresult;
@@ -1426,6 +1541,20 @@ struct FFF3FPVideoRenderDiagnostics {
     std::uint64_t uploadHeapBytes;
     std::uint64_t readbackHeapBytes;
     std::uint64_t scaleBudgetSkips;
+    // NVIDIA D3D12->D3D11 bridge, split by stage. These are the P0 baseline
+    // counters: process is the wall time of one bridge frame, sourceWait is the
+    // decoder-fence wait, consumedWait is the output-ring reuse wait, bltCall is
+    // VideoProcessorBlt itself, and readySignal/flush are the hand-back costs.
+    std::uint64_t bridgeFrames;
+    std::uint64_t bridgeSourceWaits;
+    std::uint64_t bridgeConsumedWaits;
+    std::uint64_t bridgeRingWaits;
+    std::uint64_t bridgeProcess100ns;
+    std::uint64_t bridgeSourceWait100ns;
+    std::uint64_t bridgeConsumedWait100ns;
+    std::uint64_t bridgeBltCall100ns;
+    std::uint64_t bridgeReadySignal100ns;
+    std::uint64_t bridgeFlush100ns;
 };
 FFF3FP_API FFFResult FFF3FP_GetVideoRenderDiagnostics(FFF3FPHandle player,
     FFF3FPVideoRenderDiagnostics* status) noexcept;
@@ -1843,6 +1972,8 @@ FFF3FP_API FFFResult FFF3FP_GetVideoSuperResolutionStatus(FFF3FPHandle player,
 // RTX Video HDR (driver-level "auto HDR" / TrueHDR). Appended entry points
 // like the VSR pair above: additive, so PlayerApiVersion is unchanged and a
 // host that never resolves them keeps working against this DLL.
+// MapToHdr implicitly requests Auto; calling SetVideoAutoHdr(Off) while
+// MapToHdr is active opts out without tearing down the HDR output chain.
 FFF3FP_API FFFResult FFF3FP_SetVideoAutoHdr(FFF3FPHandle player,
     FFF3FPVideoAutoHdr mode) noexcept;
 FFF3FP_API FFFResult FFF3FP_GetVideoAutoHdrStatus(FFF3FPHandle player,
@@ -2079,6 +2210,35 @@ static_assert(sizeof(FFF3FPAuxiliaryComposition) == 32,
 
 FFF3FP_API FFFResult FFF3FP_SetAuxiliaryComposition(FFF3FPHandle player,
     const FFF3FPAuxiliaryComposition* composition) noexcept;
+
+// --- Auxiliary-layer metadata request ---------------------------------------
+//
+// The composition seam above arms the second video stream only when a
+// composition request carries enabled != 0. That is too late for a source
+// whose colour metadata travels ON the auxiliary layer: a reader cannot bake
+// a table before it has seen the bytes, and it cannot see the bytes before the
+// second decoder is running. This additive entry point breaks that circle
+// without teaching the kernel anything about the format.
+//
+// enabled != 0 asks the session to decode the auxiliary video stream and file
+// its frames' side data into the SAME frame side-data ring that
+// FFF3FP_CopyFrameSideDataAfter reads. Each auxiliary frame is paired with the
+// base frame whose PTS is closest (within one base-frame period), and its
+// blobs are cached under that base frame's presentation index -- the index the
+// caller already uses as its cursor. Types are plain numbers and payloads are
+// copied byte-for-byte; the kernel interprets none of them. enabled == 0
+// stops this forwarding and leaves the ring itself untouched.
+//
+// No sample composition is requested here. FFF3FP_SetAuxiliaryComposition
+// remains the only thing that combines samples, so asking for metadata never
+// changes the picture. A session that never calls this entry point keeps the
+// exact pre-existing behaviour: the second stream is never opened, no packet
+// is routed to it, and the frame ring is filled from the base layer alone.
+//
+// Resolution is dynamic, like the neighbouring additive exports: a caller
+// built against a kernel without it simply degrades to base-layer metadata.
+FFF3FP_API FFFResult FFF3FP_RequestAuxiliaryMetadata(FFF3FPHandle player,
+    std::uint32_t enabled) noexcept;
 
 // --- Audio bitstream passthrough seam (neutral kernel socket) ---------------
 //

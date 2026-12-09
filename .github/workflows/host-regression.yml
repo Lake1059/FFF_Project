@@ -1,0 +1,80 @@
+name: host-regression
+
+# 宿主侧回归：VB 控制器/适配器/设置/高级页 + D3D12 seek 压力。
+# 与 io-v2-contracts.yml 相互独立：后者只跑 I/O 2.0 契约，本文件不改动它的既有行为。
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'FFF.Player/**'
+      - 'FFF.Player.Tests/**'
+      - 'FFF.Native/3FP/**'
+      - 'FFF.Native/Shared/**'
+      - 'FFF.Native/FFF.Native.vcxproj'
+      - 'FFF.Native.Tests/**'
+      - 'tools/**'
+      - '.github/workflows/**'
+  push:
+    branches:
+      - main
+    paths:
+      - 'FFF.Player/**'
+      - 'FFF.Player.Tests/**'
+      - 'FFF.Native/3FP/**'
+      - 'FFF.Native/Shared/**'
+      - 'FFF.Native/FFF.Native.vcxproj'
+      - 'FFF.Native.Tests/**'
+      - 'tools/**'
+      - '.github/workflows/**'
+
+jobs:
+  # 宿主控制器/状态回归：需要真实 Windows 桌面、原生解码与 GUI 控件，
+  # GitHub 托管 runner 没有这些前置。默认仅在手动触发或仓库变量
+  # FFF_HOST_RUNNER=1 时，在带 native/GUI 的 self-hosted runner 上运行。
+  vb-controller-regression:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.FFF_HOST_RUNNER == '1' }}
+    runs-on: [self-hosted, windows, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout LakeUI dependency
+        uses: actions/checkout@v4
+        with:
+          repository: Lake1059/LakeUI
+          ref: refs/pull/6/head
+          path: _deps/LakeUI
+      - name: Stage LakeUI beside repository
+        shell: pwsh
+        run: Copy-Item -LiteralPath "$env:GITHUB_WORKSPACE\_deps\LakeUI" -Destination "$env:GITHUB_WORKSPACE\..\LakeUI" -Recurse -Force
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Build and run host regression suites
+        run: tools\run_regression.ps1 -SkipSeek
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-regression-vb-log
+          path: FFF.Player.Tests/bin
+          if-no-files-found: ignore
+
+  # D3D12 seek 压力：需要硬件解码与真实显卡交换链。
+  # 注意：GitHub 托管 runner 没有物理 GPU / 硬件解码，本 job 必须路由到带 GPU 的
+  # self-hosted runner（标签 windows, gpu）。默认仅在手动触发或仓库变量
+  # FFF_GPU_RUNNER=1 时运行；没有可用 self-hosted GPU runner 时不会挂起 PR 检查，
+  # 也不把不可跑的 job 伪装成必过项。
+  seek-stress-d3d12:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.FFF_GPU_RUNNER == '1' }}
+    runs-on: [self-hosted, windows, gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run D3D12 seek stress (self-hosted GPU runner required)
+        run: tools\run_regression.ps1 -SkipVb
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-regression-seek-log
+          path: FFF.Native.Tests/seek_skip_tests.log
+          if-no-files-found: ignore

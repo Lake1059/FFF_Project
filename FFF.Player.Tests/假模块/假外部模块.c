@@ -1,12 +1,7 @@
 /*
  * 测试用最小外部模块。只验证宿主侧装载/描述符/能力表/所有权行为，不实现任何
- * 色彩或音频算法。分支由环境变量 FFF_TEST_MODULE_BRANCH 选择：
- *   1 = legacy v3 8 B 空信封
- *   2 = legacy 32 B v2 表
- *   3 = legacy 8 B v2 恶意/坏版本信封
- *   4 = legacy 只有 AudioPassthrough
- *   5 = legacy 只有 AudioRender
- *   6 = legacy 缺所有可选导出（仅色彩表）
+ * 色彩或音频算法。模块名、导出名与结构均使用中性 ABI，不镜像任何第三方模块。
+ * 分支由环境变量 FFF_TEST_MODULE_BRANCH 选择：
  *   7 = 中性 descriptor + 只有 Processor
  *   8 = 中性 descriptor + Processor + AudioRender
  *   9 = 中性 descriptor + Processor + Authorization（锁定；good 返回“已接受未落盘”）
@@ -27,24 +22,6 @@ typedef struct {
     void* reset;
     void* release;
 } AudioRenderTable;
-
-typedef struct {
-    uint32_t size;
-    uint32_t version;
-    void* context;
-    void* describe;
-    void* pack;
-    void* reset;
-    void* release;
-} AudioPassthroughTable;
-
-typedef struct {
-    uint32_t size;
-    uint32_t version;
-    void* start;
-    void* stop;
-    void* read;
-} InjectionTable;
 
 typedef struct {
     uint32_t size;
@@ -103,7 +80,7 @@ static int read_branch(void)
 {
     char text[16] = {0};
     DWORD n = GetEnvironmentVariableA(BRANCH_ENV, text, (DWORD)(sizeof(text) - 1));
-    if (n == 0) return 1;
+    if (n == 0) return 7;
     return atoi(text);
 }
 
@@ -117,8 +94,6 @@ static int dummy_bool(void* context) { (void)context; return 1; }
 static int dummy_render(void* context, void* frame) { (void)context; (void)frame; return 0; }
 static void dummy_reset(void* context) { (void)context; }
 static void dummy_release(void* context) { (void)context; }
-static void dummy_start(void* context) { (void)context; }
-static void dummy_stop(void* context) { (void)context; }
 
 static void* processor_session;
 
@@ -180,8 +155,6 @@ static ModuleApi module_api;
 static AuthApi auth_api;
 static ProcessorApi processor_api;
 static AudioRenderTable render_table;
-static AudioPassthroughTable passthrough_table;
-static InjectionTable injection_table;
 
 static void fill_render(AudioRenderTable* table)
 {
@@ -192,18 +165,6 @@ static void fill_render(AudioRenderTable* table)
     table->name = (void*)dummy_bool;
     table->support = (void*)dummy_bool;
     table->render = (void*)dummy_render;
-    table->reset = (void*)dummy_reset;
-    table->release = (void*)dummy_release;
-}
-
-static void fill_passthrough(AudioPassthroughTable* table)
-{
-    if (!table) return;
-    table->size = (uint32_t)sizeof(AudioPassthroughTable);
-    table->version = 1;
-    table->context = (void*)0x42;
-    table->describe = (void*)dummy_bool;
-    table->pack = (void*)dummy_bool;
     table->reset = (void*)dummy_reset;
     table->release = (void*)dummy_release;
 }
@@ -279,72 +240,6 @@ static int get_capability(void* context, uint32_t capability, uint32_t version, 
     }
     *table = 0;
     return 1;
-}
-
-/* Legacy exports. */
-__declspec(dllexport) int __cdecl FFF_GetColorTransformApi(uint32_t version, void* table)
-{
-    (void)version;
-    cached_branch = read_branch();
-    int b = cached_branch;
-    uint32_t* words = (uint32_t*)table;
-    if (!words) return 1;
-    if (b == 2) {
-        words[0] = 32; words[1] = 2;
-        return 0;
-    }
-    if (b == 3) {
-        words[0] = 8; words[1] = 2;
-        return 0;
-    }
-    words[0] = 8; words[1] = 3;
-    return 0;
-}
-
-__declspec(dllexport) uint32_t __cdecl FFF_ColorTransformAuthorizationStatus(void)
-{
-    return 2;
-}
-
-__declspec(dllexport) const char* __cdecl FFF_ColorTransformStatusText(uint32_t purpose)
-{
-    (void)purpose;
-    return "假模块状态文本";
-}
-
-__declspec(dllexport) int __cdecl FFF_ColorTransformAuthenticate(const char* code)
-{
-    return (code && lstrcmpA(code, "good") == 0) ? 1 : 0;
-}
-
-__declspec(dllexport) int __cdecl FFF_GetAudioRenderApi(uint32_t version, void* table)
-{
-    (void)version;
-    if (branch() == 4 || branch() == 6) return 1;
-    fill_render((AudioRenderTable*)table);
-    return 0;
-}
-
-__declspec(dllexport) int __cdecl FFF_GetAudioPassthroughApi(uint32_t version, void* table)
-{
-    (void)version;
-    if (branch() == 5 || branch() == 6) return 1;
-    fill_passthrough((AudioPassthroughTable*)table);
-    return 0;
-}
-
-__declspec(dllexport) int __cdecl FFF_GetInjectionApi(uint32_t version, void* table)
-{
-    (void)version;
-    if (branch() == 6) return 1;
-    InjectionTable* out = (InjectionTable*)table;
-    if (!out) return 1;
-    out->size = (uint32_t)sizeof(InjectionTable);
-    out->version = 1;
-    out->start = (void*)dummy_start;
-    out->stop = (void*)dummy_stop;
-    out->read = (void*)dummy_bool;
-    return 0;
 }
 
 /* 新入口的 module api 需要函数指针；上面的静态初始化不能取函数地址，这里补。 */

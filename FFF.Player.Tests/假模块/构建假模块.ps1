@@ -19,7 +19,7 @@ if (-not (Test-Path -LiteralPath $Project -PathType Leaf)) {
 & $MSBuild $Project /p:Configuration=$Configuration /p:Platform=x64 /m /v:minimal
 if ($LASTEXITCODE -ne 0) { throw "假模块 x64 $Configuration 构建失败。" }
 
-$Built = Join-Path $ProjectRoot "FFF.Player.Tests\假模块\bin\$Configuration\FFF.HDRdp.Test.dll"
+$Built = Join-Path $ProjectRoot "FFF.Player.Tests\假模块\bin\$Configuration\FFF.FakeModule.Test.dll"
 if (-not (Test-Path -LiteralPath $Built -PathType Leaf)) {
     throw "假模块构建产物不存在：$Built"
 }
@@ -28,7 +28,7 @@ if (-not (Test-Path -LiteralPath $Built -PathType Leaf)) {
 # 也不把任何外部模块 DLL 放进仓库的发布 staging。
 $TempDirectory = Join-Path ([IO.Path]::GetTempPath()) "FFF3FP-FakeModule"
 New-Item -ItemType Directory -Path $TempDirectory -Force | Out-Null
-$ModuleName = Join-Path $TempDirectory "FFF.HDRdp.Test.dll"
+$ModuleName = Join-Path $TempDirectory "FFF.FakeModule.Test.dll"
 Copy-Item -LiteralPath $Built -Destination $ModuleName -Force
 
 Write-Host "假模块已输出："

@@ -245,7 +245,9 @@ Friend Module 设置页回归
             断言(播放器原生接口.FFF3FP_SetAudioLoudness(会话.取得句柄(), True, -25, 10) <> 原生播放器结果.成功,
                  "原生接口拒绝越界响度")
         End Using
-        Dim 路径 = Path.GetTempFileName()
+        Dim 临时目录 = Path.Combine(AppContext.BaseDirectory, "_FFF3FP-ASS-Test")
+        Directory.CreateDirectory(临时目录)
+        Dim 路径 = Path.Combine(临时目录, Guid.NewGuid().ToString("N") & ".ass")
         Try
             For Each 字体 In {"Arial", "3FP Uninstalled Regression Font"}
                 File.WriteAllText(路径, $"[Script Info]
@@ -268,7 +270,12 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,iiiWWW 12345
                 End Using
             Next
         Finally
-            File.Delete(路径)
+            Try
+                File.Delete(路径)
+                Directory.Delete(临时目录, True)
+            Catch
+                ' 测试目录清理失败不应掩盖真正的断言结果。
+            End Try
         End Try
     End Sub
 

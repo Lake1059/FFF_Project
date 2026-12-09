@@ -15,20 +15,26 @@ bool CanPresentHardwareFrameDirectly(const struct AVFrame* frame,
     PlayerVideoRenderer& renderer) noexcept;
 
 // An ordered plan of DXGI adapter indices to try for hardware decoding.
-// index == -1 is the historical device: the renderer's own D3D11 device for
-// zero-copy presentation, and FFmpeg's default CUDA device. It is always the
-// first automatic candidate, so the measured fast path stays unchanged.
+// index == -1 is the historical device: the renderer's own graphics device for
+// zero-copy presentation, and FFmpeg's default CUDA device. Its position depends
+// on whether the D3D12 session needs the renderer's adapter for RTX features;
+// otherwise the host's manual decode-device preference leads.
 struct DecodeAdapterPlan {
     static constexpr std::size_t Capacity = 16;
     std::int32_t indices[Capacity]{};
     std::size_t count = 0;
-    // DXGI index of the adapter owning the playback D3D11 device, or -1.
+    // DXGI index of the adapter owning the playback device, or -1.
     std::int32_t rendererIndex = -1;
+    // Host-selected hardware adapter after software/invalid entries were dropped.
+    std::int32_t manualIndex = -1;
 };
 
 // preferredIndex is the host's manual setting (index >= 0) or -1.
-// multiAdapter=false keeps the single-device order; true appends the remaining
-// hardware adapters in DXGI order, with the playback adapter excluded because
-// it is already covered by the shared-device candidate.
+// preferRendererAdapter is true only when a D3D12 session needs its own adapter
+// first for D3D12VA and the NVIDIA video processor. multiAdapter=false keeps the
+// single-device order; true appends the remaining hardware adapters in DXGI
+// order, with the playback adapter excluded because it is already covered by the
+// shared-device candidate.
 DecodeAdapterPlan BuildDecodeAdapterPlan(std::int32_t preferredIndex,
-    PlayerVideoRenderer& renderer, bool multiAdapter) noexcept;
+    PlayerVideoRenderer& renderer, bool multiAdapter,
+    bool preferRendererAdapter) noexcept;
