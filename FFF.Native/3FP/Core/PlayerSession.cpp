@@ -1155,7 +1155,10 @@ AVPixelFormat SelectHardwareFormat(AVCodecContext* context, const AVPixelFormat*
             context->hw_frames_ctx = av_buffer_ref(selection->frames);
         }
     } else {
-        expected = static_cast<AVPixelFormat>(reinterpret_cast<std::intptr_t>(context->opaque));
+        // Registration owns opaque now; it is a pointer to the selection, not
+        // the legacy integer format. Never reinterpret it as an AVPixelFormat
+        // if the map lookup misses: fail the format negotiation cleanly.
+        expected = AV_PIX_FMT_NONE;
     }
     for (auto format = formats; *format != AV_PIX_FMT_NONE; ++format)
         if (*format == expected) return *format;
