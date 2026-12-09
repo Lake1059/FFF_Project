@@ -191,6 +191,18 @@ std::wstring UrlPathOnly(const std::wstring& path) noexcept {
     return path.substr(0, end);
 }
 
+bool StartsWithHttpScheme(const std::wstring& value) noexcept {
+    const auto matches = [&value](const wchar_t* prefix) {
+        const auto length = std::wcslen(prefix);
+        if (value.size() < length) return false;
+        for (std::size_t i = 0; i < length; ++i) {
+            if (towlower(value[i]) != towlower(prefix[i])) return false;
+        }
+        return true;
+    };
+    return matches(L"http://") || matches(L"https://");
+}
+
 // RFC 3986 section 5.2.4. The HTTP stack hands us a Location header that may be
 // absolute, scheme-relative ("//cdn/..."), an absolute path, or a relative
 // reference containing "." / "..". The old code accepted only "/...", which
@@ -223,8 +235,7 @@ std::wstring NormalizeUrlPath(const std::wstring& path) noexcept {
 std::wstring ResolveRedirectUrl(const std::wstring& location,
     const std::wstring& basePath, const std::wstring& host, const int port,
     const bool https) noexcept {
-    if (location.rfind(L"http://", 0) == 0 || location.rfind(L"https://", 0) == 0)
-        return location;
+    if (StartsWithHttpScheme(location)) return location;
     const std::wstring origin = (https ? L"https://" : L"http://") + host +
         L":" + std::to_wstring(port);
     if (location.rfind(L"//", 0) == 0) return origin.substr(0, origin.find(L':')) + L":" + location;
@@ -657,8 +668,8 @@ struct HttpMediaReader::Impl final {
                 return false;
             }
             ParsedHttpUrl next{};
-            const bool relative = location.rfind(L"http://", 0) != 0 &&
-                location.rfind(L"https://", 0) != 0;
+            const bool relative = !StartsWithHttpScheme(location);
+            const bool networkPath = location.rfind(L"//", 0) == 0;
             const std::wstring nextUrl = ResolveRedirectUrl(
                 location, path, host, port, https);
             std::string parseError;
@@ -672,10 +683,13 @@ struct HttpMediaReader::Impl final {
                 CloseRequestLocked();
                 return false;
             }
-            if (relative) {
-                // RFC 3986 relative references inherit the current authority
-                // and credentials; ParseHttpUrl sees a URL without userinfo and
-                // would otherwise clear an authenticated origin.
+            const bool sameOrigin = next.https == https && next.port == port &&
+                _wcsicmp(next.host.c_str(), host.c_str()) == 0;
+            if (relative && !networkPath && sameOrigin) {
+                // RFC 3986 path/query/fragment references inherit the current
+                // authority and credentials. A network-path reference
+                // ("//other/...") names its own authority even when it happens
+                // to match the current one, so credentials must not ride along.
                 next.user = user;
                 next.password = password;
             }
