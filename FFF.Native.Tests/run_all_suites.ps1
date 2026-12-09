@@ -325,6 +325,7 @@ function Invoke-Build {
     if (-not (Test-Path $source)) { return @{ Ok = $false; Reason = "源码不存在：$stem.cpp" } }
 
     $exe = Join-Path $OutDir "$stem.exe"
+    if (Test-Path $exe) { Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue }
     $bat = Join-Path $BuildDir "$stem.bat"
 
     $includes = "/I`"$NativeDir`""
@@ -365,12 +366,19 @@ exit /b %ERRORLEVEL%
 
     $buildLog = Join-Path $BuildDir "$stem.build.log"
     $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$bat`"" -WorkingDirectory $BuildDir `
-        -RedirectStandardOutput $buildLog -RedirectStandardError "$buildLog.err" -PassThru -NoNewWindow
-    $proc.WaitForExit()
-    if ($proc.ExitCode -ne 0) {
+        -RedirectStandardOutput $buildLog -RedirectStandardError "$buildLog.err" -PassThru -NoNewWindow -Wait
+    $proc.Refresh()
+    $buildExitCode = $proc.ExitCode
+    if ($null -eq $buildExitCode) {
+        # PowerShell 5.1 can drop ExitCode on a redirected, fast-exiting shell.
+        # The batch has finished by now; a missing code must not masquerade as
+        # a compiler failure after cl has already produced the executable.
+        $buildExitCode = if (Test-Path $exe) { 0 } else { 1 }
+    }
+    if ($buildExitCode -ne 0) {
         $detail = ""
         if (Test-Path $buildLog) { $detail = (Get-Content $buildLog -Raw -ErrorAction SilentlyContinue) }
-        return @{ Ok = $false; Reason = "编译失败（cl 退出码 $($proc.ExitCode)）：$detail" }
+        return @{ Ok = $false; Reason = "编译失败（cl 退出码 $buildExitCode）：$detail" }
     }
     if (-not (Test-Path $exe)) { return @{ Ok = $false; Reason = "编译未产出 exe：$exe" } }
     return @{ Ok = $true; Exe = $exe }
@@ -486,26 +494,48 @@ foreach ($suite in $planned) {
         $runnerArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
         $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
         Write-Host "==> RUN   $($suite.Name) (runner) $($runnerArgs -join ' ')"
-        $proc = Start-Process -FilePath $python -ArgumentList (@("`"$SeekSkipRunner`"") + $runnerArgs) `
-            -WorkingDirectory $TestsDir -RedirectStandardOutput $runLog `
-            -RedirectStandardError "$runLog.err" -PassThru -NoNewWindow
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $python
+        $psi.WorkingDirectory = $TestsDir
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.Arguments = ((@($SeekSkipRunner) + $runnerArgs | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
         $suiteTimeout = if ($suite.TimeoutSec) { [int]$suite.TimeoutSec } else { $TimeoutSec }
         $exited = $proc.WaitForExit($suiteTimeout * 1000)
         if (-not $exited) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            try { $proc.Kill() } catch { }
+            $proc.WaitForExit()
             $fail++
             Write-Host "FAIL $($suite.Name): 超时（>${suiteTimeout}s），已终止"
             Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
-        } elseif ($proc.ExitCode -eq 0) {
-            $pass++
-            Write-Host "PASS $($suite.Name)"
         } else {
-            $fail++
-            $detail = ""
-            if (Test-Path $runLog) { $detail = (Get-Content $runLog -Raw -ErrorAction SilentlyContinue) }
-            Write-Host "FAIL $($suite.Name): 退出码 $($proc.ExitCode)`n$detail"
+            $runnerOut = $outTask.Result
+            $runnerErr = $errTask.Result
+            if ($null -eq $runnerOut) { $runnerOut = "" }
+            if ($null -eq $runnerErr) { $runnerErr = "" }
+            Set-Content -LiteralPath $runLog -Value $runnerOut -Encoding UTF8
+            Set-Content -LiteralPath "$runLog.err" -Value $runnerErr -Encoding UTF8
+            $code = $proc.ExitCode
+            if ($code -eq 0) {
+                $pass++
+                Write-Host "PASS $($suite.Name)"
+            } elseif ($code -eq 3) {
+                $skip++; $skipReasons.Add("$($suite.Name): 套件自报跳过（退出码 3）")
+                Write-Host "SKIP $($suite.Name)（套件退出码 3）"
+            } else {
+                $fail++
+                $detail = ""
+                if (Test-Path $runLog) { $detail = (Get-Content $runLog -Raw -ErrorAction SilentlyContinue) }
+                Write-Host "FAIL $($suite.Name): 退出码 $code`n$detail"
+            }
+            Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
+            continue
         }
-        Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
         continue
     }
 
@@ -518,26 +548,44 @@ foreach ($suite in $planned) {
     }
 
     $exe = $build.Exe
-    $args = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
+    $testArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
 
     # 运行时 PATH：Release DLL / FFmpeg / vcpkg 运行库优先。
     $runtimePath = @($ReleaseDir, $ffmpegBin, $vcpkgBin) | Where-Object { Test-Path $_ }
     $env:PATH = ($runtimePath -join ";") + ";" + $env:PATH
 
     $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
-    Write-Host "==> RUN   $($suite.Name) $($args -join ' ')"
-    $proc = Start-Process -FilePath $exe -ArgumentList $args -WorkingDirectory $OutDir `
-        -RedirectStandardOutput $runLog -RedirectStandardError "$runLog.err" -PassThru -NoNewWindow
+    Write-Host "==> RUN   $($suite.Name) $($testArgs -join ' ')"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.WorkingDirectory = $OutDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    if ($testArgs.Count -gt 0) {
+        $psi.Arguments = (($testArgs | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+    }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
     $suiteTimeout = if ($suite.TimeoutSec) { [int]$suite.TimeoutSec } else { $TimeoutSec }
     $exited = $proc.WaitForExit($suiteTimeout * 1000)
     if (-not $exited) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        try { $proc.Kill() } catch { }
+        $proc.WaitForExit()
         $fail++
         Write-Host "FAIL $($suite.Name): 超时（>${suiteTimeout}s），已终止"
         Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
         continue
     }
 
+    $runOutput = $outTask.Result
+    $runError = $errTask.Result
+    if ($null -eq $runOutput) { $runOutput = "" }
+    if ($null -eq $runError) { $runError = "" }
+    Set-Content -LiteralPath $runLog -Value $runOutput -Encoding UTF8
+    Set-Content -LiteralPath "$runLog.err" -Value $runError -Encoding UTF8
     $code = $proc.ExitCode
     switch ($code) {
         0  { $pass++; Write-Host "PASS $($suite.Name)" }
