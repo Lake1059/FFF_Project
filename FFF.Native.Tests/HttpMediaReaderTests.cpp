@@ -132,6 +132,34 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::printf("PASS http range source size=%zu random-seeks=20\n", expected.size());
+    // A CDN may answer with a relative reference such as "../media". Resolve
+    // it against the request path instead of rejecting anything that does not
+    // start with '/'.
+    const auto lastSlash = url.rfind('/');
+    if (lastSlash != std::string::npos) {
+        const std::string name = url.substr(lastSlash + 1);
+        const std::string relativeUrl = url.substr(0, lastSlash + 1) +
+            "__redirect-rel/" + name;
+        std::string redirectError;
+        auto redirectReader = HttpMediaReader::Open(relativeUrl, 0, &interrupt, redirectError);
+        if (!redirectReader) {
+            std::fprintf(stderr, "relative redirect open failed: %s\n", redirectError.c_str());
+            return 1;
+        }
+        if (!redirectReader->SizeKnown() ||
+            redirectReader->Size() != static_cast<std::int64_t>(expected.size())) {
+            std::fprintf(stderr, "relative redirect size mismatch: %lld\n",
+                static_cast<long long>(redirectReader->Size()));
+            return 1;
+        }
+        read = redirectReader->Read(buffer.data(), static_cast<int>(buffer.size()), 30000,
+            interrupt, 0);
+        if (read <= 0 || read > static_cast<int>(expected.size()) ||
+            std::memcmp(buffer.data(), expected.data(), read) != 0) {
+            std::fprintf(stderr, "relative redirect read mismatch: %d\n", read);
+            return 1;
+        }
+    }
+    std::printf("PASS http range source size=%zu random-seeks=20 relative-redirect=1\n", expected.size());
     return 0;
 }

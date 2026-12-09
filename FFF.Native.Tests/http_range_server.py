@@ -86,6 +86,16 @@ class RangeHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        # `__redirect-rel/<file>` answers 301 with a relative reference that
+        # requires dot-segment resolution (RFC 3986), not just an absolute path.
+        if rel.startswith("__redirect-rel/"):
+            rel = rel[len("__redirect-rel/"):]
+            self.send_response(301)
+            self.send_header("Location", "../" + rel)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         # `__redirect/<file>` answers 301 to the plain file path on the same origin.
         if rel.startswith("__redirect/"):
             rel = rel[len("__redirect/"):]

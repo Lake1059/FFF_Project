@@ -79,6 +79,14 @@ void InputPacketPump::Stop() noexcept {
     stopRequested_.store(true, std::memory_order_release);
     dataCondition_.notify_all();
     spaceCondition_.notify_all();
+    if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+        // A callback running on the pump thread cannot join itself. Signal the
+        // reader and return; the thread observes stopRequested_ immediately
+        // after the current av_read_frame returns. Normal owners still get the
+        // synchronous join below.
+        running_.store(false, std::memory_order_release);
+        return;
+    }
     if (thread_.joinable()) thread_.join();
     running_.store(false, std::memory_order_release);
     ClearQueue();
@@ -265,6 +273,10 @@ void InputPacketPump::Run() noexcept {
                 av_packet_free(&queued);
                 break;
             }
+            // A compressed packet is indivisible. Admission is checked before
+            // reading, so a packet larger than the current budget can overshoot
+            // maxBytes_ by at most one packet; dropping or splitting it would
+            // corrupt the stream.
             queue_.push_back(queued);
             queued = nullptr;
             queuedBytes_ += size;

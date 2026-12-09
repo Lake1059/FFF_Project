@@ -42,19 +42,39 @@ $BuildDir = Join-Path $OutDir "build"
 $TmpDir   = Join-Path $OutDir "tmp"
 $AssetsDir = Join-Path $TestsDir "assets"
 $HttpServer = Join-Path $TestsDir "http_range_server.py"
+$SeekSkipRunner = Join-Path $TestsDir "run_seek_skip_tests.py"
+# HighRttCommandTests / RttSeekTests both write the latency file named by their
+# second argument. Point every latency suite and the HTTP server at the same
+# file so the delay the test writes is the delay the origin actually serves.
+$LatencyFile = Join-Path $TmpDir "server-latency.txt"
+# P3P4AdvancedTests uses the origin's request counter to prove that a DASH
+# prefetch is not amplified into one request per 64 KiB block.
+$HttpStatsFile = Join-Path $TmpDir "http-server-stats.txt"
 
 $ffmpegInclude = Join-Path $RepoRoot "third_party\ffmpeg\include"
 $ffmpegLibDir  = Join-Path $RepoRoot "third_party\ffmpeg\lib\x64"
 $ffmpegBin     = Join-Path $RepoRoot "third_party\ffmpeg\bin\x64"
 $vcpkgBin      = Join-Path $RepoRoot "third_party\vcpkg_installed\x64-windows\bin"
+$FfmpegExe     = Join-Path $ffmpegBin "ffmpeg.exe"
+if (-not (Test-Path $FfmpegExe)) {
+    $pathFfmpeg = Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($pathFfmpeg) { $FfmpegExe = $pathFfmpeg.Source }
+}
 
 foreach ($dir in @($OutDir, $BuildDir, $TmpDir)) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 }
+# The matrix may run under an account whose inherited TEMP points at
+# C:\Windows\TEMP, which is not writable for normal users. Pin all generated
+# test files to the repository output tree instead of relying on the caller.
+$env:TEMP = $TmpDir
+$env:TMP = $TmpDir
 
 # ---- 套件登记表 ----
 # Kind: Pure=头文件/纯算法；Native=链接 FFF.Native.lib；Http=需要本地 HTTP 服务；
-#       Media=需要本地素材；Fixture=需要生成的夹具目录。
+#       Media=需要本地素材；Fixture=需要生成的夹具目录；Runner=由 Python runner
+#       自建夹具并编译运行（当前仅 SeekSkipTests）。
 # Seek: 是否属于 seek 相关套件（受 -SkipSeek 控制）。
 # LinkLib: 是否链接 FFF.Native.lib。
 # FfmpegLibs: 链接的 FFmpeg 导入库（相对 third_party\ffmpeg\lib\x64）。
@@ -90,7 +110,9 @@ $Suites = @(
     @{ Name = "CommandStormTests";      Kind = "Http";    Seek = $true;  LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/slow-test.mp4") },
     @{ Name = "DynamicRouteBudgetTests";Kind = "Http";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/test.mp4") },
     # HighRttCommandTests: argv[1]=URL，argv[2]=延迟计数文件。
-    @{ Name = "HighRttCommandTests";    Kind = "Http";    Seek = $true;  LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/slow-test.mp4", "{Latency}") },
+    # HighRttCommandTests deliberately opens through a 30 s origin delay; its
+    # own deadline is 180 s, so the generic 120 s matrix budget is too tight.
+    @{ Name = "HighRttCommandTests";    Kind = "Http";    Seek = $true;  TimeoutSec = 300; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/slow-test.mp4", "{Latency}") },
     # HlsSegmentTests: 无参数分支内含 AES/Loader 自检；硬编码 127.0.0.1:18865/test.mp4。
     @{ Name = "HlsSegmentTests";        Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\Stream\HlsSegmentLoader.cpp", "3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @() },
     # HlsSessionTests: argv[1]=播放列表 URL，argv[2]=LIVE（缺省 VOD）。
@@ -106,9 +128,16 @@ $Suites = @(
     @{ Name = "HlsDemuxTests";          Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @() },
     # DashDemuxTests: 硬编码 127.0.0.1:18866/dash-test/manifest.mpd。
     @{ Name = "DashDemuxTests";         Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @(); Args = @() },
-    @{ Name = "P2ThreadTests";          Kind = "Http";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/hls-test/playlist.m3u8") },
-    # P3P4AdvancedTests: argv[1]/[2]=本地播放列表文件，argv[3]=可选 URL，argv[4]=计数文件。
-    @{ Name = "P3P4AdvancedTests";      Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\Stream\HlsLiveWindow.cpp", "3FP\Stream\HlsPlaylist.cpp", "3FP\Stream\HlsSegmentLoader.cpp", "3FP\Stream\DashManifest.cpp", "3FP\Stream\DashAvailability.cpp", "3FP\Stream\DashSegmentSource.cpp", "3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{BaseUrl}/dash-test/manifest.mpd") },
+    # P2ThreadTests: its first seek targets 20 s, so the source must be at least
+    # 60 s. The HTTP variant closes and immediately reopens the same origin;
+    # this test is about session command threading, so use the local 60 s file
+    # and leave network command coverage to CommandStorm/HighRtt.
+    @{ Name = "P2ThreadTests";          Kind = "Media";   Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{Media}\slow-test.mp4") },
+    # P3P4AdvancedTests: argv[1]=local DASH manifest, argv[2]=local HLS
+    # playlist, argv[3]=URL used to resolve DASH segment URLs, argv[4]=request
+    # counter. The test reads the manifests from disk; a URL in argv[1] cannot
+    # be opened by std::ifstream.
+    @{ Name = "P3P4AdvancedTests";      Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\Stream\HlsLiveWindow.cpp", "3FP\Stream\HlsPlaylist.cpp", "3FP\Stream\HlsSegmentLoader.cpp", "3FP\Stream\DashManifest.cpp", "3FP\Stream\DashAvailability.cpp", "3FP\Stream\DashSegmentSource.cpp", "3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{Media}\dash-test\manifest.mpd", "{Media}\hls-test\playlist.m3u8", "{BaseUrl}/dash-test/manifest.mpd", "{Counter}") },
     @{ Name = "RealtimeSessionTests";  Kind = "Http";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/realtime-test.mp4") },
     # RouteAdmissionTests: 内部 OpenLocal 打开本地夹具，无参数。
     @{ Name = "RouteAdmissionTests";    Kind = "Media";   Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
@@ -120,8 +149,11 @@ $Suites = @(
     @{ Name = "SingleRoutePauseTests";  Kind = "Http";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/hls-test/playlist.m3u8", "cpu", "3", "2") },
     # IccParserTests: 额外编译 IccProfileParser.cpp；argv[1]=夹具目录（由 icc/make_icc_fixtures.py 生成）。
     @{ Name = "IccParserTests";         Kind = "Fixture"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Core\IccProfileParser.cpp"); Args = @("{FixtureDir}") },
-    # SeekSkipTests: argv[1]=素材目录（h264.mp4/interlaced.mp4/hevc_open.mp4），可选 --d3d12。seek 相关。
-    @{ Name = "SeekSkipTests";          Kind = "Media";    Seek = $true;  LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{MediaDir}") },
+    # SeekSkipTests: the fixture corpus is generated by run_seek_skip_tests.py
+    # (three clips inside a temporary directory) and the runner compiles and
+    # executes SeekSkipTests against the release DLL. This is a Runner suite:
+    # it has no prebuilt exe and must not be handed the empty {MediaDir}.
+    @{ Name = "SeekSkipTests";          Kind = "Runner";  Seek = $true;  TimeoutSec = 300; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("--ffmpeg", "{FFmpeg}") },
     # InputPacketPumpTests: argv[1]=可被 avformat 打开的本地文件；不链接 FFF.Native.lib。
     @{ Name = "InputPacketPumpTests";   Kind = "Media";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\IO\InputPacketPump.cpp"); Args = @("{Media}\test.mp4") },
     # ConcurrencyTests: argv[1]=本地素材，argv[2]=base-url，argv[3]=对照夹具；不链接 FFF.Native.lib。
@@ -217,6 +249,10 @@ function Start-HttpServer {
     $ports = @(18865, 18866)
     $script:HttpPort = 18865
     $script:HttpBaseUrl = "http://127.0.0.1:$($script:HttpPort)"
+    # The latency suites write their requested delay into this file and the
+    # origin reads it on every request. Start at zero so unrelated suites that
+    # share port 18865 are not accidentally delayed by a previous test.
+    Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
 
     foreach ($port in $ports) {
         # 端口上已有可用服务（残留实例 / 同机并行任务）：直接复用，不再重复启动抢占端口。
@@ -226,9 +262,12 @@ function Start-HttpServer {
         }
         $outLog = Join-Path $TmpDir "http_server-$port.out.log"
         $errLog = Join-Path $TmpDir "http_server-$port.err.log"
-        $proc = Start-Process -FilePath $python -ArgumentList @(
-            "`"$HttpServer`"", "--root", "`"$AssetsDir`"", "--port", "$port"
-        ) -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+        $serverArgs = @("`"$HttpServer`"", "--root", "`"$AssetsDir`"", "--port", "$port")
+        if ($port -eq 18865) {
+            $serverArgs += @("--latency-file", "`"$LatencyFile`"", "--stats-file", "`"$HttpStatsFile`"")
+        }
+        $proc = Start-Process -FilePath $python -ArgumentList $serverArgs `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
         $script:HttpProcesses.Add([pscustomobject]@{ Process = $proc; Port = $port; Out = $outLog; Err = $errLog })
     }
 
@@ -341,8 +380,6 @@ exit /b %ERRORLEVEL%
 function Resolve-Args {
     param($Suite, [string]$FixtureDir)
 
-    $counterFile = Join-Path $TmpDir ("counter-" + $Suite.Name + ".txt")
-    $latencyFile = Join-Path $TmpDir ("latency-" + $Suite.Name + ".txt")
     $mediaDir = Join-Path $TmpDir "media"
     $resolved = @()
     foreach ($arg in $Suite.Args) {
@@ -350,9 +387,10 @@ function Resolve-Args {
         $v = $v.Replace("{BaseUrl}", $script:HttpBaseUrl)
         $v = $v.Replace("{Media}", $AssetsDir)
         $v = $v.Replace("{FixtureDir}", $FixtureDir)
-        $v = $v.Replace("{Counter}", $counterFile)
-        $v = $v.Replace("{Latency}", $latencyFile)
+        $v = $v.Replace("{Counter}", $HttpStatsFile)
+        $v = $v.Replace("{Latency}", $LatencyFile)
         $v = $v.Replace("{MediaDir}", $mediaDir)
+        $v = $v.Replace("{FFmpeg}", $FfmpegExe)
         $resolved += $v
     }
     return $resolved
@@ -414,6 +452,11 @@ foreach ($suite in $planned) {
             if (-not $python) { $skipReason = "缺少 python，无法生成 ICC 夹具" }
             elseif (-not (Test-Path $generator)) { $skipReason = "缺少夹具生成器：$generator" }
         }
+        "Runner" {
+            if (-not $python) { $skipReason = "缺少 python，无法运行 $($suite.Name) runner" }
+            elseif (-not (Test-Path $SeekSkipRunner)) { $skipReason = "缺少 runner：$SeekSkipRunner" }
+            elseif (-not (Test-Path $FfmpegExe)) { $skipReason = "缺少 ffmpeg：$FfmpegExe" }
+        }
     }
     if ($skipReason) {
         $skip++; $skipReasons.Add("$($suite.Name): $skipReason")
@@ -438,6 +481,34 @@ foreach ($suite in $planned) {
         }
     }
 
+    # Runner 套件没有可预先编译的矩阵 exe；runner 自己生成夹具、编译测试并运行。
+    if ($suite.Kind -eq "Runner") {
+        $runnerArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
+        $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
+        Write-Host "==> RUN   $($suite.Name) (runner) $($runnerArgs -join ' ')"
+        $proc = Start-Process -FilePath $python -ArgumentList (@("`"$SeekSkipRunner`"") + $runnerArgs) `
+            -WorkingDirectory $TestsDir -RedirectStandardOutput $runLog `
+            -RedirectStandardError "$runLog.err" -PassThru -NoNewWindow
+        $suiteTimeout = if ($suite.TimeoutSec) { [int]$suite.TimeoutSec } else { $TimeoutSec }
+        $exited = $proc.WaitForExit($suiteTimeout * 1000)
+        if (-not $exited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $fail++
+            Write-Host "FAIL $($suite.Name): 超时（>${suiteTimeout}s），已终止"
+            Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
+        } elseif ($proc.ExitCode -eq 0) {
+            $pass++
+            Write-Host "PASS $($suite.Name)"
+        } else {
+            $fail++
+            $detail = ""
+            if (Test-Path $runLog) { $detail = (Get-Content $runLog -Raw -ErrorAction SilentlyContinue) }
+            Write-Host "FAIL $($suite.Name): 退出码 $($proc.ExitCode)`n$detail"
+        }
+        Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
+        continue
+    }
+
     Write-Host "==> BUILD $($suite.Name)"
     $build = Invoke-Build -Suite $suite
     if (-not $build.Ok) {
@@ -457,11 +528,13 @@ foreach ($suite in $planned) {
     Write-Host "==> RUN   $($suite.Name) $($args -join ' ')"
     $proc = Start-Process -FilePath $exe -ArgumentList $args -WorkingDirectory $OutDir `
         -RedirectStandardOutput $runLog -RedirectStandardError "$runLog.err" -PassThru -NoNewWindow
-    $exited = $proc.WaitForExit($TimeoutSec * 1000)
+    $suiteTimeout = if ($suite.TimeoutSec) { [int]$suite.TimeoutSec } else { $TimeoutSec }
+    $exited = $proc.WaitForExit($suiteTimeout * 1000)
     if (-not $exited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         $fail++
-        Write-Host "FAIL $($suite.Name): 超时（>${TimeoutSec}s），已终止"
+        Write-Host "FAIL $($suite.Name): 超时（>${suiteTimeout}s），已终止"
+        Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
         continue
     }
 
@@ -477,6 +550,9 @@ foreach ($suite in $planned) {
             Write-Host "FAIL $($suite.Name): 退出码 $code`n$detail"
         }
     }
+    # A latency suite leaves its delay active in the shared origin. Return the
+    # origin to zero before the next suite uses the same port.
+    Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
 }
 
 Stop-HttpServer

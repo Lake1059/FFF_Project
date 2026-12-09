@@ -50,9 +50,48 @@ struct SharedHttpConnection final {
     // using. This recursive mutex serializes setup and reads per origin; it is
     // intentionally not held by Abort(), which only needs the request mutex.
     std::recursive_mutex ioMutex;
+    // Guarded by SharedHttpMutex. A connection is evicted only when users==0,
+    // so an idle-origin cap can trim handles without invalidating an active
+    // reader.
+    std::wstring key;
+    std::size_t users = 0;
+    std::uint64_t lastUseTick = 0;
 };
+constexpr std::size_t MaxSharedHttpConnections = 32;
 std::mutex SharedHttpMutex;
 std::map<std::wstring, SharedHttpConnection> SharedHttpConnections;
+
+void CloseSharedHttpConnection(SharedHttpConnection& connection) noexcept {
+    if (connection.connect != nullptr) {
+        WinHttpCloseHandle(connection.connect);
+        connection.connect = nullptr;
+    }
+    if (connection.session != nullptr) {
+        WinHttpCloseHandle(connection.session);
+        connection.session = nullptr;
+    }
+}
+
+void ReleaseSharedConnection(SharedHttpConnection* connection) noexcept {
+    if (connection == nullptr) return;
+    std::lock_guard lock(SharedHttpMutex);
+    if (connection->users > 0) --connection->users;
+    if (connection->users != 0 || SharedHttpConnections.size() <= MaxSharedHttpConnections)
+        return;
+    // Evict the oldest idle origin. Never evict the connection that is still
+    // being released: the caller may read its fields while unwinding.
+    auto victim = SharedHttpConnections.end();
+    for (auto it = SharedHttpConnections.begin(); it != SharedHttpConnections.end(); ++it) {
+        if (it->second.users != 0 || &it->second == connection) continue;
+        if (victim == SharedHttpConnections.end() ||
+            it->second.lastUseTick < victim->second.lastUseTick)
+            victim = it;
+    }
+    if (victim != SharedHttpConnections.end()) {
+        CloseSharedHttpConnection(victim->second);
+        SharedHttpConnections.erase(victim);
+    }
+}
 
 bool AcquireSharedConnection(const std::wstring& host, const int port, const bool https,
     SharedHttpConnection*& connection, std::string& error) noexcept {
@@ -62,6 +101,8 @@ bool AcquireSharedConnection(const std::wstring& host, const int port, const boo
     const auto it = SharedHttpConnections.find(key);
     if (it != SharedHttpConnections.end()) {
         connection = &it->second;
+        ++connection->users;
+        connection->lastUseTick = GetTickCount64();
         return true;
     }
     auto open = [] {
@@ -92,10 +133,15 @@ bool AcquireSharedConnection(const std::wstring& host, const int port, const boo
         WinHttpCloseHandle(newConnect);
         WinHttpCloseHandle(newSession);
         connection = &entry->second;
+        ++connection->users;
+        connection->lastUseTick = GetTickCount64();
         return true;
     }
     entry->second.session = newSession;
     entry->second.connect = newConnect;
+    entry->second.key = key;
+    entry->second.users = 1;
+    entry->second.lastUseTick = GetTickCount64();
     connection = &entry->second;
     return true;
 }
@@ -136,6 +182,68 @@ std::wstring TrimUrl(const std::wstring& value) noexcept {
     if (first == std::wstring::npos) return {};
     const auto last = value.find_last_not_of(L" \t\r\n");
     return value.substr(first, last - first + 1);
+}
+
+std::wstring UrlPathOnly(const std::wstring& path) noexcept {
+    auto end = path.find(L'?');
+    if (end == std::wstring::npos) end = path.find(L'#');
+    if (end == std::wstring::npos) return path;
+    return path.substr(0, end);
+}
+
+// RFC 3986 section 5.2.4. The HTTP stack hands us a Location header that may be
+// absolute, scheme-relative ("//cdn/..."), an absolute path, or a relative
+// reference containing "." / "..". The old code accepted only "/...", which
+// rejected valid CDN redirects.
+std::wstring NormalizeUrlPath(const std::wstring& path) noexcept {
+    std::vector<std::wstring> segments;
+    std::size_t cursor = 0;
+    while (cursor <= path.size()) {
+        const auto slash = path.find(L'/', cursor);
+        const auto end = slash == std::wstring::npos ? path.size() : slash;
+        const auto segment = path.substr(cursor, end - cursor);
+        if (segment == L"..") {
+            if (!segments.empty()) segments.pop_back();
+        } else if (!segment.empty() && segment != L".") {
+            segments.push_back(segment);
+        }
+        if (slash == std::wstring::npos) break;
+        cursor = slash + 1;
+    }
+    std::wstring normalized = L"/";
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        if (i != 0) normalized += L'/';
+        normalized += segments[i];
+    }
+    if (!path.empty() && path.back() == L'/' && normalized.back() != L'/')
+        normalized += L'/';
+    return normalized;
+}
+
+std::wstring ResolveRedirectUrl(const std::wstring& location,
+    const std::wstring& basePath, const std::wstring& host, const int port,
+    const bool https) noexcept {
+    if (location.rfind(L"http://", 0) == 0 || location.rfind(L"https://", 0) == 0)
+        return location;
+    const std::wstring origin = (https ? L"https://" : L"http://") + host +
+        L":" + std::to_wstring(port);
+    if (location.rfind(L"//", 0) == 0) return origin.substr(0, origin.find(L':')) + L":" + location;
+    const std::wstring base = UrlPathOnly(basePath);
+    std::wstring target;
+    if (!location.empty() && location.front() == L'?') {
+        target = base + location;
+    } else if (!location.empty() && location.front() == L'#') {
+        target = base;
+    } else if (!location.empty() && location.front() == L'/') {
+        target = location;
+    } else {
+        const auto slash = base.rfind(L'/');
+        target = (slash == std::wstring::npos ? L"/" : base.substr(0, slash + 1)) + location;
+    }
+    const auto query = target.find(L'?');
+    const auto path = query == std::wstring::npos ? target : target.substr(0, query);
+    const auto suffix = query == std::wstring::npos ? std::wstring{} : target.substr(query);
+    return origin + NormalizeUrlPath(path) + suffix;
 }
 
 std::wstring PercentDecode(const std::wstring& value) noexcept {
@@ -367,8 +475,13 @@ struct HttpMediaReader::Impl final {
             request = nullptr;
         }
         if (h != nullptr) WinHttpCloseHandle(h);
-        // session/connect are process-lifetime shared handles. Closing them here
-        // would tear down the connection pool every time a 2 s HLS segment ends.
+        // Return this reader's reference. Closing an idle origin is the
+        // manager's decision; session/connect must not be closed while another
+        // reader still owns them.
+        ReleaseSharedConnection(connection);
+        connection = nullptr;
+        session = nullptr;
+        connect = nullptr;
     }
 
     void CloseRequestLocked() noexcept {
@@ -544,18 +657,10 @@ struct HttpMediaReader::Impl final {
                 return false;
             }
             ParsedHttpUrl next{};
-            std::wstring nextUrl = location;
-            const bool absolute = location.rfind(L"http://", 0) == 0 ||
-                location.rfind(L"https://", 0) == 0;
-            if (!absolute) {
-                if (location.empty() || location.front() != L'/') {
-                    error = "HTTP redirect location is not an absolute path.";
-                    CloseRequestLocked();
-                    return false;
-                }
-                nextUrl = (https ? L"https://" : L"http://") + host + L":" +
-                    std::to_wstring(port) + location;
-            }
+            const bool relative = location.rfind(L"http://", 0) != 0 &&
+                location.rfind(L"https://", 0) != 0;
+            const std::wstring nextUrl = ResolveRedirectUrl(
+                location, path, host, port, https);
             std::string parseError;
             if (!ParseHttpUrl(nextUrl, next, parseError)) {
                 error = parseError;
@@ -566,6 +671,13 @@ struct HttpMediaReader::Impl final {
                 error = "HTTP redirect downgrades HTTPS to HTTP.";
                 CloseRequestLocked();
                 return false;
+            }
+            if (relative) {
+                // RFC 3986 relative references inherit the current authority
+                // and credentials; ParseHttpUrl sees a URL without userinfo and
+                // would otherwise clear an authenticated origin.
+                next.user = user;
+                next.password = password;
             }
             SharedHttpConnection* nextConnection = nullptr;
             if (!AcquireSharedConnection(next.host, next.port, next.https,
@@ -580,7 +692,14 @@ struct HttpMediaReader::Impl final {
             path = std::move(next.path);
             user = std::move(next.user);
             password = std::move(next.password);
+            auto* previousConnection = connection;
             connection = nextConnection;
+            if (previousConnection != nullptr) {
+                // If the redirect stayed on the same origin, Acquire took a
+                // second reference; release exactly one. Otherwise release the
+                // old origin's reference and keep the newly acquired one.
+                ReleaseSharedConnection(previousConnection);
+            }
             session = connection->session;
             connect = connection->connect;
             CloseRequestLocked();
