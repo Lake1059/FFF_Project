@@ -44,7 +44,7 @@ void PlayerSession::PublishDisc() {
         AVCodecContext* replacement = nullptr;
         if (OpenDecoder(format_, selectedAudio, false, &replacement) == FFFResult::Success) {
             ClearPacketQueue(pendingAudioPackets_, pendingAudioPacketBytes_);
-            avcodec_free_context(&audioDecoder_); audioDecoder_ = replacement;
+            FreeDecoderContext(&audioDecoder_); audioDecoder_ = replacement;
             audioStream_ = selectedAudio; snapshot_.selectedAudioStream = audioStream_;
             RebuildMediaInfo();
         }
@@ -75,7 +75,7 @@ bool PlayerSession::ReopenDiscDemux() {
     ClearVideoQueue();
     ClearPacketQueue(pendingVideoPackets_, pendingVideoPacketBytes_);
     ClearPacketQueue(pendingAudioPackets_, pendingAudioPacketBytes_);
-    avcodec_free_context(&videoDecoder_); avcodec_free_context(&audioDecoder_);
+    FreeDecoderContext(&videoDecoder_); FreeDecoderContext(&audioDecoder_);
     disc_->CloseDemux(&format_);
     disc_->AcknowledgeRestart();
     if (!disc_->OpenDemux(&format_)) {
@@ -221,3 +221,4 @@ bool PlayerSession::HoldDisc() {
     draining_ = discDrained_ = false;
     return true;
 }
+

@@ -299,6 +299,10 @@ private:
     std::array<ComPtr<ID3D12Resource>, MaxBufferCount> backBuffers_;
     std::array<Texture, ResourceCount> textures_;
     Texture decodedTexture_, readTarget_;
+    // Graphics-queue fence value of the last upload into decodedTexture_.
+    // Native video processing reads that texture on a different queue, so it
+    // must wait for this value before issuing its input barrier and copy.
+    UINT64 decodedTextureFenceValue_ = 0;
     // One VP output per draw slot: a video-process queue may still be writing
     // slot N while the graphics queue presents slot N-1. The renderer owns
     // these textures so they stay in the normal VRAM ledger and cache trim.

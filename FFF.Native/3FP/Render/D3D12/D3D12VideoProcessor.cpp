@@ -144,6 +144,15 @@ HRESULT D3D12VideoProcessor::QuerySupport(const ProcessorKey& key) noexcept {
 
 HRESULT D3D12VideoProcessor::EnsureProcessor(const ProcessorKey& key) noexcept {
     if (processorValid_ && processorKey_ == key) return S_OK;
+    // A key change (resize, scale, or colorspace) replaces the video processor.
+    // The current slot was just waited by Process(), but another slot may still
+    // have a ProcessFrames command in flight that references the old object.
+    // Drain every VP-queue slot before Reset() so it cannot be destroyed under
+    // a command list that is still running.
+    for (UINT i = 0; i < slotCount_; ++i) {
+        const auto waitHr = WaitSlot(i);
+        if (FAILED(waitHr)) return waitHr;
+    }
     processor_.Reset();
     processorValid_ = false;
     if (QuerySupport(key) != S_OK) return S_FALSE;

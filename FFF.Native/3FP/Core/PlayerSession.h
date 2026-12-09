@@ -440,6 +440,9 @@ private:
         std::int32_t* hardwarePixelFormat = nullptr, bool useConfiguredHardware = true,
         const AVCodec* codecOverride = nullptr, std::string* failureReason = nullptr,
         std::int32_t decodeAdapterIndex = -1) noexcept;
+    // Frees a decoder and releases any per-context hardware-format selection
+    // still referenced by FFmpeg's lazy get_format callback.
+    void FreeDecoderContext(AVCodecContext** context) noexcept;
     FFFResult OpenHardwareVideoDecoder(AVFormatContext* format, std::int32_t streamIndex,
         AVCodecContext** decoder, std::string* failureReason = nullptr) noexcept;
     // The one hardware gate: feed the stream's first packets through a decoder that

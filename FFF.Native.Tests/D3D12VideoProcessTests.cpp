@@ -242,6 +242,32 @@ int main() {
         return 1;
     }
 
+    // A different output size changes the processor key. Submit it immediately,
+    // while the first slot may still be in flight, so EnsureProcessor() has to
+    // drain every slot before replacing the old video processor.
+    const auto resizedDesc = Texture2DDesc(kWidth / 2, kHeight / 2,
+        DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    ComPtr<ID3D12Resource> resizedOutput;
+    if (FAILED(hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE,
+            &resizedDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(&resizedOutput)))) {
+        std::fprintf(stderr, "[d3d12vp-test] resized output texture failed hr=0x%08lx\n",
+            static_cast<unsigned long>(hr));
+        return 1;
+    }
+    hr = processor.Process(1, input.Get(), DXGI_FORMAT_NV12, 0, false, kWidth, kHeight,
+        kWidth / 2, kHeight / 2, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        nullptr, 0, nullptr, 0, resizedOutput.Get(), queue.Get());
+    if (hr == S_FALSE) {
+        std::printf("[d3d12vp-test] resize key change skipped by driver\n");
+    } else if (FAILED(hr)) {
+        std::fprintf(stderr, "[d3d12vp-test] resized ProcessFrames failed hr=0x%08lx\n",
+            static_cast<unsigned long>(hr));
+        return 1;
+    } else {
+        std::printf("[d3d12vp-test] resize key change submitted\n");
+    }
+
     // Wait for the video queue via the graphics queue, then copy the output to
     // a readback buffer and verify the converted white pixel.
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT outputFootprint{};

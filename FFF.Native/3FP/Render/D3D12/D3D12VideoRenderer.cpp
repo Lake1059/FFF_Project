@@ -576,6 +576,7 @@ HRESULT D3D12VideoRenderer::ResetVideo() noexcept {
     nvidiaBridgeDisabled_ = false;
     for (auto& texture : textures_) Release(texture);
     Release(decodedTexture_);
+    decodedTextureFenceValue_ = 0;
     Release(elTexture_);
     for (auto& texture : nativeVpOutputs_) Release(texture);
     elPacked_ = false;
@@ -700,6 +701,7 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         if (retire) {
             if (FAILED(hr = Drain())) return hr;
             if (!decoded) Release(decodedTexture_);
+            if (!decoded) decodedTextureFenceValue_ = 0;
             for (UINT i = 0; i < VideoPlaneCount; ++i)
                 if (!planes[i].data) Release(textures_[i]);
         }
@@ -1016,6 +1018,13 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
     slot.elDecoded = elLease;
     hr = Execute(slot);
     if (FAILED(hr)) return hr;
+    if (replacePicture && decoded != nullptr) {
+        // The copy into decodedTexture_ was submitted on the graphics queue.
+        // Keep its fence so a non-direct native-VP call can put a queue wait
+        // before ProcessFrames instead of sampling a texture that is still
+        // being written (or has not reached COMMON yet).
+        decodedTextureFenceValue_ = slot.fence;
+    }
     if (elVerify_.enabled == 1 && elSurface) (void)VerifyElImport(elDecoded);
     if (surface && nvidiaSourceFence_ != nullptr) {
         hr = queue_->Signal(nvidiaSourceFence_.Get(), ++nvidiaSourceFenceValue_);
@@ -1943,7 +1952,8 @@ HRESULT D3D12VideoRenderer::TryNativeVideoProcess(const UINT index, const Pictur
         direct ? directDecoded_.Get() : decodedTexture_.resource.Get(), inputFormat,
         inputSubresource, inputAllSubresources,
         sourceWidth, sourceHeight, targetWidth, targetHeight, picture.colorSpace,
-        direct ? directFence_.Get() : nullptr, direct ? directFenceValue_ : 0,
+        direct ? directFence_.Get() : fence_.Get(),
+        direct ? directFenceValue_ : decodedTextureFenceValue_,
         fence_.Get(), draws_[index].fence, output.resource.Get(), queue_.Get());
     stats_.nativeVpCpu100ns += Elapsed100ns(start);
     if (hr == S_FALSE) return skip();

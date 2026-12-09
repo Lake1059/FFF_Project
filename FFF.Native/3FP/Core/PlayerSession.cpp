@@ -7,6 +7,9 @@
 #include <string_view>
 #include <atomic>
 #include <new>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <emmintrin.h>
 #include "3FP/Core/AvifIlocShim.h"
 #include "3FP/Core/GainMapProbe.h"
@@ -1055,26 +1058,81 @@ struct HardwareFormatSelection {
     std::uint32_t magic = HardwareFormatSelectionMagic;
     AVPixelFormat format = AV_PIX_FMT_NONE;
     AVBufferRef* frames = nullptr;
+
+    ~HardwareFormatSelection() {
+        if (frames != nullptr) av_buffer_unref(&frames);
+    }
 };
 
-HardwareFormatSelection* ActiveHardwareSelection = nullptr;
-HardwareFormatSelection ActiveHardwareSelectionStorage;
+// A get_format callback can run during avcodec_open2() and again lazily when
+// the first slice is parsed, on a different thread. The selection therefore
+// cannot be a single process-global record: two sessions (or a hardware trial
+// followed by a software retry) would overwrite it and reuse each other's
+// frames. Keep one ref-counted record per AVCodecContext instead, and release
+// the record through FreeDecoderContext before avcodec_free_context.
+std::mutex HardwareFormatSelectionsMutex;
+std::unordered_map<AVCodecContext*, std::shared_ptr<HardwareFormatSelection>>
+    HardwareFormatSelections;
+
+std::shared_ptr<HardwareFormatSelection> FindHardwareFormatSelection(
+    AVCodecContext* context) noexcept {
+    if (context == nullptr) return {};
+    try {
+        std::lock_guard lock(HardwareFormatSelectionsMutex);
+        const auto it = HardwareFormatSelections.find(context);
+        return it == HardwareFormatSelections.end()
+            ? std::shared_ptr<HardwareFormatSelection>{} : it->second;
+    } catch (...) {
+        return {};
+    }
+}
+
+bool RegisterHardwareFormatSelection(AVCodecContext* context,
+    const AVPixelFormat format, AVBufferRef* frames) noexcept {
+    if (context == nullptr) return false;
+    try {
+        auto selection = std::make_shared<HardwareFormatSelection>();
+        {
+            std::lock_guard lock(HardwareFormatSelectionsMutex);
+            HardwareFormatSelections[context] = selection;
+            selection->format = format;
+            selection->frames = frames; // ownership transfers to the record
+        }
+        // Kept for diagnostics and for callers that inspect opaque; the
+        // authoritative lookup is the per-context map above.
+        context->opaque = selection.get();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ReleaseHardwareFormatSelection(AVCodecContext* context) noexcept {
+    if (context == nullptr) return;
+    std::shared_ptr<HardwareFormatSelection> released;
+    try {
+        std::lock_guard lock(HardwareFormatSelectionsMutex);
+        const auto it = HardwareFormatSelections.find(context);
+        if (it != HardwareFormatSelections.end()) {
+            released = std::move(it->second);
+            HardwareFormatSelections.erase(it);
+        }
+    } catch (...) {
+    }
+    // `released` (and its frames ref) is destroyed after the lock is released.
+}
 
 AVPixelFormat SelectHardwareFormat(AVCodecContext* context, const AVPixelFormat* formats) {
+    auto selection = FindHardwareFormatSelection(context);
     static bool loggedEntry = false;
     if (!loggedEntry) {
         loggedEntry = true;
         std::fprintf(stderr, "[d3d12] get_format entry opaque=%p active=%p formats=",
-            static_cast<void*>(context->opaque), static_cast<void*>(ActiveHardwareSelection));
+            static_cast<void*>(context != nullptr ? context->opaque : nullptr),
+            static_cast<void*>(selection.get()));
         for (int i = 0; i < 8 && formats != nullptr && formats[i] != AV_PIX_FMT_NONE; ++i)
             std::fprintf(stderr, "%d,", static_cast<int>(formats[i]));
         std::fprintf(stderr, "\n");
-    }
-    auto* selection = ActiveHardwareSelection;
-    if (selection == nullptr) {
-        auto* opaque = static_cast<HardwareFormatSelection*>(context->opaque);
-        if (opaque != nullptr && opaque->magic == HardwareFormatSelectionMagic)
-            selection = opaque;
     }
     AVPixelFormat expected;
     static bool loggedSelection = false;
@@ -1892,6 +1950,12 @@ namespace {
 using FFFPlaybackTime::SaturatingAddInt64;
 using FFFPlaybackTime::SaturatingSubInt64;
 } // namespace
+
+void PlayerSession::FreeDecoderContext(AVCodecContext** context) noexcept {
+    if (context == nullptr || *context == nullptr) return;
+    ReleaseHardwareFormatSelection(*context);
+    avcodec_free_context(context);
+}
 
 std::int64_t PlayerSession::StreamTimestampPosition100ns(const AVFormatContext* owner,
     const std::int32_t streamIndex, const std::int64_t timestamp) const noexcept {
@@ -3632,7 +3696,7 @@ FFFResult PlayerSession::ClearExternalAudio() noexcept {
     Enqueue([this] {
         const auto position = state_.load() == FFF3FPState::Playing
             ? ClockPosition() : snapshot_.position100ns;
-        if (externalAudioDecoder_) avcodec_free_context(&externalAudioDecoder_);
+        if (externalAudioDecoder_) FreeDecoderContext(&externalAudioDecoder_);
         CloseFormat(&externalFormat_, externalFormatIo_);
         externalAudioStream_ = -1;
         externalAudioPath_.clear();
@@ -4114,7 +4178,7 @@ bool PlayerSession::RecoverVideoDevice() noexcept {
     ClearVideoQueue();
     if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
     if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
-    if (videoDecoder_ != nullptr) avcodec_free_context(&videoDecoder_);
+    if (videoDecoder_ != nullptr) FreeDecoderContext(&videoDecoder_);
 
     FFFResult result = FFFResult::DeviceFailure;
     {
@@ -6373,6 +6437,12 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         context->thread_type = FF_THREAD_SLICE;
     }
     AVBufferRef* customFramesRef = nullptr;
+    // External-texture frames get one ref for the codec context and one
+    // caller-owned ref that must outlive the lazy get_format callback.
+    // Texture-array frames are owned only by the codec context; the selection
+    // takes an extra ref in that case.
+    bool customFramesOwnedSeparately = false;
+    AVBufferRef* selectionFramesForLog = nullptr;
     void* const previousDecoderOpaque = context->opaque;
     if (result >= 0 && hardwareRequested) {
         // The decode part of hardware decoding is exactly one thread: FFmpeg drives the
@@ -6525,6 +6595,7 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
                         context->pix_fmt = AV_PIX_FMT_NONE;
                         context->hw_frames_ctx = av_buffer_ref(framesRef);
                         customFramesRef = framesRef;
+                        customFramesOwnedSeparately = true;
                         std::fprintf(stderr,
                             "[d3d12] external decoder textures enabled: %s %dx%d pool=%d\n",
                             swFormat == AV_PIX_FMT_P010 ? "P010" : "NV12",
@@ -6586,61 +6657,55 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
                 }
             }
         }
+        AVBufferRef* selectionFrames = nullptr;
         if (customFramesRef != nullptr) {
-            // The selection must outlive OpenDecoder(): FFmpeg calls
-            // get_format again lazily when the first slice is parsed.
-            ActiveHardwareSelectionStorage.format = selectedHardwareFormat;
-            ActiveHardwareSelectionStorage.frames = customFramesRef;
-            ActiveHardwareSelection = &ActiveHardwareSelectionStorage;
-            context->opaque = &ActiveHardwareSelectionStorage;
+            // External frames are caller-owned and not aliased by
+            // hw_frames_ctx, so the selection can take that ref directly.
+            // Texture-array frames are the codec context's ref, so the
+            // selection needs its own reference.
+            selectionFrames = customFramesOwnedSeparately
+                ? customFramesRef : av_buffer_ref(customFramesRef);
+            selectionFramesForLog = selectionFrames;
+        }
+        // The selection must outlive OpenDecoder(): FFmpeg calls get_format
+        // again lazily when the first slice is parsed. Register before open so
+        // both the eager and lazy callbacks resolve to this context only.
+        if (!RegisterHardwareFormatSelection(context, selectedHardwareFormat, selectionFrames)) {
+            if (selectionFrames != nullptr) av_buffer_unref(&selectionFrames);
+            selectionFramesForLog = nullptr;
+            customFramesRef = nullptr;
+            result = AVERROR(ENOMEM);
+        } else {
+            if (customFramesOwnedSeparately) customFramesRef = nullptr;
             std::fprintf(stderr,
                 "[d3d12] decoder open pre: selected=%d custom=%p hw_frames=%p opaque=%p pix_fmt=%d get_format=%p\n",
-                static_cast<int>(selectedHardwareFormat), static_cast<void*>(customFramesRef),
+                static_cast<int>(selectedHardwareFormat), static_cast<void*>(selectionFrames),
                 static_cast<void*>(context->hw_frames_ctx), static_cast<void*>(context->opaque),
                 static_cast<int>(context->pix_fmt), reinterpret_cast<void*>(context->get_format));
-        } else {
-            // FFmpeg's HEVC decoder resolves get_format lazily on the first
-            // slice, after avcodec_open2 returns. The integer stored in
-            // opaque is therefore not enough: keep a process-stable selection
-            // record alive so the lazy callback still sees the requested
-            // hardware format instead of a restored null opaque.
-            ActiveHardwareSelectionStorage.format = selectedHardwareFormat;
-            ActiveHardwareSelectionStorage.frames = nullptr;
-            ActiveHardwareSelection = &ActiveHardwareSelectionStorage;
-            context->opaque = &ActiveHardwareSelectionStorage;
         }
+    } else {
+        context->opaque = previousDecoderOpaque;
     }
     if (result >= 0) result = avcodec_open2(context, codec, nullptr);
-    // Keep the video selection alive for the first decoded slice. Opening the
-    // audio decoder must not clear it.
-    if (customFramesRef == nullptr && ActiveHardwareSelection != nullptr &&
-        ActiveHardwareSelection->frames == nullptr && !hardwareRequested) {
-        ActiveHardwareSelection = nullptr;
-    }
-    if (!hardwareRequested) context->opaque = previousDecoderOpaque;
-    if (result >= 0 && customFramesRef != nullptr) {
+    if (result >= 0 && hardwareRequested && selectionFramesForLog != nullptr) {
         const bool kept = context->hw_frames_ctx != nullptr &&
-            context->hw_frames_ctx->data == customFramesRef->data;
-        const auto* customFrames = reinterpret_cast<const AVHWFramesContext*>(customFramesRef->data);
+            context->hw_frames_ctx->data == selectionFramesForLog->data;
+        const auto* customFrames = reinterpret_cast<const AVHWFramesContext*>(
+            selectionFramesForLog->data);
         const auto* customHw = reinterpret_cast<const AVD3D12VAFramesContext*>(customFrames->hwctx);
         std::fprintf(stderr,
             "[d3d12] custom decoder frames context %s pool=%d flags=0x%x array=%p pix_fmt=%d\n",
             kept ? "kept" : "replaced by FFmpeg", customFrames->initial_pool_size,
             static_cast<unsigned>(customHw->flags), static_cast<void*>(customHw->texture_array),
             static_cast<int>(context->pix_fmt));
-        if (!kept) {
-            if (ActiveHardwareSelection == &ActiveHardwareSelectionStorage) {
-                ActiveHardwareSelectionStorage.frames = nullptr;
-                ActiveHardwareSelection = nullptr;
-            }
-            av_buffer_unref(&customFramesRef);
-        }
+        // A replaced pool is still retained by the selection until the context
+        // closes; the lazy callback may need to reattach it.
     }
     if (result < 0) {
         if (failureReason != nullptr && failureReason->empty())
             setFailure("FFmpeg could not open decoder " + std::string(codec->name == nullptr ? "unknown" : codec->name) +
                 ": " + FfmpegError(result));
-        avcodec_free_context(&context);
+        FreeDecoderContext(&context);
         return hardwareRequested ? FFFResult::NotSupported : FFFResult::FfmpegFailure;
     }
     *output = context;
@@ -6657,7 +6722,7 @@ FFFResult PlayerSession::LoadCoverArt() noexcept {
     auto result = OpenDecoder(format_, coverArtStream_, true, &decoder, -1, nullptr, false);
     if (result != FFFResult::Success) return result;
     AVFrame* frame = av_frame_alloc();
-    if (frame == nullptr) { avcodec_free_context(&decoder); return FFFResult::NativeFailure; }
+    if (frame == nullptr) { FreeDecoderContext(&decoder); return FFFResult::NativeFailure; }
     auto decodeResult = avcodec_send_packet(decoder, &stream->attached_pic);
     if (decodeResult >= 0) decodeResult = avcodec_receive_frame(decoder, frame);
     if (decodeResult == AVERROR(EAGAIN)) {
@@ -6672,7 +6737,7 @@ FFFResult PlayerSession::LoadCoverArt() noexcept {
         else result = videoRenderer_.Render(coverArtFrame_, HdrProcessor::kUnknownFrameIndex, true, true);
     }
     av_frame_free(&frame);
-    avcodec_free_context(&decoder);
+    FreeDecoderContext(&decoder);
     return result;
 }
 
@@ -6820,7 +6885,7 @@ FFFResult PlayerSession::OpenHardwareVideoDecoder(AVFormatContext* owner, const 
                     if (candidateFailure.empty())
                         candidateFailure = "The GPU decoder produced no frame from this stream.";
                     lastFailure = std::move(candidateFailure);
-                    avcodec_free_context(&candidate);
+                    FreeDecoderContext(&candidate);
                     continue;
                 }
                 *output = candidate;
@@ -7869,7 +7934,7 @@ FFFResult PlayerSession::DecodeInitialFrame(std::string* detailOut) noexcept {
                             }
                         }
                     }
-                    avcodec_free_context(&low);
+                    FreeDecoderContext(&low);
                 }
             }
             // The first packet is consumed; feed it to the real decoder here so
@@ -8344,7 +8409,7 @@ void PlayerSession::EvaluateDecoderLoad() noexcept {
     }
     const auto resume = std::max<std::int64_t>(0, snapshot_.position100ns);
     StopSoftwareVideoDecode();
-    avcodec_free_context(&videoDecoder_);
+    FreeDecoderContext(&videoDecoder_);
     videoDecoder_ = replacement;
     if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
     if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
@@ -8707,7 +8772,7 @@ bool PlayerSession::ReopenHardwareVideoDecoderForRecovery() noexcept {
     ClearVideoQueue();
     if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
     if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
-    if (videoDecoder_ != nullptr) avcodec_free_context(&videoDecoder_);
+    if (videoDecoder_ != nullptr) FreeDecoderContext(&videoDecoder_);
     videoDecoder_ = replacement;
     // The new context has its own skip_frame; re-apply the ladder on the next tick.
     appliedSkipDecoder_ = nullptr;
@@ -8756,7 +8821,7 @@ FFFResult PlayerSession::FallbackToSoftwareVideoDecoder(const char* reason) noex
         -1, nullptr, false);
     if (openResult != FFFResult::Success) return openResult;
     const auto resumePosition = std::max<std::int64_t>(0, snapshot_.position100ns);
-    avcodec_free_context(&videoDecoder_);
+    FreeDecoderContext(&videoDecoder_);
     videoDecoder_ = softwareDecoder;
     if (videoDecodeFrame_ != nullptr) av_frame_unref(videoDecodeFrame_);
     if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
@@ -9529,7 +9594,7 @@ bool PlayerSession::EnsurePassthroughParser(const int avCodecId) noexcept {
         // MKV/MP4 the blocks are frame-aligned for these codecs; the defensive
         // merge only matters for pathological splitters, and a missing parser
         // must not disable the route outright (the module re-checks sync).
-        avcodec_free_context(&ptParserCodecCtx_);
+        FreeDecoderContext(&ptParserCodecCtx_);
         ptParser_ = nullptr;
         return false;
     }
@@ -9539,7 +9604,7 @@ bool PlayerSession::EnsurePassthroughParser(const int avCodecId) noexcept {
 void PlayerSession::ReleasePassthroughParserState() noexcept {
     if (ptParser_) av_parser_close(ptParser_);
     ptParser_ = nullptr;
-    if (ptParserCodecCtx_) avcodec_free_context(&ptParserCodecCtx_);
+    if (ptParserCodecCtx_) FreeDecoderContext(&ptParserCodecCtx_);
     ptParserCodecId_ = 0;
     ptParserAvCodecId_ = -1;
 }
@@ -10303,7 +10368,7 @@ void PlayerSession::ReleaseSoftwareVideoDecoderForPause() noexcept {
     // join it before the context disappears. The visible queue is already
     // trimmed, so the only survivor is the picture the renderer is showing.
     StopSoftwareVideoDecode();
-    avcodec_free_context(&videoDecoder_);
+    FreeDecoderContext(&videoDecoder_);
     videoDecoderReleasedForPause_ = true;
 }
 
@@ -10311,7 +10376,7 @@ bool PlayerSession::RestoreSoftwareVideoDecoderAfterPause() noexcept {
     if (!videoDecoderReleasedForPause_) return true;
     if (format_ == nullptr || videoStream_ < 0 ||
         videoStream_ >= static_cast<std::int32_t>(format_->nb_streams)) return false;
-    if (videoDecoder_ != nullptr) avcodec_free_context(&videoDecoder_);
+    if (videoDecoder_ != nullptr) FreeDecoderContext(&videoDecoder_);
     const auto result = OpenDecoder(format_, videoStream_, true, &videoDecoder_,
         -1, nullptr, false);
     if (result != FFFResult::Success || videoDecoder_ == nullptr) {
@@ -10456,7 +10521,7 @@ FFFResult PlayerSession::OpenAuxiliaryDecoder() noexcept {
     }
     if (auxDecodeFrame_ == nullptr) auxDecodeFrame_ = av_frame_alloc();
     if (auxDecodeFrame_ == nullptr) {
-        avcodec_free_context(&auxDecoder_);
+        FreeDecoderContext(&auxDecoder_);
         auxDecoderIsHardware_ = false;
         auxStream_ = -1;
         return FFFResult::NativeFailure;
@@ -10506,7 +10571,7 @@ void PlayerSession::CloseAuxiliaryLayer() noexcept {
         auxCompositionRing_.clear();
     }
     if (auxDecodeFrame_ != nullptr) av_frame_free(&auxDecodeFrame_);
-    if (auxDecoder_ != nullptr) avcodec_free_context(&auxDecoder_);
+    if (auxDecoder_ != nullptr) FreeDecoderContext(&auxDecoder_);
     auxStream_ = -1;
     auxOpenAttempted_ = false;
     auxCatchUpSuspended_ = false;
@@ -11790,7 +11855,7 @@ void PlayerSession::DisableFailedInternalAudio(const FFFResult result, std::stri
     try {
         const auto failedStream = audioStream_;
         const auto position = std::max<std::int64_t>(0, snapshot_.position100ns);
-        if (audioDecoder_ != nullptr) avcodec_free_context(&audioDecoder_);
+        if (audioDecoder_ != nullptr) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
         ReleasePassthroughTrack();
         if (audioDecodeFrame_ != nullptr) av_frame_unref(audioDecodeFrame_);
@@ -13758,7 +13823,7 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
     if (result != FFFResult::Success) { ReportError(result, "Could not open the selected media stream.", "select-stream"); return; }
     if (video) {
         StopSoftwareVideoDecode();
-        if (videoDecoder_) avcodec_free_context(&videoDecoder_);
+        if (videoDecoder_) FreeDecoderContext(&videoDecoder_);
         videoDecoder_ = replacement; videoStream_ = index;
         // A track switch drops the old decoder's reference chain. A fresh hardware
         // context must start on a keyframe, not on the next packet in the old GOP.
@@ -13787,7 +13852,7 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         cacheSeekActive_ = false;
     }
     else {
-        if (audioDecoder_) avcodec_free_context(&audioDecoder_);
+        if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
         // The previous track's passthrough ownership dies with it: the new track
         // re-arms below (module reset happens in the release, bursts stop here).
@@ -13808,7 +13873,7 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         // must release it. No fallback is needed here -- if IAMF cannot be opened we
         // have already opened the FFmpeg decoder above.
         if (TryOpenIamfAudioDecoder()) {
-            avcodec_free_context(&audioDecoder_);
+            FreeDecoderContext(&audioDecoder_);
         } else {
             ArmPassthroughForTrack(format_->streams[index]);
         }
@@ -13864,13 +13929,13 @@ void PlayerSession::DoLoadExternalAudio(std::string path, const std::int32_t req
         const auto audioResult = RecreateAudioRenderer(audioEndpointId_, audioExclusive_,
             snapshot_.state != FFF3FPState::Playing, audioError);
         if (audioResult != FFFResult::Success) {
-            avcodec_free_context(&replacementDecoder);
+            FreeDecoderContext(&replacementDecoder);
             CloseFormat(&replacementFormat, replacementIo);
             ReportError(audioResult, std::move(audioError), "external-audio");
             return;
         }
     }
-    if (externalAudioDecoder_) avcodec_free_context(&externalAudioDecoder_); CloseFormat(&externalFormat_, externalFormatIo_);
+    if (externalAudioDecoder_) FreeDecoderContext(&externalAudioDecoder_); CloseFormat(&externalFormat_, externalFormatIo_);
     externalFormat_ = replacementFormat; externalAudioDecoder_ = replacementDecoder; externalAudioStream_ = index;
     externalFormatIo_ = std::move(replacementIo);
     externalAudioOffset100ns_ = offset; externalAudioPath_ = std::move(path);
@@ -13942,9 +14007,9 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     } else {
         videoRenderer_.Close(true);
     }
-    if (externalAudioDecoder_) avcodec_free_context(&externalAudioDecoder_); CloseFormat(&externalFormat_, externalFormatIo_);
+    if (externalAudioDecoder_) FreeDecoderContext(&externalAudioDecoder_); CloseFormat(&externalFormat_, externalFormatIo_);
     CloseAuxiliaryLayer();
-    if (videoDecoder_) avcodec_free_context(&videoDecoder_);
+    if (videoDecoder_) FreeDecoderContext(&videoDecoder_);
     videoDecoderReleasedForPause_ = false;
     // Drop the worker-side tap view before the decoder/frame it feeds: the
     // shared_ptr in asrTap_ may outlive this close (a host read can still hold
@@ -13952,7 +14017,7 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     if (asrAheadWorker_)
         asrAheadWorker_->Update(nullptr, nullptr, -1, snapshot_.timelineGeneration, 0, 0);
     asrTapWorker_.reset();
-    if (audioDecoder_) avcodec_free_context(&audioDecoder_);
+    if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
     ReleaseIamfDecoder();
     // The track (and its passthrough ownership) ends with the media. The
     // renderer was stopped above, so no burst can be inside the module here.
@@ -15179,3 +15244,4 @@ bool PlayerSession::NormalizeLocalPath(const char* path, std::string& normalized
 bool PlayerSession::NormalizeNetworkPath(const char* path, std::string& normalized, std::string& error) noexcept {
     return NormalizeMediaPath(path, true, normalized, error);
 }
+
