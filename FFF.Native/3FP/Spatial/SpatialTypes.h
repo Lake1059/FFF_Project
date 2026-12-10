@@ -225,6 +225,12 @@ struct SpatialRenderConfig {
     float hrtfItdScale = 1.0f;
     float hrtfBrightnessDb = 0.0f;
     float hrtfCrossfeed = 0.0f;
+    bool bassManagement = false;
+    float bassCrossoverHz = 80.0f;
+    float bassGainDb = 0.0f;
+    bool limiter = false;
+    float limiterThresholdDb = -1.0f;
+    float limiterReleaseMs = 120.0f;
 };
 
 class SpatialRenderBuffer {

@@ -39,11 +39,15 @@ private:
         std::string& error) noexcept;
     bool RenderBinaural(const SpatialRenderBuffer& bus, SpatialRenderBuffer& output,
         std::string& error) noexcept;
+    void ApplyBassManagement(SpatialRenderBuffer& bus) noexcept;
+    void ApplyLimiter(SpatialRenderBuffer& output) noexcept;
     void ApplyMasterGain(SpatialRenderBuffer& output) const noexcept;
     void PublishScene(const SpatialFrame& frame, Route route) noexcept;
 
     SpatialRenderConfig config_{};
     SpatialRenderBuffer bus_;
+    std::vector<float> bassLowState_;
+    float limiterEnvelope_ = 0.0f;
     struct BinauralState;
     std::unique_ptr<BinauralState> binaural_;
     mutable std::mutex sceneMutex_;

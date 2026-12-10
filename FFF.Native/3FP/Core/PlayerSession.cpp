@@ -9751,6 +9751,8 @@ void PlayerSession::ReleaseIamfDecoder() noexcept {
 
 void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {
     licensedSpatialPending_ = false;
+    if (spatialInput_ != nullptr) spatialInput_->Close();
+    spatialInput_.reset();
     if (licensedSpatial_ != nullptr) licensedSpatial_->Close();
     licensedSpatial_.reset();
     {
@@ -9812,8 +9814,8 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
     if (decision.route != FFFPlayer::Spatial::CodecRoute::Licensed &&
         decision.route != FFFPlayer::Spatial::CodecRoute::Passthrough) return false;
     if (licensedSpatial_ != nullptr && licensedSpatial_->HasStream()) return true;
+    if (spatialInput_ != nullptr && spatialInput_->HasStream()) return true;
 
-    auto host = std::make_unique<FFFPlayer::Spatial::LicensedSpatialHost>();
     std::string error;
     std::string modulePath;
     {
@@ -9821,7 +9823,72 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
         modulePath = licensedSpatialModulePath_;
     }
     if (modulePath.empty()) modulePath = LicensedSpatialModulePathUtf8();
-    if (modulePath.empty() || !host->Open(modulePath, error)) {
+    if (modulePath.empty()) {
+        ReportError(FFFResult::NotSupported,
+            "This track needs an authorized spatial module, but no module is installed.",
+            "audio-track");
+        return false;
+    }
+
+    const auto codecId = static_cast<std::int32_t>(
+        format_->streams[audioStream_]->codecpar->codec_id);
+    const auto* stream = format_->streams[audioStream_];
+    const auto* parameters = stream->codecpar;
+    std::uint32_t targetChannels = 2;
+    std::uint32_t targetRate = static_cast<std::uint32_t>(std::max(0, parameters->sample_rate));
+    if (audioRenderer_ != nullptr) {
+        targetChannels = audioRenderer_->OutputChannels();
+        targetRate = audioRenderer_->OutputSampleRate();
+    }
+    if (targetChannels == 0) targetChannels = 2;
+    if (targetRate == 0) targetRate = 48000;
+
+    // Prefer the input-only v2 contract: the module decodes the carrier into
+    // elements and 3FP renders them. Modules that only implement v1 still work
+    // through the fallback below, but do not get the unified engine.
+    auto inputHost = std::make_unique<FFFPlayer::Spatial::SpatialInputHost>();
+    if (inputHost->Open(modulePath, error)) {
+        if (!inputHost->IsAuthorized(codecId)) {
+            ReportError(FFFResult::NotSupported,
+                std::string("The spatial module is present but is not authorized for ") +
+                    decision.family + ".",
+                "audio-track");
+            return false;
+        }
+        FFF3FP_SIOpenDesc inputDesc{};
+        inputDesc.size = sizeof(inputDesc);
+        inputDesc.version = FFF3FP_SI_API_VERSION;
+        inputDesc.codecId = codecId;
+        inputDesc.sourceSampleRate = static_cast<std::uint32_t>(
+            std::max(0, parameters->sample_rate));
+        inputDesc.sourceChannels = static_cast<std::uint32_t>(
+            std::max(0, parameters->ch_layout.nb_channels));
+        inputDesc.sourceLayout = static_cast<std::uint32_t>(
+            FFFPlayer::Spatial::LayoutForChannels(inputDesc.sourceChannels));
+        inputDesc.outputSampleRate = targetRate;
+        inputDesc.outputChannels = targetChannels;
+        inputDesc.outputLayout = static_cast<std::uint32_t>(
+            FFFPlayer::Spatial::LayoutForChannels(targetChannels));
+        inputDesc.headphone = targetChannels == 2 ? 1u : 0u;
+        inputDesc.extradata = parameters->extradata;
+        inputDesc.extradataSize = static_cast<std::uint32_t>(
+            std::max(0, parameters->extradata_size));
+        if (inputHost->OpenStream(inputDesc, error)) {
+            spatialInput_ = std::move(inputHost);
+            licensedSpatial_.reset();
+            RefreshLicensedSpatialSceneCache();
+            Emit(FFF3FPEvent::DeviceChanged,
+                "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"inputV2\":true,\"module\":\"" +
+                EscapeJson(spatialInput_->Name()) + "\",\"codec\":\"" +
+                EscapeJson(decision.family) + "\"}");
+            return true;
+        }
+    }
+
+    // v1 fallback: module renders, kernel routes finished PCM.
+    error.clear();
+    auto host = std::make_unique<FFFPlayer::Spatial::LicensedSpatialHost>();
+    if (!host->Open(modulePath, error)) {
         ReportError(FFFResult::NotSupported,
             error.empty()
                 ? std::string("This track needs an authorized spatial module, but no module is installed.")
@@ -9829,8 +9896,6 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
             "audio-track");
         return false;
     }
-    const auto codecId = static_cast<std::int32_t>(
-        format_->streams[audioStream_]->codecpar->codec_id);
     if (!host->IsAuthorized(codecId)) {
         ReportError(FFFResult::NotSupported,
             std::string("The spatial module is present but is not authorized for ") +
@@ -9839,18 +9904,8 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
         return false;
     }
 
-    const auto* stream = format_->streams[audioStream_];
-    const auto* parameters = stream->codecpar;
-    std::uint32_t targetChannels = 2;
-    std::uint32_t targetRate = static_cast<std::uint32_t>(std::max(0, parameters->sample_rate));
-    std::uint32_t route = FFF3FP_LS_ROUTE_PCM_BINAURAL;
-    if (audioRenderer_ != nullptr) {
-        targetChannels = audioRenderer_->OutputChannels();
-        targetRate = audioRenderer_->OutputSampleRate();
-        route = targetChannels == 2 ? FFF3FP_LS_ROUTE_PCM_BINAURAL : FFF3FP_LS_ROUTE_PCM_BED;
-    }
-    if (targetChannels == 0) targetChannels = 2;
-    if (targetRate == 0) targetRate = 48000;
+    std::uint32_t route = targetChannels == 2
+        ? FFF3FP_LS_ROUTE_PCM_BINAURAL : FFF3FP_LS_ROUTE_PCM_BED;
 
     FFF3FP_LSStreamDesc desc{};
     desc.size = sizeof(desc);
@@ -9871,6 +9926,7 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
         return false;
     }
     licensedSpatial_ = std::move(host);
+    spatialInput_.reset();
     RefreshLicensedSpatialSceneCache();
     Emit(FFF3FPEvent::DeviceChanged,
         "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"module\":\"" +
@@ -9880,6 +9936,59 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
 }
 
 bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept {
+    if (spatialInput_ != nullptr && spatialInput_->HasStream()) {
+        if (packet == nullptr || packet->size <= 0) return true;
+        auto position = AV_NOPTS_VALUE;
+        const auto timestamp = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+        if (timestamp != AV_NOPTS_VALUE)
+            position = StreamTimestampPosition100ns(format_, audioStream_, timestamp);
+        std::string error;
+        if (!spatialInput_->PushPacket(packet->data, static_cast<std::uint32_t>(packet->size),
+                position, 0, error)) {
+            ++snapshot_.decodeErrors;
+            HandleInternalAudioDecodeFailure(FFFResult::FfmpegFailure,
+                error.empty() ? "The spatial input module failed to decode." : error);
+            return true;
+        }
+        for (;;) {
+            FFFPlayer::Spatial::SpatialFrame spatialFrame;
+            bool needMore = false;
+            bool endOfStream = false;
+            if (!spatialInput_->ReadFrame(spatialFrame, needMore, endOfStream, error)) {
+                if (needMore || endOfStream) break;
+                ++snapshot_.decodeErrors;
+                HandleInternalAudioDecodeFailure(FFFResult::FfmpegFailure,
+                    error.empty() ? "The spatial input module failed to return a frame." : error);
+                return true;
+            }
+            if (spatialFrame.frames == 0 || spatialFrame.elements.empty()) continue;
+            if (!EnsureSpatialAudioBridge(error)) {
+                ++snapshot_.decodeErrors;
+                HandleInternalAudioDecodeFailure(FFFResult::FfmpegFailure,
+                    error.empty() ? "The spatial renderer could not be configured." : error);
+                return true;
+            }
+            AVFrame* rendered = spatialAudioBridge_->ProcessSpatialFrame(spatialFrame, error);
+            if (rendered == nullptr) {
+                ++snapshot_.decodeErrors;
+                HandleInternalAudioDecodeFailure(FFFResult::FfmpegFailure,
+                    error.empty() ? "The spatial renderer failed." : error);
+                return true;
+            }
+            const auto framePosition = spatialFrame.pts != 0 ? spatialFrame.pts : position;
+            if (framePosition != AV_NOPTS_VALUE && audioStream_ >= 0 &&
+                audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
+                rendered->pts = av_rescale_q(framePosition,
+                    AVRational{1, static_cast<int>(TicksPerSecond)},
+                    format_->streams[audioStream_]->time_base);
+                rendered->best_effort_timestamp = rendered->pts;
+            }
+            QueueAudioFrame(rendered, format_, audioStream_);
+            av_frame_free(&rendered);
+        }
+        return true;
+    }
+
     if (licensedSpatial_ == nullptr || !licensedSpatial_->HasStream()) return false;
     if (packet == nullptr || packet->size <= 0) return true;
     auto position = AV_NOPTS_VALUE;
@@ -13589,6 +13698,12 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
         // pre-seek object tail is emitted against the new timeline.
         std::string flushError;
         (void)licensedSpatial_->Flush(flushError);
+    }
+    if (spatialInput_ != nullptr && spatialInput_->HasStream()) {
+        std::string flushError;
+        if (!spatialInput_->Seek(position, flushError))
+            (void)spatialInput_->Flush(flushError);
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->Reset();
     }
     if (audioRenderer_) audioRenderer_->Reset(position);
     seekProfile.Mark("flush");

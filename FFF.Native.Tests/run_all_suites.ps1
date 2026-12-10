@@ -103,6 +103,8 @@ $Suites = @(
     @{ Name = "SpatialBridgeTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib", "swresample-7.lib"); SysLibs = @(); Extra = @("3FP\Audio\SpatialAudioBridge.cpp", "3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp"); Args = @() },
     # LicensedSpatialHostTests: mock module DLL is built by build_spatial_mock.ps1.
     @{ Name = "LicensedSpatialHostTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\LicensedSpatialHost.cpp"); Args = @("SpatialMockModule.dll") },
+    # SpatialInputHostTests: same test DLL, v2 input-only element contract.
+    @{ Name = "SpatialInputHostTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\SpatialInputHost.cpp"); Args = @("SpatialMockModule.dll") },
     # D3D12VideoProcessTests: real D3D12 hardware probe; no media or FFF.Native.lib.
     @{ Name = "D3D12VideoProcessTests"; Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @("d3d12.lib", "dxgi.lib"); Extra = @("3FP\Render\D3D12\D3D12VideoProcessor.cpp"); Args = @() },
     # D3D12NativeVpRenderTests: native player A/B, shader vs fixed-function VP.

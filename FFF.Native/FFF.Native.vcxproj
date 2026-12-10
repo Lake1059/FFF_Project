@@ -166,8 +166,10 @@
     <ClInclude Include="3FP\Api\FFF.Player.AudioTap.h" />
     <ClInclude Include="3FP\Api\FFF.Player.Spatial.h" />
     <ClInclude Include="3FP\Api\FFF.Player.LicensedSpatial.h" />
+    <ClInclude Include="3FP\Api\FFF.Player.SpatialInput.h" />
     <ClInclude Include="3FP\Audio\CodecRouter.h" />
     <ClInclude Include="3FP\Audio\LicensedSpatialHost.h" />
+    <ClInclude Include="3FP\Audio\SpatialInputHost.h" />
     <ClInclude Include="3FP\Audio\SpatialAudioBridge.h" />
     <ClInclude Include="3FP\Spatial\SpatialTypes.h" />
     <ClInclude Include="3FP\Spatial\SpatialEngine.h" />
@@ -256,6 +258,7 @@
     <ClCompile Include="3FP\Audio\AudioPassthrough.cpp" />
     <ClCompile Include="3FP\Audio\CodecRouter.cpp" />
     <ClCompile Include="3FP\Audio\LicensedSpatialHost.cpp" />
+    <ClCompile Include="3FP\Audio\SpatialInputHost.cpp" />
     <ClCompile Include="3FP\Audio\SpatialAudioBridge.cpp" />
     <ClCompile Include="3FP\Spatial\SpatialTypes.cpp" />
     <ClCompile Include="3FP\Spatial\SpatialEngine.cpp" />

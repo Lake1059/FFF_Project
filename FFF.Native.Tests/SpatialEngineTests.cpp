@@ -217,6 +217,41 @@ void TestBinauralHeadphone() {
 }
 
 
+void TestBassManagement() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Layout5_1, 6);
+    config.bassManagement = true;
+    config.bassCrossoverHz = 80.0f;
+    config.bassGainDb = 0.0f;
+    Check(engine.Configure(config, error), "configure bass management");
+
+    BedFixture fixture(LayoutId::Layout5_1, {0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, 512);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process bass-managed bed");
+    Check(output.Plane(3)[511] > 0.1f, "bass is routed to LFE");
+    Check(output.Plane(0)[511] < 0.1f, "low frequency is removed from FL");
+    Check(engine.Snapshot().capabilities.bassManagement, "bass management capability");
+}
+
+void TestLimiter() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.limiter = true;
+    config.limiterThresholdDb = -6.0f;
+    Check(engine.Configure(config, error), "configure limiter");
+
+    BedFixture fixture(LayoutId::Stereo, {1.0f, 1.0f}, 64);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process limited bed");
+    const auto threshold = std::pow(10.0f, -6.0f / 20.0f);
+    Check(output.Plane(0)[0] <= threshold + 1.0e-4f, "left is limited");
+    Check(output.Plane(1)[0] <= threshold + 1.0e-4f, "right is limited");
+    Check(engine.Snapshot().capabilities.limiter, "limiter capability");
+}
+
+
 void TestInvalidConfig() {
     SpatialEngine engine;
     std::string error;
@@ -236,9 +271,11 @@ int main() {
     TestPreSpatializedBed();
     TestHoaDecode();
     TestBinauralHeadphone();
+    TestBassManagement();
+    TestLimiter();
     TestInvalidConfig();
     if (failures == 0) {
-        std::printf("[spatial-engine-test] PASS: unified frame + bed + object + HOA + binaural + snapshot\n");
+        std::printf("[spatial-engine-test] PASS: frame + bed + object + HOA + binaural + bass + limiter\n");
         return 0;
     }
     return 1;

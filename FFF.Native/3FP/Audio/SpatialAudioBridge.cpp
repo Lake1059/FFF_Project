@@ -290,6 +290,42 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
     return output;
 }
 
+AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
+    std::string& error) noexcept {
+    if (impl_->config.sampleRate == 0 || impl_->config.outputChannels == 0) {
+        error = "SpatialAudioBridge: not configured";
+        return nullptr;
+    }
+    if (frame.sampleRate != impl_->config.sampleRate) {
+        error = "SpatialAudioBridge: spatial frame sample rate does not match the endpoint";
+        return nullptr;
+    }
+    SpatialRenderBuffer rendered;
+    if (!impl_->engine.Process(frame, rendered, error)) return nullptr;
+
+    AVFrame* output = av_frame_alloc();
+    if (output == nullptr) {
+        error = "SpatialAudioBridge: cannot allocate the rendered frame";
+        return nullptr;
+    }
+    output->format = AV_SAMPLE_FMT_FLTP;
+    output->sample_rate = static_cast<int>(impl_->config.sampleRate);
+    av_channel_layout_default(&output->ch_layout, static_cast<int>(impl_->config.outputChannels));
+    output->nb_samples = static_cast<int>(rendered.Frames());
+    if (av_frame_get_buffer(output, 32) < 0) {
+        av_frame_free(&output);
+        error = "SpatialAudioBridge: cannot allocate rendered planes";
+        return nullptr;
+    }
+    for (std::uint32_t channel = 0; channel < rendered.Channels(); ++channel) {
+        std::memcpy(output->extended_data[channel], rendered.Plane(channel),
+            static_cast<std::size_t>(rendered.Frames()) * sizeof(float));
+    }
+    av_dict_set(&output->metadata, kSpatialProcessedMetadata, "1", 0);
+    output->pts = AV_NOPTS_VALUE;
+    return output;
+}
+
 void SpatialAudioBridge::Reset() noexcept {
     impl_->engine.Reset();
     impl_->ResetConverter();

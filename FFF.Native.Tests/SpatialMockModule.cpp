@@ -3,8 +3,10 @@
 // without shipping any licensed decoder in the kernel tree.
 
 #include "3FP/Api/FFF.Player.LicensedSpatial.h"
+#include "3FP/Api/FFF.Player.SpatialInput.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -91,10 +93,148 @@ const FFF3FP_LicensedSpatialApi kApi{
     CloseStream,
     Destroy,
 };
+
+// ---- v2 input-only mock ------------------------------------------------
+struct MockInputStream {
+    FFF3FP_SIOpenDesc desc{};
+    float planes[6][64]{};
+    const float* pointers[6]{};
+    bool pending = false;
+    std::int64_t pts = 0;
+};
+
+std::int32_t SI_IsAuthorized(void*, const std::int32_t codecId) noexcept {
+    return codecId == 0x15003 || codecId == 0x15004;
+}
+
+std::int32_t SI_OpenStream(void*, const FFF3FP_SIOpenDesc* desc, void** stream) noexcept {
+    if (desc == nullptr || stream == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    auto* opened = new (std::nothrow) MockInputStream();
+    if (opened == nullptr) return FFF3FP_SI_DECODE_ERROR;
+    opened->desc = *desc;
+    for (int channel = 0; channel < 6; ++channel) {
+        for (auto& sample : opened->planes[channel]) sample = 0.25f;
+        opened->pointers[channel] = opened->planes[channel];
+    }
+    *stream = opened;
+    return FFF3FP_SI_OK;
+}
+
+std::int32_t SI_PushPacket(void* stream, const std::uint8_t* data,
+    const std::uint32_t size, const std::int64_t position100ns,
+    const std::uint32_t flags) noexcept {
+    auto* opened = static_cast<MockInputStream*>(stream);
+    if (opened == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    if ((flags & FFF3FP_SI_PACKET_FLUSH) != 0 || data == nullptr || size == 0) {
+        opened->pending = false;
+        return FFF3FP_SI_OK;
+    }
+    opened->pending = true;
+    opened->pts = position100ns;
+    return FFF3FP_SI_OK;
+}
+
+std::int32_t SI_ReadFrame(void* stream, FFF3FP_SIFrame* frame) noexcept {
+    auto* opened = static_cast<MockInputStream*>(stream);
+    if (opened == nullptr || frame == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    *frame = {};
+    frame->size = sizeof(*frame);
+    frame->version = FFF3FP_SI_API_VERSION;
+    if (!opened->pending) return FFF3FP_SI_NEED_MORE_INPUT;
+    frame->sampleRate = opened->desc.outputSampleRate != 0
+        ? opened->desc.outputSampleRate : 48000;
+    frame->frames = 64;
+    frame->elementCount = 1;
+    frame->position100ns = opened->pts;
+    auto& element = frame->elements[0];
+    element.size = sizeof(element);
+    element.version = FFF3FP_SI_API_VERSION;
+    element.id = 1;
+    element.type = FFF3FP_SI_ELEMENT_BED;
+    element.channels = 6;
+    element.layout = FFF3FP_SI_LAYOUT_5_1;
+    element.bedPolicy = FFF3FP_SI_BED_AUTO;
+    element.frames = 64;
+    element.planar = opened->pointers;
+    element.gainDb = 0.0f;
+    opened->pending = false;
+    return FFF3FP_SI_OK;
+}
+
+std::int32_t SI_Seek(void* stream, std::int64_t) noexcept {
+    auto* opened = static_cast<MockInputStream*>(stream);
+    if (opened == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    opened->pending = false;
+    return FFF3FP_SI_OK;
+}
+
+std::int32_t SI_Flush(void* stream) noexcept {
+    auto* opened = static_cast<MockInputStream*>(stream);
+    if (opened == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    opened->pending = false;
+    return FFF3FP_SI_OK;
+}
+
+std::int32_t SI_GetCapabilities(void*, std::uint32_t* flags) noexcept {
+    if (flags == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    *flags = FFF3FP_SI_CAP_OBJECT_POSITION | FFF3FP_SI_CAP_OBJECT_WIDTH |
+        FFF3FP_SI_CAP_OBJECT_DIVERGENCE | FFF3FP_SI_CAP_HOA |
+        FFF3FP_SI_CAP_SCENE;
+    return FFF3FP_SI_OK;
+}
+
+std::int32_t SI_GetLatency(void*, std::uint32_t* frames) noexcept {
+    if (frames == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    *frames = 64;
+    return FFF3FP_SI_OK;
+}
+
+std::int32_t SI_GetScene(void* stream, FFF3FP_SIScene* scene) noexcept {
+    if (stream == nullptr || scene == nullptr) return FFF3FP_SI_INVALID_ARGUMENT;
+    *scene = {};
+    scene->size = sizeof(*scene);
+    scene->version = FFF3FP_SI_API_VERSION;
+    std::snprintf(scene->inputName, sizeof(scene->inputName), "%s", "SpatialInputMock");
+    scene->capabilities = FFF3FP_SI_CAP_OBJECT_POSITION | FFF3FP_SI_CAP_OBJECT_WIDTH |
+        FFF3FP_SI_CAP_OBJECT_DIVERGENCE | FFF3FP_SI_CAP_HOA | FFF3FP_SI_CAP_SCENE;
+    scene->elementCount = 1;
+    scene->elements[0].id = 1;
+    scene->elements[0].type = FFF3FP_SI_ELEMENT_BED;
+    scene->elements[0].channels = 6;
+    scene->elements[0].layout = FFF3FP_SI_LAYOUT_5_1;
+    return FFF3FP_SI_OK;
+}
+
+void SI_CloseStream(void* stream) noexcept { delete static_cast<MockInputStream*>(stream); }
+void SI_Destroy(void*) noexcept {}
+
+const FFF3FP_SpatialInputApi kInputApi{
+    sizeof(FFF3FP_SpatialInputApi),
+    FFF3FP_SI_API_VERSION,
+    nullptr,
+    "SpatialInputMock",
+    SI_IsAuthorized,
+    SI_OpenStream,
+    SI_PushPacket,
+    SI_ReadFrame,
+    SI_Seek,
+    SI_Flush,
+    SI_GetCapabilities,
+    SI_GetLatency,
+    SI_GetScene,
+    SI_CloseStream,
+    SI_Destroy,
+};
 } // namespace
 
 extern "C" __declspec(dllexport) const FFF3FP_LicensedSpatialApi*
 FFF3FP_GetLicensedSpatialApi(const std::uint32_t hostVersion) {
     if (hostVersion != FFF3FP_LS_API_VERSION) return nullptr;
     return &kApi;
+}
+
+extern "C" __declspec(dllexport) const FFF3FP_SpatialInputApi*
+FFF3FP_GetSpatialInputApi(const std::uint32_t hostVersion) {
+    if (hostVersion != FFF3FP_SI_API_VERSION) return nullptr;
+    return &kInputApi;
 }

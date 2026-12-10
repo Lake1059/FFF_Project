@@ -24,6 +24,7 @@
 // dependent substreams and never mixes them (see IamfAudioDecoder.h).
 #include "3FP/Audio/IamfAudioDecoder.h"
 #include "3FP/Audio/LicensedSpatialHost.h"
+#include "3FP/Audio/SpatialInputHost.h"
 #include "3FP/Audio/SpatialAudioBridge.h"
 #include "3FP/Render/VideoRenderer.h"
 #include "Shared/Ffmpeg/SharedFileInput.h"
@@ -840,6 +841,9 @@ private:
     // Licensed spatial module host. Non-null only while an authorization-gated
     // track is open through a module; the body never decodes that carrier.
     std::unique_ptr<FFFPlayer::Spatial::LicensedSpatialHost> licensedSpatial_;
+    // v2 input-only module. When present, the module returns decoded elements and
+    // 3FP does every render step; licensedSpatial_ stays null.
+    std::unique_ptr<FFFPlayer::Spatial::SpatialInputHost> spatialInput_;
     // Unified 3FP spatial renderer. It is the only native spatial path; the
     // old "enumerate a few elements" scene feed is not the render owner.
     std::unique_ptr<FFFPlayer::Spatial::SpatialAudioBridge> spatialAudioBridge_;

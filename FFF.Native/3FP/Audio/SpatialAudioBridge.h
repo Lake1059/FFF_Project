@@ -25,6 +25,11 @@ public:
     bool ShouldProcess(const AVFrame* frame) const noexcept;
     AVFrame* Process(const AVFrame* frame, std::int64_t position100ns,
         std::string& error) noexcept;
+
+    // Renders an already-decoded SpatialFrame (for example from a v2 licensed
+    // input module) through the same engine and returns a planar-float AVFrame.
+    AVFrame* ProcessSpatialFrame(const SpatialFrame& frame, std::string& error) noexcept;
+
     void Reset() noexcept;
 
     SpatialScene Snapshot() const;

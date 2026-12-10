@@ -315,6 +315,7 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     for (const auto& element : frame.elements) {
         if (!RenderElement(element, bus_, error)) return false;
     }
+    if (config_.bassManagement) ApplyBassManagement(bus_);
 
     if (config_.headphone) {
         if (!RenderBinaural(bus_, output, error)) return false;
@@ -328,18 +329,23 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
         }
     }
     ApplyMasterGain(output);
+    if (config_.limiter) ApplyLimiter(output);
     PublishScene(frame, Route::Native);
     return true;
 }
 
 void SpatialEngine::Reset() noexcept {
     bus_ = {};
+    bassLowState_.clear();
+    limiterEnvelope_ = 0.0f;
     if (binaural_ != nullptr) binaural_->Reset(0, 0);
     std::lock_guard lock(sceneMutex_);
     scene_ = {};
 }
 
 void SpatialEngine::Flush() noexcept {
+    std::fill(bassLowState_.begin(), bassLowState_.end(), 0.0f);
+    limiterEnvelope_ = 0.0f;
     if (binaural_ == nullptr) return;
     for (auto& channel : binaural_->channelState) {
         std::fill(channel.delayLeft.begin(), channel.delayLeft.end(), 0.0f);
@@ -678,6 +684,60 @@ bool SpatialEngine::RenderBinaural(const SpatialRenderBuffer& bus,
     return true;
 }
 
+void SpatialEngine::ApplyBassManagement(SpatialRenderBuffer& bus) noexcept {
+    if (bus.Frames() == 0 || bus.Channels() == 0 || config_.sampleRate == 0) return;
+    const auto target = GetLayout(RenderLayout());
+    const auto lfe = FindSpeaker(target, SpeakerId::LowFrequency);
+    if (lfe < 0 || static_cast<std::uint32_t>(lfe) >= bus.Channels()) return;
+    auto* lfePlane = bus.Plane(static_cast<std::uint32_t>(lfe));
+    if (lfePlane == nullptr) return;
+
+    bassLowState_.resize(bus.Channels(), 0.0f);
+    const auto cutoff = std::clamp(config_.bassCrossoverHz, 20.0f,
+        static_cast<float>(config_.sampleRate) * 0.45f);
+    const auto alpha = 1.0f - std::exp(-2.0f * kPi * cutoff /
+        static_cast<float>(config_.sampleRate));
+    const auto bassGain = DbToLinear(config_.bassGainDb);
+    for (std::uint32_t channel = 0; channel < bus.Channels(); ++channel) {
+        if (channel == static_cast<std::uint32_t>(lfe)) continue;
+        const auto speaker = channel < target.channels ? target.speakers[channel] : SpeakerId::Unknown;
+        if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
+        auto* plane = bus.Plane(channel);
+        if (plane == nullptr) continue;
+        auto state = bassLowState_[channel];
+        for (std::uint32_t frame = 0; frame < bus.Frames(); ++frame) {
+            const auto input = plane[frame];
+            state += alpha * (input - state);
+            plane[frame] = input - state;
+            lfePlane[frame] += state * bassGain;
+        }
+        bassLowState_[channel] = state;
+    }
+}
+
+void SpatialEngine::ApplyLimiter(SpatialRenderBuffer& output) noexcept {
+    if (output.Frames() == 0 || output.Channels() == 0 || config_.sampleRate == 0) return;
+    const auto threshold = DbToLinear(std::clamp(config_.limiterThresholdDb, -60.0f, 0.0f));
+    if (threshold <= 0.0f) return;
+    const auto releaseSeconds = std::max(0.001f, config_.limiterReleaseMs * 0.001f);
+    const auto release = std::exp(-1.0f /
+        (static_cast<float>(config_.sampleRate) * releaseSeconds));
+    for (std::uint32_t frame = 0; frame < output.Frames(); ++frame) {
+        float peak = 0.0f;
+        for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
+            const auto* plane = output.Plane(channel);
+            if (plane != nullptr) peak = std::max(peak, std::fabs(plane[frame]));
+        }
+        limiterEnvelope_ = std::max(peak, limiterEnvelope_ * release);
+        const auto gain = limiterEnvelope_ > threshold ? threshold / limiterEnvelope_ : 1.0f;
+        if (gain >= 1.0f) continue;
+        for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
+            auto* plane = output.Plane(channel);
+            if (plane != nullptr) plane[frame] *= gain;
+        }
+    }
+}
+
 void SpatialEngine::ApplyMasterGain(SpatialRenderBuffer& output) const noexcept {
     if (config_.masterGainDb == 0.0f) return;
     const auto gain = DbToLinear(config_.masterGainDb);
@@ -735,8 +795,10 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
     scene.capabilities.binaural = config_.headphone;
     scene.capabilities.hrtfPersonalization = config_.headphone;
     scene.capabilities.bedUpmix = true;
+    scene.capabilities.bassManagement = true;
+    scene.capabilities.limiter = true;
     scene.capabilities.preSpatialized = scene.preSpatialized;
-    // Room, bass, loudness and limiter are deliberately false until their
+    // Room, loudness and head tracking are deliberately false until their
     // nodes exist; the GUI must not offer dead controls.
 
     std::lock_guard lock(sceneMutex_);
