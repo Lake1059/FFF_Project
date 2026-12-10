@@ -339,4 +339,8 @@ const SpatialRenderConfig& SpatialAudioBridge::Config() const {
     return impl_->config;
 }
 
+void SpatialAudioBridge::SetElementGain(const std::uint32_t id, const float gainDb) noexcept {
+    impl_->engine.SetElementGain(id, gainDb);
+}
+
 } // namespace FFFPlayer::Spatial

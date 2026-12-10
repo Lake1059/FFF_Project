@@ -34,6 +34,7 @@ public:
 
     SpatialScene Snapshot() const;
     const SpatialRenderConfig& Config() const;
+    void SetElementGain(std::uint32_t id, float gainDb) noexcept;
 
 private:
     struct Impl;

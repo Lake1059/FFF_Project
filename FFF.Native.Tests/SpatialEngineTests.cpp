@@ -217,6 +217,34 @@ void TestBinauralHeadphone() {
 }
 
 
+void TestElementGain() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error), "configure element gain");
+
+    std::vector<float> mono(8, 1.0f);
+    const float* planes[1] = {mono.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 8;
+    SpatialElement object;
+    object.id = 42;
+    object.type = ElementType::Object;
+    object.channels = 1;
+    object.frames = 8;
+    object.planar = planes;
+    object.position = {0.0f, 0.0f, 1.0f};
+    frame.elements.push_back(object);
+
+    SpatialRenderBuffer output;
+    Check(engine.Process(frame, output, error), "process object before gain");
+    const auto before = output.Plane(2)[0];
+    engine.SetElementGain(42, -6.0f);
+    Check(engine.Process(frame, output, error), "process object after gain");
+    Check(output.Plane(2)[0] < before, "element gain lowers the object");
+    Check(Near(engine.Snapshot().elements[0].gainDb, -6.0f), "scene reports the trim");
+}
+
 void TestBassManagement() {
     SpatialEngine engine;
     std::string error;
@@ -271,6 +299,7 @@ int main() {
     TestPreSpatializedBed();
     TestHoaDecode();
     TestBinauralHeadphone();
+    TestElementGain();
     TestBassManagement();
     TestLimiter();
     TestInvalidConfig();

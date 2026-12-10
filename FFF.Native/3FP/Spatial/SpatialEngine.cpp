@@ -338,6 +338,7 @@ void SpatialEngine::Reset() noexcept {
     bus_ = {};
     bassLowState_.clear();
     limiterEnvelope_ = 0.0f;
+    ClearElementGains();
     if (binaural_ != nullptr) binaural_->Reset(0, 0);
     std::lock_guard lock(sceneMutex_);
     scene_ = {};
@@ -361,6 +362,16 @@ void SpatialEngine::Flush() noexcept {
 SpatialScene SpatialEngine::Snapshot() const {
     std::lock_guard lock(sceneMutex_);
     return scene_;
+}
+
+void SpatialEngine::SetElementGain(const std::uint32_t id, const float gainDb) noexcept {
+    std::lock_guard lock(gainMutex_);
+    gainOverrides_[id] = std::clamp(gainDb, -96.0f, 24.0f);
+}
+
+void SpatialEngine::ClearElementGains() noexcept {
+    std::lock_guard lock(gainMutex_);
+    gainOverrides_.clear();
 }
 
 bool SpatialEngine::RenderPreSpatialized(const SpatialFrame& frame,
@@ -391,13 +402,19 @@ bool SpatialEngine::RenderPreSpatialized(const SpatialFrame& frame,
 
 bool SpatialEngine::RenderElement(const SpatialElement& element,
     SpatialRenderBuffer& output, std::string& error) noexcept {
-    switch (element.type) {
+    SpatialElement adjusted = element;
+    {
+        std::lock_guard lock(gainMutex_);
+        const auto found = gainOverrides_.find(element.id);
+        if (found != gainOverrides_.end()) adjusted.gainDb = found->second;
+    }
+    switch (adjusted.type) {
         case ElementType::Bed:
-            return RenderBed(element, output, error);
+            return RenderBed(adjusted, output, error);
         case ElementType::Object:
-            return RenderObject(element, output, error);
+            return RenderObject(adjusted, output, error);
         case ElementType::Hoa:
-            return RenderHoa(element, output, error);
+            return RenderHoa(adjusted, output, error);
         case ElementType::Binaural:
             error = "SpatialEngine: binaural element must be marked pre-spatialized";
             return false;
@@ -784,6 +801,11 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
         info.divergence = element.divergence;
         info.editablePosition = element.editablePosition;
         info.editableGain = element.editableGain;
+        {
+            std::lock_guard lock(gainMutex_);
+            const auto found = gainOverrides_.find(element.id);
+            if (found != gainOverrides_.end()) info.gainDb = found->second;
+        }
         scene.elements.push_back(info);
     }
 

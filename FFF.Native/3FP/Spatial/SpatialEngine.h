@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace FFFPlayer::Spatial {
 
@@ -24,6 +25,8 @@ public:
 
     SpatialScene Snapshot() const;
     const SpatialRenderConfig& Config() const noexcept { return config_; }
+    void SetElementGain(std::uint32_t id, float gainDb) noexcept;
+    void ClearElementGains() noexcept;
 
 private:
     LayoutId RenderLayout() const noexcept;
@@ -48,6 +51,8 @@ private:
     SpatialRenderBuffer bus_;
     std::vector<float> bassLowState_;
     float limiterEnvelope_ = 0.0f;
+    mutable std::mutex gainMutex_;
+    std::unordered_map<std::uint32_t, float> gainOverrides_;
     struct BinauralState;
     std::unique_ptr<BinauralState> binaural_;
     mutable std::mutex sceneMutex_;

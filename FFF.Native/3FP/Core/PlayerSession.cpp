@@ -3966,6 +3966,7 @@ FFFResult PlayerSession::SetSpatialElementGain(const std::uint32_t elementId,
     if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
         state != FFF3FPState::Paused) return FFFResult::InvalidState;
     const auto queued = Enqueue([this, elementId, gainDb] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->SetElementGain(elementId, gainDb);
         if (iamfDecoder_ == nullptr) return;
         if (!iamfDecoder_->SetElementGain(elementId, gainDb)) return;
         // The scene feed is read from this cache; publishing the new trim here
