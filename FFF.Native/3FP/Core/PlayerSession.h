@@ -826,6 +826,10 @@ private:
     // Licensed spatial module host. Non-null only while an authorization-gated
     // track is open through a module; the body never decodes that carrier.
     std::unique_ptr<FFFPlayer::Spatial::LicensedSpatialHost> licensedSpatial_;
+    // A licensed track was selected before the WASAPI endpoint existed, so its
+    // module stream is opened after RecreateAudioRenderer has the real target
+    // channel count/rate. The kernel never decodes the carrier in between.
+    bool licensedSpatialPending_ = false;
     // Sound system requested for IAMF output (-1 = decoder default).
     int iamfSoundSystem_ = -1;
     // True once the reference decoder has produced at least one frame, so a

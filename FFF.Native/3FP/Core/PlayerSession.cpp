@@ -7437,12 +7437,11 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
         const auto codecDecision = FFFPlayer::Spatial::ClassifyCodec(
             format_->streams[audioStream_]->codecpar->codec_id);
         if (codecDecision.route == FFFPlayer::Spatial::CodecRoute::Licensed) {
-            if (TryOpenLicensedSpatialAudioDecoder()) {
-                audioDecoder_ = nullptr;
-            } else {
-                audioDecoder_ = nullptr;
-                audioStream_ = -1;
-            }
+            // Open the module only after the endpoint exists: the host negotiates
+            // the module's target rate/channel count from the real WASAPI format,
+            // not from a guessed stereo pair. Until then no decoder is opened.
+            audioDecoder_ = nullptr;
+            licensedSpatialPending_ = true;
         } else if (TryOpenIamfAudioDecoder()) {
             audioDecoder_ = nullptr;
         } else if (OpenDecoder(format_, audioStream_, false, &audioDecoder_) != FFFResult::Success) {
@@ -7467,6 +7466,15 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
             // shared renderer and publishes a user-facing availability notice.
             audioRenderer_.reset();
         }
+    }
+    if (licensedSpatialPending_) {
+        licensedSpatialPending_ = false;
+        if (audioStream_ >= 0 && TryOpenLicensedSpatialAudioDecoder()) {
+            audioDecoder_ = nullptr;
+        } else {
+            audioStream_ = -1;
+        }
+        snapshot_.selectedAudioStream = audioStream_;
     }
     // 后台 moof 扫描启动（R1.4）：流选择与解码器打开完成后参考流的 time_base 与
     // track id 已定，此处挂载。启动失败不影响打开成功（R1.2）：fragmentedMp4_
@@ -9527,6 +9535,7 @@ void PlayerSession::ReleaseIamfDecoder() noexcept {
 }
 
 void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {
+    licensedSpatialPending_ = false;
     if (licensedSpatial_ != nullptr) licensedSpatial_->Close();
     licensedSpatial_.reset();
 }
