@@ -132,6 +132,10 @@ public:
     FFFResult GetSpatialElementInfo(std::uint32_t index,
         FFF3FPSpatialElementInfo* info) noexcept;
     FFFResult SetSpatialElementGain(std::uint32_t elementId, float gainDb) noexcept;
+    /// Read-only scene feed for the host's spatial UI. It never places or
+    /// renders anything: IAMF answers from the kernel element cache, a licensed
+    /// track answers from the module's own get_scene_info snapshot.
+    FFFResult GetSpatialScene(FFF3FPSpatialScene* scene) noexcept;
     FFFResult SetVideoRenderBackend(std::uint32_t backend) noexcept;
     std::uint32_t ActiveVideoRenderBackend() const noexcept { return videoRenderer_.ActiveRenderBackend(); }
     void GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
@@ -839,6 +843,9 @@ private:
     bool licensedSpatialPending_ = false;
     mutable std::mutex licensedSpatialPathMutex_;
     std::string licensedSpatialModulePath_;
+    mutable std::mutex licensedSceneMutex_;
+    FFF3FP_LSSceneInfo licensedSceneCache_{};
+    bool licensedSceneValid_ = false;
     mutable std::mutex spatialElementMutex_;
     std::vector<IamfElementInfo> spatialElementsCache_;
     // Sound system requested for IAMF output (-1 = decoder default).
@@ -872,6 +879,7 @@ private:
     /// means the packet was consumed (even if the module only buffered it).
     bool HandleLicensedSpatialPacket(AVPacket* packet) noexcept;
     void ReleaseLicensedSpatialDecoder() noexcept;
+    void RefreshLicensedSpatialSceneCache() noexcept;
     std::int32_t videoStream_;
     // ---- audio bitstream passthrough (3FP/Audio/AudioPassthrough.h) ---------
     // The neutral seam, IAMF-bypass-shaped (TryOpen -> intercept -> fallback).

@@ -64,6 +64,14 @@ int main(int argc, char** argv) {
         Check(pcm.interleaved[0] == 0.25f, "left sample");
         Check(pcm.interleaved[1] == -0.25f, "right sample");
     }
+    FFF3FP_LSSceneInfo scene{};
+    Check(host.GetSceneInfo(scene), "module reports scene info");
+    Check(scene.elementCount == 1, "scene element count");
+    if (scene.elementCount == 1) {
+        Check(scene.elements[0].id == 1, "scene element id");
+        Check(scene.elements[0].type == 1, "scene element type");
+        Check(scene.elements[0].channels == 2, "scene element channels");
+    }
     Check(host.Flush(error), "flush");
     host.CloseStream();
     Check(!host.HasStream(), "stream closes");

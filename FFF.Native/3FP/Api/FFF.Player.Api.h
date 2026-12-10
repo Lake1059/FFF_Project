@@ -1110,6 +1110,13 @@ FFF3FP_API FFFResult FFF3FP_GetSpatialElementInfo(FFF3FPHandle player,
     std::uint32_t index, FFF3FPSpatialElementInfo* info) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetSpatialElementGain(FFF3FPHandle player,
     std::uint32_t elementId, float gainDb) noexcept;
+// Read-only scene feed for a host's spatial UI. Fills `scene` from the IAMF
+// element table or from a licensed module's get_scene_info snapshot; it never
+// asks the kernel to place or render licensed content. `scene->size` must be
+// zero or at least sizeof(FFF3FPSpatialScene). Additive; PlayerApiVersion is
+// unchanged.
+FFF3FP_API FFFResult FFF3FP_GetSpatialScene(FFF3FPHandle player,
+    FFF3FPSpatialScene* scene) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;

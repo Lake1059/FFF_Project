@@ -559,6 +559,11 @@ FFFResult FFF3FP_SetSpatialElementGain(const FFF3FPHandle player,
     return player ? static_cast<PlayerSession*>(player)->SetSpatialElementGain(elementId, gainDb)
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetSpatialScene(const FFF3FPHandle player,
+    FFF3FPSpatialScene* const scene) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialScene(scene)
+                  : FFFResult::InvalidArgument;
+}
 // Neutral frame side-data ring. Additive like the entry points above, so
 // PlayerApiVersion is unchanged and hosts resolve it through GetProcAddress.
 // The side data type is a plain number and the payload is copied untouched:

@@ -189,4 +189,18 @@ bool LicensedSpatialHost::SetParam(const void* const command) noexcept {
     }
 }
 
+bool LicensedSpatialHost::GetSceneInfo(FFF3FP_LSSceneInfo& info) noexcept {
+    if (api_ == nullptr || stream_ == nullptr || api_->get_scene_info == nullptr)
+        return false;
+    try {
+        info = {};
+        info.size = sizeof(info);
+        info.version = FFF3FP_LS_API_VERSION;
+        return api_->get_scene_info(stream_, &info) == FFF3FP_LS_OK &&
+            info.elementCount <= FFF3FP_LS_MAX_ELEMENTS;
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace FFFPlayer::Spatial

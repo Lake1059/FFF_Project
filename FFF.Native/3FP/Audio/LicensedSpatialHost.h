@@ -53,6 +53,9 @@ public:
         LicensedPcm& out, std::string& error) noexcept;
     bool Flush(std::string& error) noexcept;
     bool SetParam(const void* command) noexcept;
+    // Diagnostics for the host's scene view. The module remains the renderer;
+    // this is a read-only copy of what it reports, never a kernel placement.
+    bool GetSceneInfo(FFF3FP_LSSceneInfo& info) noexcept;
 
 private:
     void* module_ = nullptr;

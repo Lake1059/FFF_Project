@@ -3782,6 +3782,103 @@ FFFResult PlayerSession::GetSpatialElementInfo(const std::uint32_t index,
     return FFFResult::Success;
 }
 
+FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexcept {
+    if (scene == nullptr) return FFFResult::InvalidArgument;
+    if (scene->size != 0 && scene->size < sizeof(FFF3FPSpatialScene))
+        return FFFResult::InvalidArgument;
+
+    FFF3FPSpatialScene out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_API_VERSION;
+
+    {
+        std::lock_guard lock(spatialElementMutex_);
+        if (!spatialElementsCache_.empty()) {
+            out.route = FFF3FPSpatialRoute::KernelNative;
+            for (const auto& element : spatialElementsCache_) {
+                if (out.sourceCount >= FFF3FP_SPATIAL_MAX_SOURCES) break;
+                auto& source = out.sources[out.sourceCount++];
+                source.size = sizeof(source);
+                source.version = FFF3FP_SPATIAL_API_VERSION;
+                source.id = element.id;
+                source.type = static_cast<FFF3FPSpatialSourceType>(
+                    element.type <= static_cast<std::uint32_t>(FFF3FPSpatialSourceType::Aux)
+                        ? element.type : static_cast<std::uint32_t>(FFF3FPSpatialSourceType::Bed));
+                source.channelCount = element.channels;
+                source.layout = element.channels == 1 ? FFF3FPSpatialChannelLayout::Mono
+                    : element.channels == 2 ? FFF3FPSpatialChannelLayout::Stereo
+                    : FFF3FPSpatialChannelLayout::Unknown;
+                source.gainDb = 0.0f;
+                source.spread = 0.0f;
+            }
+            *scene = out;
+            return FFFResult::Success;
+        }
+    }
+
+    {
+        std::lock_guard lock(licensedSceneMutex_);
+        if (licensedSceneValid_) {
+            out.route = FFF3FPSpatialRoute::ModuleLicensed;
+            out.headTracking = licensedSceneCache_.headTracking;
+            const auto count = std::min<std::uint32_t>(
+                licensedSceneCache_.elementCount, FFF3FP_SPATIAL_MAX_SOURCES);
+            for (std::uint32_t index = 0; index < count; ++index) {
+                const auto& element = licensedSceneCache_.elements[index];
+                auto& source = out.sources[out.sourceCount++];
+                source.size = sizeof(source);
+                source.version = FFF3FP_SPATIAL_API_VERSION;
+                source.id = element.id;
+                source.type = static_cast<FFF3FPSpatialSourceType>(
+                    element.type <= static_cast<std::uint32_t>(FFF3FPSpatialSourceType::Aux)
+                        ? element.type : static_cast<std::uint32_t>(FFF3FPSpatialSourceType::Bed));
+                source.channelCount = element.channels;
+                source.layout = element.channels == 1 ? FFF3FPSpatialChannelLayout::Mono
+                    : element.channels == 2 ? FFF3FPSpatialChannelLayout::Stereo
+                    : FFF3FPSpatialChannelLayout::Unknown;
+                source.gainDb = element.defaultGainDb;
+                source.spread = 0.0f;
+            }
+            *scene = out;
+            return FFFResult::Success;
+        }
+    }
+
+    // A licensed track that is waiting for its module (or failed to open one)
+    // is reported as Locked. The UI must not draw an editable scene for it: the
+    // kernel has neither decoded nor parsed the carrier.
+    if (audioStream_ >= 0 && format_ != nullptr &&
+        audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
+        const auto decision = FFFPlayer::Spatial::ClassifyCodec(
+            format_->streams[audioStream_]->codecpar->codec_id);
+        if (decision.route == FFFPlayer::Spatial::CodecRoute::Licensed ||
+            decision.route == FFFPlayer::Spatial::CodecRoute::Passthrough) {
+            out.route = FFF3FPSpatialRoute::Locked;
+            *scene = out;
+            return FFFResult::Success;
+        }
+    }
+
+    out.route = FFF3FPSpatialRoute::KernelNative;
+    if (audioStream_ >= 0 && format_ != nullptr &&
+        audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
+        auto& source = out.sources[0];
+        source.size = sizeof(source);
+        source.version = FFF3FP_SPATIAL_API_VERSION;
+        source.type = FFF3FPSpatialSourceType::Bed;
+        source.channelCount = static_cast<std::uint32_t>(std::max(0,
+            format_->streams[audioStream_]->codecpar->ch_layout.nb_channels));
+        source.layout = source.channelCount == 1 ? FFF3FPSpatialChannelLayout::Mono
+            : source.channelCount == 2 ? FFF3FPSpatialChannelLayout::Stereo
+            : source.channelCount == 6 ? FFF3FPSpatialChannelLayout::Surround51
+            : source.channelCount == 8 ? FFF3FPSpatialChannelLayout::Surround71
+            : FFF3FPSpatialChannelLayout::Unknown;
+        out.sourceCount = 1;
+    }
+    *scene = out;
+    return FFFResult::Success;
+}
+
 FFFResult PlayerSession::SetSpatialElementGain(const std::uint32_t elementId,
     const float gainDb) noexcept {
     const auto state = state_.load();
@@ -9601,6 +9698,19 @@ void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {
     licensedSpatialPending_ = false;
     if (licensedSpatial_ != nullptr) licensedSpatial_->Close();
     licensedSpatial_.reset();
+    {
+        std::lock_guard lock(licensedSceneMutex_);
+        licensedSceneCache_ = {};
+        licensedSceneValid_ = false;
+    }
+}
+
+void PlayerSession::RefreshLicensedSpatialSceneCache() noexcept {
+    FFF3FP_LSSceneInfo scene{};
+    const bool valid = licensedSpatial_ != nullptr && licensedSpatial_->GetSceneInfo(scene);
+    std::lock_guard lock(licensedSceneMutex_);
+    licensedSceneCache_ = scene;
+    licensedSceneValid_ = valid && scene.elementCount > 0;
 }
 
 namespace {
@@ -9706,6 +9816,7 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
         return false;
     }
     licensedSpatial_ = std::move(host);
+    RefreshLicensedSpatialSceneCache();
     Emit(FFF3FPEvent::DeviceChanged,
         "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"module\":\"" +
         EscapeJson(licensedSpatial_->Name()) + "\",\"codec\":\"" +
