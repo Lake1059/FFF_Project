@@ -3757,6 +3757,41 @@ FFFResult PlayerSession::SetLicensedSpatialModulePath(const char* const pathUtf8
         return FFFResult::NativeFailure;
     }
 }
+
+FFFResult PlayerSession::GetSpatialElementCount(std::uint32_t* const count) noexcept {
+    if (count == nullptr) return FFFResult::InvalidArgument;
+    if (!snapshot_.iamfActive) return FFFResult::InvalidState;
+    std::lock_guard lock(spatialElementMutex_);
+    *count = static_cast<std::uint32_t>(spatialElementsCache_.size());
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::GetSpatialElementInfo(const std::uint32_t index,
+    FFF3FPSpatialElementInfo* const info) noexcept {
+    if (info == nullptr) return FFFResult::InvalidArgument;
+    if (!snapshot_.iamfActive) return FFFResult::InvalidState;
+    std::lock_guard lock(spatialElementMutex_);
+    if (index >= spatialElementsCache_.size()) return FFFResult::NotFound;
+    const auto& element = spatialElementsCache_[index];
+    *info = {};
+    info->size = sizeof(*info);
+    info->version = FFF3FP_SPATIAL_API_VERSION;
+    info->id = element.id;
+    info->type = element.type;
+    info->channels = element.channels;
+    info->minGainDb = element.minGainDb;
+    info->maxGainDb = element.maxGainDb;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::SetSpatialElementGain(const std::uint32_t elementId,
+    const float gainDb) noexcept {
+    if (!snapshot_.iamfActive) return FFFResult::InvalidState;
+    const auto queued = Enqueue([this, elementId, gainDb] {
+        if (iamfDecoder_ != nullptr) (void)iamfDecoder_->SetElementGain(elementId, gainDb);
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
 FFFResult PlayerSession::SetPresentConfig(const bool enableTearing) noexcept {
     // Pacing preference: safe in any state; the renderer applies it on the next
     // present and remembers the request across device/chain re-creation.
@@ -9482,6 +9517,20 @@ void PlayerSession::PumpIamfAudio() noexcept {
         if (contentChannels > 0)
             snapshot_.iamfContentChannels = static_cast<std::uint32_t>(contentChannels);
     }
+    // Publish the element table for the API side. The decoder owns the handles;
+    // the cache is a plain copy guarded by spatialElementMutex_, so a host can
+    // enumerate elements without touching libiamf from another thread.
+    {
+        std::lock_guard lock(spatialElementMutex_);
+        spatialElementsCache_.clear();
+        const auto count = iamfDecoder_->ElementCount();
+        spatialElementsCache_.reserve(count);
+        for (std::uint32_t index = 0; index < count; ++index) {
+            IamfElementInfo element;
+            if (iamfDecoder_->GetElementInfo(index, element))
+                spatialElementsCache_.push_back(element);
+        }
+    }
     for (auto& entry : frames) {
         // The decoder numbers its frames in 100 ns units, but QueueAudioFrame reads a
         // frame's PTS in the *stream's* time base -- for the raw IAMF demuxer that is
@@ -9542,6 +9591,10 @@ void PlayerSession::ReleaseIamfDecoder() noexcept {
     iamfProducedAnyAudio_ = false;
     snapshot_.iamfChannels = 0;
     snapshot_.iamfSoundSystem = -1;
+    {
+        std::lock_guard lock(spatialElementMutex_);
+        spatialElementsCache_.clear();
+    }
 }
 
 void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {

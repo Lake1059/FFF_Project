@@ -544,6 +544,21 @@ FFFResult FFF3FP_SetLicensedSpatialModulePath(const FFF3FPHandle player,
     return player ? static_cast<PlayerSession*>(player)->SetLicensedSpatialModulePath(pathUtf8)
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetSpatialElementCount(const FFF3FPHandle player,
+    std::uint32_t* const count) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialElementCount(count)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialElementInfo(const FFF3FPHandle player,
+    const std::uint32_t index, FFF3FPSpatialElementInfo* const info) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialElementInfo(index, info)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialElementGain(const FFF3FPHandle player,
+    const std::uint32_t elementId, const float gainDb) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialElementGain(elementId, gainDb)
+                  : FFFResult::InvalidArgument;
+}
 // Neutral frame side-data ring. Additive like the entry points above, so
 // PlayerApiVersion is unchanged and hosts resolve it through GetProcAddress.
 // The side data type is a plain number and the payload is copied untouched:

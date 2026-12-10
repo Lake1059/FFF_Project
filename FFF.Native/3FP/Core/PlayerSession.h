@@ -128,6 +128,10 @@ public:
     /// Sets the licensed spatial module PE used for the next authorization-gated
     /// track. Empty clears it and falls back to the environment/default path.
     FFFResult SetLicensedSpatialModulePath(const char* pathUtf8) noexcept;
+    FFFResult GetSpatialElementCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialElementInfo(std::uint32_t index,
+        FFF3FPSpatialElementInfo* info) noexcept;
+    FFFResult SetSpatialElementGain(std::uint32_t elementId, float gainDb) noexcept;
     FFFResult SetVideoRenderBackend(std::uint32_t backend) noexcept;
     std::uint32_t ActiveVideoRenderBackend() const noexcept { return videoRenderer_.ActiveRenderBackend(); }
     void GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
@@ -835,6 +839,8 @@ private:
     bool licensedSpatialPending_ = false;
     mutable std::mutex licensedSpatialPathMutex_;
     std::string licensedSpatialModulePath_;
+    mutable std::mutex spatialElementMutex_;
+    std::vector<IamfElementInfo> spatialElementsCache_;
     // Sound system requested for IAMF output (-1 = decoder default).
     int iamfSoundSystem_ = -1;
     // True once the reference decoder has produced at least one frame, so a

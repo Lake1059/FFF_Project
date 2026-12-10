@@ -1,6 +1,7 @@
 #pragma once
 
 #include "3FR/Api/FFF.Native.Api.h"
+#include "3FP/Api/FFF.Player.Spatial.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -1100,6 +1101,15 @@ FFF3FP_API FFFResult FFF3FP_SetAudioDelay(FFF3FPHandle player,
 // module beside the player executable. The kernel still never decodes Dolby/DTS.
 FFF3FP_API FFFResult FFF3FP_SetLicensedSpatialModulePath(FFF3FPHandle player,
     const char* pathUtf8) noexcept;
+// IAMF element authoring surface. Count/Info answer from the kernel's published
+// element table; SetGain queues the change to the decoder worker. These are
+// additive exports, so PlayerApiVersion is unchanged.
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementInfo(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialElementInfo* info) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialElementGain(FFF3FPHandle player,
+    std::uint32_t elementId, float gainDb) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;

@@ -102,3 +102,15 @@ enum class FFF3FPSpatialCommandKind : std::uint32_t {
     SetBassManagement = 5,
     Reset = 6,
 };
+
+// One adjustable element as reported by the kernel's IAMF path. This is a
+// plain-data view; the kernel copies its internal element table into it.
+struct FFF3FPSpatialElementInfo {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t id;
+    std::uint32_t type;          // FFF3FPSpatialSourceType as uint32
+    std::uint32_t channels;
+    float minGainDb;
+    float maxGainDb;
+};
