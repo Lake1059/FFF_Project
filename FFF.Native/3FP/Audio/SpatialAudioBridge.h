@@ -22,6 +22,11 @@ public:
 
     bool Configure(std::uint32_t sampleRate, std::uint32_t outputChannels,
         std::string& error);
+    // Applies the host-tunable post-stage fields (bass / limiter / HRTF / master
+    // trim) on top of the current endpoint geometry. Endpoint fields in `tuning`
+    // are ignored. Safe to call while a bridge is already rendering: it only
+    // reconfigures the engine's post chain and keeps filter state.
+    bool ApplyTuning(const SpatialRenderConfig& tuning, std::string& error);
     bool ShouldProcess(const AVFrame* frame) const noexcept;
     AVFrame* Process(const AVFrame* frame, std::int64_t position100ns,
         std::string& error) noexcept;
@@ -33,7 +38,9 @@ public:
     void Reset() noexcept;
 
     SpatialScene Snapshot() const;
-    const SpatialRenderConfig& Config() const;
+    // Returns a copy so a UI-thread read cannot race the worker reconfiguring
+    // the bridge.
+    SpatialRenderConfig Config() const;
     void SetElementGain(std::uint32_t id, float gainDb) noexcept;
 
 private:

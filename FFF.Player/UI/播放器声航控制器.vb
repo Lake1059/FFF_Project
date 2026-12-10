@@ -4,6 +4,7 @@ Friend NotInheritable Class 播放器声航控制器
 
     Private ReadOnly 宿主 As Form
     Private ReadOnly 读取器 As 声航场景读取器
+    Private ReadOnly 渲染读取器 As 声航渲染读取器
     Private 窗口 As Form声航
 
     Friend Sub New(宿主值 As Form, 句柄提供器 As Func(Of 播放器原生句柄))
@@ -11,6 +12,7 @@ Friend NotInheritable Class 播放器声航控制器
         ArgumentNullException.ThrowIfNull(句柄提供器)
         宿主 = 宿主值
         读取器 = New 声航场景读取器(句柄提供器)
+        渲染读取器 = New 声航渲染读取器(句柄提供器)
     End Sub
 
     Friend ReadOnly Property 可用 As Boolean
@@ -26,7 +28,12 @@ Friend NotInheritable Class 播放器声航控制器
         If 读取器.读取() Is Nothing Then Return False
         If 窗口 Is Nothing OrElse 窗口.IsDisposed Then
             窗口 = New Form声航(Function() 读取器.读取(),
-                Sub(标识, 增益) 读取器.设置增益(标识, 增益))
+                Sub(标识, 增益) 读取器.设置增益(标识, 增益),
+                New 声航渲染接口 With {
+                    .读取配置 = Function() 渲染读取器.读取配置(),
+                    .写入配置 = Function(配置) 渲染读取器.写入配置(配置),
+                    .读取能力 = Function() 渲染读取器.读取能力()
+                })
             AddHandler 窗口.FormClosed, Sub() 窗口 = Nothing
         End If
         窗口.显示(宿主)

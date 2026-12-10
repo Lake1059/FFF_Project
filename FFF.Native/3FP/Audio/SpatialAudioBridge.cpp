@@ -96,6 +96,9 @@ struct ChannelLayoutGuard {
 struct SpatialAudioBridge::Impl {
     SpatialEngine engine;
     SpatialRenderConfig config{};
+    // Guards `config` for the host's read-back on the UI thread. Mutations stay
+    // on the session worker, which is also the only thread calling Process().
+    mutable std::mutex configMutex;
     SwrContext* swr = nullptr;
     AVChannelLayout swrInputLayout{};
     int swrInputFormat = -1;
@@ -139,12 +142,48 @@ bool SpatialAudioBridge::Configure(const std::uint32_t sampleRate,
     config.outputLayout = layout;
     config.headphone = outputChannels == 2;
     if (!impl_->engine.Configure(config, error)) return false;
-    if (impl_->config.sampleRate != sampleRate ||
-        impl_->config.outputChannels != outputChannels ||
-        impl_->config.outputLayout != layout) {
-        impl_->ResetConverter();
+    bool changed = false;
+    {
+        std::lock_guard lock(impl_->configMutex);
+        changed = impl_->config.sampleRate != sampleRate ||
+            impl_->config.outputChannels != outputChannels ||
+            impl_->config.outputLayout != layout;
+        impl_->config = config;
     }
-    impl_->config = config;
+    if (changed) impl_->ResetConverter();
+    return true;
+}
+
+bool SpatialAudioBridge::ApplyTuning(const SpatialRenderConfig& tuning,
+    std::string& error) {
+    SpatialRenderConfig config;
+    {
+        std::lock_guard lock(impl_->configMutex);
+        config = impl_->config;
+    }
+    if (config.sampleRate == 0 || config.outputChannels == 0) {
+        error = "SpatialAudioBridge: not configured";
+        return false;
+    }
+    // Endpoint geometry stays as the session derived it; only the post-stage
+    // fields the host owns are replaced.
+    config.masterGainDb = tuning.masterGainDb;
+    config.hrtfHeadWidthScale = tuning.hrtfHeadWidthScale;
+    config.hrtfEarHeight = tuning.hrtfEarHeight;
+    config.hrtfItdScale = tuning.hrtfItdScale;
+    config.hrtfBrightnessDb = tuning.hrtfBrightnessDb;
+    config.hrtfCrossfeed = tuning.hrtfCrossfeed;
+    config.bassManagement = tuning.bassManagement;
+    config.bassCrossoverHz = tuning.bassCrossoverHz;
+    config.bassGainDb = tuning.bassGainDb;
+    config.limiter = tuning.limiter;
+    config.limiterThresholdDb = tuning.limiterThresholdDb;
+    config.limiterReleaseMs = tuning.limiterReleaseMs;
+    if (!impl_->engine.Configure(config, error)) return false;
+    {
+        std::lock_guard lock(impl_->configMutex);
+        impl_->config = config;
+    }
     return true;
 }
 
@@ -335,7 +374,8 @@ SpatialScene SpatialAudioBridge::Snapshot() const {
     return impl_->engine.Snapshot();
 }
 
-const SpatialRenderConfig& SpatialAudioBridge::Config() const {
+SpatialRenderConfig SpatialAudioBridge::Config() const {
+    std::lock_guard lock(impl_->configMutex);
     return impl_->config;
 }
 

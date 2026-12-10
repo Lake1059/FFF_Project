@@ -3960,6 +3960,150 @@ FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexce
     return FFFResult::Success;
 }
 
+namespace {
+
+bool SpatialRenderValuesFinite(const std::initializer_list<float> values) noexcept {
+    for (const auto value : values) {
+        if (!std::isfinite(value)) return false;
+    }
+    return true;
+}
+
+// Clamps one host-supplied tuning block into the ranges the engine can render.
+// Structural problems (NaN/Inf) are rejected instead of silently replaced.
+bool SanitizeSpatialRenderConfig(FFF3FPSpatialRenderConfig& config) noexcept {
+    if (!SpatialRenderValuesFinite({
+            config.masterGainDb, config.hrtfHeadWidthScale, config.hrtfEarHeight,
+            config.hrtfItdScale, config.hrtfBrightnessDb, config.hrtfCrossfeed,
+            config.bassCrossoverHz, config.bassGainDb, config.limiterThresholdDb,
+            config.limiterReleaseMs})) {
+        return false;
+    }
+    config.masterGainDb = std::clamp(config.masterGainDb, -96.0f, 24.0f);
+    config.hrtfHeadWidthScale = std::clamp(config.hrtfHeadWidthScale, 0.5f, 2.0f);
+    config.hrtfEarHeight = std::clamp(config.hrtfEarHeight, -1.0f, 1.0f);
+    config.hrtfItdScale = std::clamp(config.hrtfItdScale, 0.5f, 2.0f);
+    config.hrtfBrightnessDb = std::clamp(config.hrtfBrightnessDb, -24.0f, 24.0f);
+    config.hrtfCrossfeed = std::clamp(config.hrtfCrossfeed, 0.0f, 0.5f);
+    config.bassManagement = config.bassManagement != 0 ? 1u : 0u;
+    config.bassCrossoverHz = std::clamp(config.bassCrossoverHz, 20.0f, 400.0f);
+    config.bassGainDb = std::clamp(config.bassGainDb, -24.0f, 24.0f);
+    config.limiter = config.limiter != 0 ? 1u : 0u;
+    config.limiterThresholdDb = std::clamp(config.limiterThresholdDb, -60.0f, 0.0f);
+    config.limiterReleaseMs = std::clamp(config.limiterReleaseMs, 1.0f, 1000.0f);
+    return true;
+}
+
+void CopySpatialRenderTuning(const FFF3FPSpatialRenderConfig& source,
+    FFFPlayer::Spatial::SpatialRenderConfig& target) noexcept {
+    target.masterGainDb = source.masterGainDb;
+    target.hrtfHeadWidthScale = source.hrtfHeadWidthScale;
+    target.hrtfEarHeight = source.hrtfEarHeight;
+    target.hrtfItdScale = source.hrtfItdScale;
+    target.hrtfBrightnessDb = source.hrtfBrightnessDb;
+    target.hrtfCrossfeed = source.hrtfCrossfeed;
+    target.bassManagement = source.bassManagement != 0;
+    target.bassCrossoverHz = source.bassCrossoverHz;
+    target.bassGainDb = source.bassGainDb;
+    target.limiter = source.limiter != 0;
+    target.limiterThresholdDb = source.limiterThresholdDb;
+    target.limiterReleaseMs = source.limiterReleaseMs;
+}
+
+FFF3FPSpatialRenderConfig MakeSpatialRenderConfigAbi(
+    const FFFPlayer::Spatial::SpatialRenderConfig& tuning) noexcept {
+    FFF3FPSpatialRenderConfig out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    out.masterGainDb = tuning.masterGainDb;
+    out.hrtfHeadWidthScale = tuning.hrtfHeadWidthScale;
+    out.hrtfEarHeight = tuning.hrtfEarHeight;
+    out.hrtfItdScale = tuning.hrtfItdScale;
+    out.hrtfBrightnessDb = tuning.hrtfBrightnessDb;
+    out.hrtfCrossfeed = tuning.hrtfCrossfeed;
+    out.bassManagement = tuning.bassManagement ? 1u : 0u;
+    out.bassCrossoverHz = tuning.bassCrossoverHz;
+    out.bassGainDb = tuning.bassGainDb;
+    out.limiter = tuning.limiter ? 1u : 0u;
+    out.limiterThresholdDb = tuning.limiterThresholdDb;
+    out.limiterReleaseMs = tuning.limiterReleaseMs;
+    return out;
+}
+
+} // namespace
+
+FFFResult PlayerSession::GetSpatialRenderConfig(
+    FFF3FPSpatialRenderConfig* const config) noexcept {
+    if (config == nullptr) return FFFResult::InvalidArgument;
+    if (config->size != 0 && config->size < sizeof(FFF3FPSpatialRenderConfig))
+        return FFFResult::InvalidArgument;
+    FFFPlayer::Spatial::SpatialRenderConfig tuning;
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        tuning = spatialRenderTuning_;
+    }
+    *config = MakeSpatialRenderConfigAbi(tuning);
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::SetSpatialRenderConfig(
+    const FFF3FPSpatialRenderConfig* const config) noexcept {
+    if (config == nullptr) return FFFResult::InvalidArgument;
+    if (config->size < sizeof(FFF3FPSpatialRenderConfig) ||
+        config->version != FFF3FP_SPATIAL_RENDER_API_VERSION) {
+        return FFFResult::InvalidArgument;
+    }
+    auto sanitized = *config;
+    if (!SanitizeSpatialRenderConfig(sanitized)) return FFFResult::InvalidArgument;
+
+    FFFPlayer::Spatial::SpatialRenderConfig tuning;
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        tuning = spatialRenderTuning_;
+        CopySpatialRenderTuning(sanitized, tuning);
+        spatialRenderTuning_ = tuning;
+    }
+    // Apply live when a bridge already exists; otherwise the value is picked up
+    // by EnsureSpatialAudioBridge before the first rendered frame.
+    if (!Enqueue([this, tuning] {
+            if (spatialAudioBridge_ == nullptr) return;
+            std::string error;
+            if (!spatialAudioBridge_->ApplyTuning(tuning, error)) {
+                ReportError(FFFResult::NativeFailure, error, "SpatialRenderConfig");
+            }
+        })) {
+        return FFFResult::InvalidState;
+    }
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::GetSpatialRenderCapabilities(
+    FFF3FPSpatialRenderCapabilities* const capabilities) noexcept {
+    if (capabilities == nullptr) return FFFResult::InvalidArgument;
+    if (capabilities->size != 0 && capabilities->size < sizeof(FFF3FPSpatialRenderCapabilities))
+        return FFFResult::InvalidArgument;
+    FFF3FPSpatialRenderCapabilities out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    // The engine implements all three nodes for every endpoint; only the
+    // binaural specialization depends on the endpoint being a stereo pair.
+    out.bassManagement = 1;
+    out.limiter = 1;
+    out.hrtf = 1;
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        out.headphone = spatialRenderHeadphone_ ? 1u : 0u;
+        out.hrtfPersonalization =
+            (spatialRenderEndpointReady_ && spatialRenderHeadphone_) ? 1u : 0u;
+    }
+    // Reserved until the corresponding nodes exist; the GUI must not draw them.
+    out.headTracking = 0;
+    out.roomCorrection = 0;
+    out.loudness = 0;
+    *capabilities = out;
+    return FFFResult::Success;
+}
+
 FFFResult PlayerSession::SetSpatialElementGain(const std::uint32_t elementId,
     const float gainDb) noexcept {
     const auto state = state_.load();
@@ -4733,13 +4877,33 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
             return false;
         }
     }
-    const auto& config = spatialAudioBridge_->Config();
+    const auto config = spatialAudioBridge_->Config();
     if (config.sampleRate == sampleRate && config.outputChannels == channels)
         return true;
-    return spatialAudioBridge_->Configure(sampleRate, channels, error);
+    if (!spatialAudioBridge_->Configure(sampleRate, channels, error)) return false;
+    // The host may have tuned bass/limiter/HRTF before an endpoint existed; the
+    // first spatial frame must already use those values instead of the defaults.
+    FFFPlayer::Spatial::SpatialRenderConfig tuning;
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        tuning = spatialRenderTuning_;
+    }
+    if (!spatialAudioBridge_->ApplyTuning(tuning, error)) return false;
+    const auto applied = spatialAudioBridge_->Config();
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        spatialRenderHeadphone_ = applied.headphone;
+        spatialRenderEndpointReady_ = true;
+    }
+    return true;
 }
 
 void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        spatialRenderEndpointReady_ = false;
+        spatialRenderHeadphone_ = false;
+    }
     if (spatialAudioBridge_ == nullptr) return;
     spatialAudioBridge_->Reset();
     spatialAudioBridge_.reset();

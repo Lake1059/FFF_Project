@@ -2,12 +2,22 @@ Imports FFF.Player
 Imports System.Drawing
 Imports System.Drawing.Imaging
 Imports System.IO
+Imports System.Runtime.InteropServices
 Imports System.Windows.Forms
 
 ''' <summary>声航窗口的离屏冒烟：不接播放器，只验证窗口能构建、舞台能绘制、增益控件按路由禁用。</summary>
 Friend Module 声航界面冒烟
     Friend Function 运行() As Integer
         Dim 失败 As Integer = 0
+        ' 托管结构与 C 侧 FFF3FPSpatialRenderConfig/Capabilities 必须逐字节一致。
+        If Marshal.SizeOf(Of 原生空间渲染配置)() <> 56 Then
+            Console.WriteLine($"FAIL 原生空间渲染配置大小 {Marshal.SizeOf(Of 原生空间渲染配置)()} != 56")
+            失败 += 1
+        End If
+        If Marshal.SizeOf(Of 原生空间渲染能力)() <> 40 Then
+            Console.WriteLine($"FAIL 原生空间渲染能力大小 {Marshal.SizeOf(Of 原生空间渲染能力)()} != 40")
+            失败 += 1
+        End If
         Dim 场景 As New 声航场景 With {.路由 = 声航路由.内核原生}
         场景.源列表.Add(New 声航源 With {
             .标识 = 1UI, .类型 = 声航源类型.对象, .声道数 = 1UI,
@@ -33,8 +43,13 @@ Friend Module 声航界面冒烟
             窗口.刷新场景()
             Application.DoEvents()
 
-            If 窗口.Controls.Count < 3 Then
-                Console.WriteLine("FAIL 声航窗口缺少舞台/侧栏/状态栏")
+            Dim 选项卡 = 窗口.Controls.OfType(Of TabControl)().FirstOrDefault()
+            If 选项卡 Is Nothing OrElse 选项卡.TabPages.Count <> 2 Then
+                Console.WriteLine("FAIL 声航窗口缺少场景/渲染两页")
+                失败 += 1
+            End If
+            If 窗口.渲染页控件 Is Nothing Then
+                Console.WriteLine("FAIL 声航窗口没有渲染页控件")
                 失败 += 1
             End If
             If 窗口.元素列表 Is Nothing OrElse 窗口.元素列表.Items.Count <> 2 Then
@@ -102,8 +117,86 @@ Friend Module 声航界面冒烟
             End If
         End Using
 
+        ' 渲染页：能力位控制可用性，提交走注入的写入委托，不依赖原生会话。
+        Dim 假配置 As New 声航渲染配置 With {
+            .低音管理 = False, .低音分频Hz = 80.0F, .低音增益Db = 0.0F,
+            .限幅 = False, .限幅阈值Db = -1.0F, .限幅释放Ms = 120.0F
+        }
+        Dim 写回 As 声航渲染配置 = Nothing
+        Dim 假能力 As New 声航渲染能力 With {
+            .可用 = True, .耳机 = True, .低音管理 = True,
+            .限幅 = True, .HRTF = True, .HRTF个性化 = True
+        }
+        Dim 假渲染 As New 声航渲染接口 With {
+            .读取配置 = Function() 假配置.复制(),
+            .读取能力 = Function() 假能力,
+            .写入配置 = Function(值)
+                            写回 = 值.复制()
+                            Return True
+                        End Function
+        }
+        Using 渲染窗口 As New Form声航(Function() Nothing,
+            Sub(标识, 增益) 失败 += 1, 假渲染)
+            渲染窗口.StartPosition = FormStartPosition.Manual
+            渲染窗口.Location = New Point(-32000, -32000)
+            渲染窗口.Show()
+            Application.DoEvents()
+            渲染窗口.刷新场景()
+            Application.DoEvents()
+
+            If Not 渲染窗口.渲染页控件.低音开关.Enabled Then
+                Console.WriteLine("FAIL 渲染页：能力位允许时低音管理应可用")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.限幅开关.Enabled Then
+                Console.WriteLine("FAIL 渲染页：能力位允许时限幅应可用")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.端点标签.Text.Contains("耳机") Then
+                Console.WriteLine($"FAIL 渲染页：耳机端点文案不对：{渲染窗口.渲染页控件.端点标签.Text}")
+                失败 += 1
+            End If
+
+            渲染窗口.渲染页控件.低音开关.Checked = True
+            Application.DoEvents()
+            If 写回 Is Nothing OrElse Not 写回.低音管理 Then
+                Console.WriteLine("FAIL 渲染页：低音管理开关没有提交")
+                失败 += 1
+            End If
+            If 写回 IsNot Nothing AndAlso Math.Abs(写回.低音分频Hz - 80.0F) > 0.5F Then
+                Console.WriteLine($"FAIL 渲染页：分频默认值丢失 {写回.低音分频Hz}")
+                失败 += 1
+            End If
+
+            Dim 渲染选项卡 = 渲染窗口.Controls.OfType(Of TabControl)().First()
+            渲染选项卡.SelectedIndex = 1
+            渲染窗口.Size = New Size(980, 900)
+            Application.DoEvents()
+            Dim 渲染图 As New Bitmap(980, 900)
+            渲染窗口.DrawToBitmap(渲染图, New Rectangle(0, 0, 980, 900))
+            Dim 渲染路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-render.png")
+            渲染图.Save(渲染路径, ImageFormat.Png)
+            渲染图.Dispose()
+            Console.WriteLine($"渲染页截图：{渲染路径}")
+        End Using
+
+        Dim 无能力 As 声航渲染接口 = Nothing
+        Using 旧窗口 As New Form声航(Function() Nothing, Sub(标识, 增益) 失败 += 1, 无能力)
+            旧窗口.StartPosition = FormStartPosition.Manual
+            旧窗口.Location = New Point(-32000, -32000)
+            旧窗口.Show()
+            Application.DoEvents()
+            旧窗口.刷新场景()
+            旧窗口.刷新渲染()
+            Application.DoEvents()
+            If 旧窗口.渲染页控件.低音开关.Enabled Then
+                Console.WriteLine("FAIL 渲染页：没有渲染接口时不应允许调参")
+                失败 += 1
+            End If
+        End Using
+
         If 失败 = 0 Then
-            Console.WriteLine("PASS 声航界面构建、舞台绘制、IAMF 增益提交")
+            Console.WriteLine("PASS 声航界面构建、舞台绘制、IAMF 增益提交、渲染页能力门控")
             Return 0
         End If
         Console.WriteLine($"FAIL 声航界面 {失败} 项")

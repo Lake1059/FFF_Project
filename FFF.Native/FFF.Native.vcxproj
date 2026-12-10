@@ -165,6 +165,7 @@
     <ClInclude Include="3FP\Api\FFF.Player.AudioPassthrough.h" />
     <ClInclude Include="3FP\Api\FFF.Player.AudioTap.h" />
     <ClInclude Include="3FP\Api\FFF.Player.Spatial.h" />
+    <ClInclude Include="3FP\Api\FFF.Player.SpatialRender.h" />
     <ClInclude Include="3FP\Api\FFF.Player.LicensedSpatial.h" />
     <ClInclude Include="3FP\Api\FFF.Player.SpatialInput.h" />
     <ClInclude Include="3FP\Audio\CodecRouter.h" />

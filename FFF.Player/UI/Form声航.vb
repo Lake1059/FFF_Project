@@ -7,7 +7,10 @@ Friend NotInheritable Class Form声航
 
     Private ReadOnly 读取场景 As Func(Of 声航场景)
     Private ReadOnly 应用增益 As Action(Of UInteger, Single)
+    Private ReadOnly 渲染 As 声航渲染接口
     Private ReadOnly 舞台 As New 声航舞台控件()
+    Private ReadOnly 选项卡 As New TabControl()
+    Friend ReadOnly 渲染页控件 As New 声航渲染页()
     Private ReadOnly 路由标签 As New Label()
     Friend ReadOnly 元素列表 As New ListBox()
     Private ReadOnly 增益标签 As New Label()
@@ -22,10 +25,17 @@ Friend NotInheritable Class Form声航
 
     Friend Sub New(读取场景值 As Func(Of 声航场景),
                    应用增益值 As Action(Of UInteger, Single))
+        Me.New(读取场景值, 应用增益值, Nothing)
+    End Sub
+
+    Friend Sub New(读取场景值 As Func(Of 声航场景),
+                   应用增益值 As Action(Of UInteger, Single),
+                   渲染值 As 声航渲染接口)
         ArgumentNullException.ThrowIfNull(读取场景值)
         ArgumentNullException.ThrowIfNull(应用增益值)
         读取场景 = 读取场景值
         应用增益 = 应用增益值
+        渲染 = 渲染值
 
         Text = "声航模式"
         BackColor = Color.FromArgb(14, 17, 22)
@@ -37,6 +47,7 @@ Friend NotInheritable Class Form声航
         Font = New Font("Microsoft YaHei UI", 9.0F)
 
         构建界面()
+        AddHandler 渲染页控件.配置提交, AddressOf 提交渲染配置
         刷新计时器.Interval = 300
         AddHandler 刷新计时器.Tick, Sub() 刷新场景()
         AddHandler Shown, Sub()
@@ -47,9 +58,29 @@ Friend NotInheritable Class Form声航
     End Sub
 
     Private Sub 构建界面()
+        选项卡.Dock = DockStyle.Fill
+        选项卡.Margin = New Padding(0)
+        选项卡.Padding = New Point(14, 6)
+        选项卡.DrawMode = TabDrawMode.OwnerDrawFixed
+        选项卡.ItemSize = New Size(96, 30)
+        选项卡.SizeMode = TabSizeMode.Fixed
+        AddHandler 选项卡.DrawItem, AddressOf 绘制选项卡
+        Controls.Add(选项卡)
+
+        Dim 场景页 As New TabPage("场景") With {
+            .BackColor = Color.FromArgb(14, 17, 22),
+            .Padding = New Padding(0)
+        }
+        Dim 渲染页 As New TabPage("渲染") With {
+            .BackColor = Color.FromArgb(14, 17, 22),
+            .Padding = New Padding(0)
+        }
+        选项卡.TabPages.Add(场景页)
+        选项卡.TabPages.Add(渲染页)
+
         舞台.Dock = DockStyle.Fill
         舞台.Margin = New Padding(0)
-        Controls.Add(舞台)
+        场景页.Controls.Add(舞台)
 
         Dim 侧栏 As New TableLayoutPanel With {
             .Dock = DockStyle.Right,
@@ -67,7 +98,10 @@ Friend NotInheritable Class Form声航
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 28.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 42.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
-        Controls.Add(侧栏)
+        场景页.Controls.Add(侧栏)
+
+        渲染页控件.Dock = DockStyle.Fill
+        渲染页.Controls.Add(渲染页控件)
 
         状态标签.Dock = DockStyle.Bottom
         状态标签.Height = 30
@@ -141,6 +175,50 @@ Friend NotInheritable Class Form声航
         侧栏.Controls.Add(提示标签, 0, 6)
     End Sub
 
+    Private Sub 绘制选项卡(sender As Object, e As DrawItemEventArgs)
+        Dim 控件 = DirectCast(sender, TabControl)
+        If e.Index < 0 OrElse e.Index >= 控件.TabPages.Count Then Return
+        Dim 选中 = 控件.SelectedIndex = e.Index
+        Using 刷 As New SolidBrush(If(选中,
+                Color.FromArgb(20, 24, 30), Color.FromArgb(11, 14, 18)))
+            e.Graphics.FillRectangle(刷, e.Bounds)
+        End Using
+        If 选中 Then
+            Using 笔 As New Pen(Color.FromArgb(120, 235, 240), 2.0F)
+                e.Graphics.DrawLine(笔, e.Bounds.Left + 12, e.Bounds.Bottom - 2,
+                    e.Bounds.Right - 12, e.Bounds.Bottom - 2)
+            End Using
+        End If
+        TextRenderer.DrawText(e.Graphics, 控件.TabPages(e.Index).Text, 控件.Font,
+            e.Bounds, If(选中, Color.FromArgb(120, 235, 240), Color.FromArgb(150, 160, 172)),
+            TextFormatFlags.HorizontalCenter Or TextFormatFlags.VerticalCenter)
+    End Sub
+
+    ''' <summary>渲染页只读回读：读写都走同一套可选导出，旧内核时整页禁用。</summary>
+    Friend Sub 刷新渲染()
+        If IsDisposed OrElse Disposing Then Return
+        If 渲染 Is Nothing Then
+            渲染页控件.同步能力(Nothing)
+            Return
+        End If
+        Dim 能力 As 声航渲染能力 = Nothing
+        If 渲染.读取能力 IsNot Nothing Then 能力 = 渲染.读取能力()
+        Dim 配置 As 声航渲染配置 = Nothing
+        If 渲染.读取配置 IsNot Nothing Then 配置 = 渲染.读取配置()
+        If 配置 Is Nothing Then
+            渲染页控件.同步能力(能力)
+        Else
+            渲染页控件.同步(配置, 能力)
+        End If
+    End Sub
+
+    Private Sub 提交渲染配置(配置 As 声航渲染配置)
+        If 渲染 Is Nothing OrElse 渲染.写入配置 Is Nothing Then Return
+        If Not 渲染.写入配置(配置) Then
+            状态标签.Text = "渲染参数写入失败：当前会话拒绝或内核不支持。"
+        End If
+    End Sub
+
     Friend Sub 显示(owner As Form)
         If owner IsNot Nothing Then Owner = owner
         If Not Visible Then Show() Else Activate()
@@ -150,6 +228,7 @@ Friend NotInheritable Class Form声航
 
     Friend Sub 刷新场景()
         If IsDisposed OrElse Disposing Then Return
+        刷新渲染()
         ' A 300 ms refresh must not yank the thumb out from under the user.
         If 正在拖动增益 Then Return
         Dim 场景 = 读取场景()

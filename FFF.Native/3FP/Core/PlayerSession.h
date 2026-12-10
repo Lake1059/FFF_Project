@@ -138,6 +138,13 @@ public:
     /// renders anything: IAMF answers from the kernel element cache, a licensed
     /// track answers from the module's own get_scene_info snapshot.
     FFFResult GetSpatialScene(FFF3FPSpatialScene* scene) noexcept;
+    /// Kernel-native render tuning (bass management / limiter / parametric
+    /// HRTF). Session-level preference: it survives Close/Open and is applied
+    /// to the next audio endpoint before the first spatial frame.
+    FFFResult GetSpatialRenderConfig(FFF3FPSpatialRenderConfig* config) noexcept;
+    FFFResult SetSpatialRenderConfig(const FFF3FPSpatialRenderConfig* config) noexcept;
+    FFFResult GetSpatialRenderCapabilities(
+        FFF3FPSpatialRenderCapabilities* capabilities) noexcept;
     FFFResult SetVideoRenderBackend(std::uint32_t backend) noexcept;
     std::uint32_t ActiveVideoRenderBackend() const noexcept { return videoRenderer_.ActiveRenderBackend(); }
     void GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
@@ -858,6 +865,14 @@ private:
     bool licensedSceneValid_ = false;
     mutable std::mutex spatialElementMutex_;
     std::vector<IamfElementInfo> spatialElementsCache_;
+    // Host-tunable post-stage parameters. This is the desired state, not a
+    // mirror of the bridge: EnsureSpatialAudioBridge applies it before the first
+    // rendered frame, and SetSpatialRenderConfig applies it live when a bridge
+    // already exists. Guarded because the host reads it from the UI thread.
+    mutable std::mutex spatialRenderMutex_;
+    FFFPlayer::Spatial::SpatialRenderConfig spatialRenderTuning_{};
+    bool spatialRenderHeadphone_ = false;
+    bool spatialRenderEndpointReady_ = false;
     // Sound system requested for IAMF output (-1 = decoder default).
     int iamfSoundSystem_ = -1;
     // True once the reference decoder has produced at least one frame, so a

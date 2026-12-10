@@ -673,6 +673,83 @@ Friend Module 播放器原生接口
         Return 函数(播放器, 元素标识, 增益Db)
     End Function
 
+    ' 统一引擎的渲染参数（低音管理/限幅/双耳 HRTF）与能力位。
+    ' 与 C 侧 FFF3FPSpatialRenderConfig / FFF3FPSpatialRenderCapabilities 逐字段一致；
+    ' 内核按 size/version 校验，字段顺序错位不会报错，只会读到别的数。
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生空间渲染配置
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 主增益Db As Single
+        Public 头宽缩放 As Single
+        Public 耳高 As Single
+        Public 双耳时差缩放 As Single
+        Public 亮度Db As Single
+        Public 交叉馈送 As Single
+        Public 低音管理 As UInteger
+        Public 低音分频Hz As Single
+        Public 低音增益Db As Single
+        Public 限幅器 As UInteger
+        Public 限幅阈值Db As Single
+        Public 限幅释放Ms As Single
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生空间渲染能力
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 耳机 As UInteger
+        Public 低音管理 As UInteger
+        Public 限幅器 As UInteger
+        Public HRTF As UInteger
+        Public HRTF个性化 As UInteger
+        Public 头部追踪 As UInteger
+        Public 房间校正 As UInteger
+        Public 响度 As UInteger
+    End Structure
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间渲染配置原型(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间渲染配置函数 As 取空间渲染配置原型 =
+        解析可选导出(Of 取空间渲染配置原型)("FFF3FP_GetSpatialRenderConfig")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设空间渲染配置原型(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 设空间渲染配置函数 As 设空间渲染配置原型 =
+        解析可选导出(Of 设空间渲染配置原型)("FFF3FP_SetSpatialRenderConfig")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间渲染能力原型(播放器 As IntPtr, 能力 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间渲染能力函数 As 取空间渲染能力原型 =
+        解析可选导出(Of 取空间渲染能力原型)("FFF3FP_GetSpatialRenderCapabilities")
+
+    Friend ReadOnly Property 支持空间渲染配置 As Boolean
+        Get
+            Return 取空间渲染配置函数 IsNot Nothing AndAlso 设空间渲染配置函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend Function 读取空间渲染配置(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间渲染配置函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 配置)
+    End Function
+
+    Friend Function 写入空间渲染配置(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
+        Dim 函数 = 设空间渲染配置函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 配置)
+    End Function
+
+    Friend Function 读取空间渲染能力(播放器 As IntPtr, 能力 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间渲染能力函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 能力)
+    End Function
+
     ''' <summary>按路径探测字幕流，返回顶层 JSON；无探测能力或调用失败返回 Nothing。</summary>
     Friend Function 探测字幕流JSON(本地路径 As String) As String
         If String.IsNullOrWhiteSpace(本地路径) Then Return Nothing

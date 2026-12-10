@@ -564,6 +564,23 @@ FFFResult FFF3FP_GetSpatialScene(const FFF3FPHandle player,
     return player ? static_cast<PlayerSession*>(player)->GetSpatialScene(scene)
                   : FFFResult::InvalidArgument;
 }
+// Kernel-native render tuning. Additive; PlayerApiVersion is unchanged and an
+// older host simply never resolves these entry points.
+FFFResult FFF3FP_GetSpatialRenderConfig(const FFF3FPHandle player,
+    FFF3FPSpatialRenderConfig* const config) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialRenderConfig(config)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialRenderConfig(const FFF3FPHandle player,
+    const FFF3FPSpatialRenderConfig* const config) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialRenderConfig(config)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialRenderCapabilities(const FFF3FPHandle player,
+    FFF3FPSpatialRenderCapabilities* const capabilities) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialRenderCapabilities(capabilities)
+                  : FFFResult::InvalidArgument;
+}
 // Neutral frame side-data ring. Additive like the entry points above, so
 // PlayerApiVersion is unchanged and hosts resolve it through GetProcAddress.
 // The side data type is a plain number and the payload is copied untouched:

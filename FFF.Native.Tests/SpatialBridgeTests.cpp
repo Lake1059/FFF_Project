@@ -73,6 +73,55 @@ int main() {
         av_frame_free(&source);
     }
 
+    // Host tuning rides on top of the endpoint geometry: the bridge keeps its
+    // sample rate/channel count and only replaces the post-stage fields.
+    {
+        SpatialRenderConfig tuning;
+        tuning.masterGainDb = 0.0f;
+        tuning.bassManagement = true;
+        tuning.bassCrossoverHz = 80.0f;
+        tuning.bassGainDb = 0.0f;
+        tuning.limiter = true;
+        tuning.limiterThresholdDb = -1.0f;
+        tuning.limiterReleaseMs = 120.0f;
+        tuning.hrtfHeadWidthScale = 1.2f;
+        tuning.hrtfCrossfeed = 0.1f;
+        Check(bridge.ApplyTuning(tuning, error), "apply render tuning");
+        const auto applied = bridge.Config();
+        Check(applied.sampleRate == 48000 && applied.outputChannels == 6,
+            "tuning keeps endpoint geometry");
+        Check(applied.bassManagement && applied.limiter, "tuning is stored on the bridge");
+        Check(applied.hrtfHeadWidthScale == 1.2f && applied.hrtfCrossfeed == 0.1f,
+            "HRTF tuning is stored on the bridge");
+
+        AVFrame* low = av_frame_alloc();
+        Check(low != nullptr, "allocate low-frequency frame");
+        if (low != nullptr) {
+            low->format = AV_SAMPLE_FMT_FLTP;
+            low->sample_rate = 48000;
+            low->nb_samples = 512;
+            av_channel_layout_default(&low->ch_layout, 6);
+            Check(av_frame_get_buffer(low, 32) >= 0, "allocate low-frequency planes");
+            for (int channel = 0; channel < 6; ++channel) {
+                auto* plane = reinterpret_cast<float*>(low->extended_data[channel]);
+                for (int sample = 0; sample < low->nb_samples; ++sample)
+                    plane[sample] = channel == 0 ? 1.0f : 0.0f;
+            }
+            AVFrame* rendered = bridge.Process(low, 0, error);
+            Check(rendered != nullptr, "bridge renders bass-managed frame");
+            if (rendered != nullptr) {
+                Check(reinterpret_cast<float*>(rendered->extended_data[3])[511] > 0.1f,
+                    "bass management sends low frequency to LFE");
+                Check(reinterpret_cast<float*>(rendered->extended_data[0])[511] < 0.1f,
+                    "bass management removes low frequency from FL");
+                av_frame_free(&rendered);
+            }
+            av_frame_free(&low);
+        }
+        // Restore defaults so the direct-copy assertions below see unity gain.
+        Check(bridge.ApplyTuning(SpatialRenderConfig{}, error), "reset render tuning");
+    }
+
     // A stereo endpoint is the automatic binaural target. A stereo source still
     // stays direct, but a 5.1 source must enter the bridge and come out 2ch.
     Check(bridge.Configure(48000, 2, error), "configure stereo bridge");

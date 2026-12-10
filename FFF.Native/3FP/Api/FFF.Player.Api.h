@@ -2,6 +2,7 @@
 
 #include "3FR/Api/FFF.Native.Api.h"
 #include "3FP/Api/FFF.Player.Spatial.h"
+#include "3FP/Api/FFF.Player.SpatialRender.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -1117,6 +1118,22 @@ FFF3FP_API FFFResult FFF3FP_SetSpatialElementGain(FFF3FPHandle player,
 // unchanged.
 FFF3FP_API FFFResult FFF3FP_GetSpatialScene(FFF3FPHandle player,
     FFF3FPSpatialScene* scene) noexcept;
+// Kernel-native render tuning (bass management / limiter / parametric HRTF).
+// Additive like the scene feed: PlayerApiVersion is unchanged and an older host
+// that never resolves these entry points keeps its previous behaviour.
+// `config->size` must be zero or at least sizeof(FFF3FPSpatialRenderConfig);
+// `version` must match FFF3FP_SPATIAL_RENDER_API_VERSION. Values outside the
+// documented ranges are clamped; non-finite values are rejected. Both reads
+// reflect the tuning the session will apply on the next audio endpoint, even
+// before playback starts.
+FFF3FP_API FFFResult FFF3FP_GetSpatialRenderConfig(FFF3FPHandle player,
+    FFF3FPSpatialRenderConfig* config) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialRenderConfig(FFF3FPHandle player,
+    const FFF3FPSpatialRenderConfig* config) noexcept;
+// Reports what the unified engine can do on the current endpoint. The reserved
+// room/loudness/head-tracking bits stay zero until their nodes exist.
+FFF3FP_API FFFResult FFF3FP_GetSpatialRenderCapabilities(FFF3FPHandle player,
+    FFF3FPSpatialRenderCapabilities* capabilities) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;
