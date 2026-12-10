@@ -19,6 +19,7 @@
 #include "3FP/Core/Fmp4FragmentScanner.h"
 #include "3FP/Core/MediaText.h"
 #include "3FP/Core/PlayerSession.h"
+#include "3FP/Audio/CodecRouter.h"
 #include "3FP/Audio/AsrAudioReadAhead.h"
 #include "3FP/Core/ThreadNaming.h"
 #include "3FP/Core/MemoryBudgetMath.h"
@@ -6273,6 +6274,13 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         setFailure("The requested stream has the wrong media type.");
         return FFFResult::InvalidArgument;
     }
+    if (!video && FFFPlayer::Spatial::IsLicensedCodec(stream->codecpar->codec_id)) {
+        // Defense in depth: even a caller that forgot the CodecRouter policy
+        // cannot open a Dolby/DTS decoder in this build. The only valid route is
+        // the licensed module host, which never comes through OpenDecoder.
+        setFailure("This audio codec is authorization-gated; the kernel does not open a decoder for it.");
+        return FFFResult::NotSupported;
+    }
     AVPixelFormat selectedHardwareFormat = AV_PIX_FMT_NONE;
     const auto deviceType = static_cast<AVHWDeviceType>(hardwareDeviceType);
     const auto hardwareRequested = video && useConfiguredHardware && decodeMode_ == FFF3FPDecodeMode::D3D11;
@@ -7420,13 +7428,22 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
         if (result != FFFResult::Success) { Fail(result, "Could not open a hardware or software video decoder.", "open"); return; }
     }
     if (audioStream_ >= 0) {
-        // IAMF first: FFmpeg cannot mix an IAMF element's substreams, so its
-        // decode of the first substream is a fraction of the content. Try the AOM
-        // reference decoder, and fall back to FFmpeg if it cannot handle this
-        // particular file -- libiamf has real gaps (FLAC carriage is unimplemented,
-        // some HOA layouts fail to configure), and a file that plays in stereo is
-        // better than one that does not play at all.
-        if (TryOpenIamfAudioDecoder()) {
+        // Codec policy comes before every decoder attempt. Dolby/DTS (and any
+        // other authorization-gated carrier) must never reach the kernel's
+        // FFmpeg decoder, even when this build happens to contain one: the
+        // kernel is only allowed to route a module's PCM or passthrough. A
+        // module-less build therefore reports the track as locked rather than
+        // decoding it silently.
+        const auto codecDecision = FFFPlayer::Spatial::ClassifyCodec(
+            format_->streams[audioStream_]->codecpar->codec_id);
+        if (codecDecision.route == FFFPlayer::Spatial::CodecRoute::Licensed) {
+            if (TryOpenLicensedSpatialAudioDecoder()) {
+                audioDecoder_ = nullptr;
+            } else {
+                audioDecoder_ = nullptr;
+                audioStream_ = -1;
+            }
+        } else if (TryOpenIamfAudioDecoder()) {
             audioDecoder_ = nullptr;
         } else if (OpenDecoder(format_, audioStream_, false, &audioDecoder_) != FFFResult::Success) {
             audioStream_ = -1;
@@ -9300,6 +9317,9 @@ void PlayerSession::PumpPlayback() noexcept {
             // substream mixing FFmpeg does not implement. Queue buffering stays the
             // same either way, so a saturated audio queue is handled identically.
             const auto decodeAudioPacket = [this]() {
+                // Licensed spatial module first: it owns the carrier and its
+                // object/binaural rendering. The kernel only queues the PCM.
+                if (HandleLicensedSpatialPacket(playbackPacket_)) return;
                 // Passthrough seam (armed or engaged) consumes the packet first: the
                 // parser normalizes it and the module packs it; bursts go straight to
                 // the renderer. Returns true => consumed, nothing for FFmpeg to do.
@@ -9504,6 +9524,162 @@ void PlayerSession::ReleaseIamfDecoder() noexcept {
     iamfProducedAnyAudio_ = false;
     snapshot_.iamfChannels = 0;
     snapshot_.iamfSoundSystem = -1;
+}
+
+void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {
+    if (licensedSpatial_ != nullptr) licensedSpatial_->Close();
+    licensedSpatial_.reset();
+}
+
+namespace {
+std::string LicensedSpatialModulePathUtf8() {
+    wchar_t buffer[32768]{};
+    const auto length = GetEnvironmentVariableW(L"FFF3FP_LICENSED_SPATIAL_MODULE",
+        buffer, static_cast<DWORD>(std::size(buffer)));
+    if (length > 0 && length < std::size(buffer)) {
+        const auto utf8Length = WideCharToMultiByte(CP_UTF8, 0, buffer,
+            static_cast<int>(length), nullptr, 0, nullptr, nullptr);
+        if (utf8Length > 0) {
+            std::string path(static_cast<std::size_t>(utf8Length), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, buffer, static_cast<int>(length),
+                path.data(), utf8Length, nullptr, nullptr);
+            return path;
+        }
+    }
+    // Default beside the player binary. A host that installs the module
+    // elsewhere sets the environment variable above.
+    wchar_t modulePath[32768]{};
+    const auto moduleLength = GetModuleFileNameW(nullptr, modulePath,
+        static_cast<DWORD>(std::size(modulePath)));
+    if (moduleLength == 0 || moduleLength >= std::size(modulePath)) return {};
+    std::wstring path(modulePath, moduleLength);
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    path.resize(slash + 1);
+    path += L"FFF.Player.LicensedSpatial.dll";
+    const auto utf8Length = WideCharToMultiByte(CP_UTF8, 0, path.c_str(),
+        static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
+    if (utf8Length <= 0) return {};
+    std::string utf8(static_cast<std::size_t>(utf8Length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+        utf8.data(), utf8Length, nullptr, nullptr);
+    return utf8;
+}
+} // namespace
+
+bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
+    if (format_ == nullptr || audioStream_ < 0 ||
+        audioStream_ >= static_cast<std::int32_t>(format_->nb_streams)) return false;
+    const auto decision = FFFPlayer::Spatial::ClassifyCodec(
+        format_->streams[audioStream_]->codecpar->codec_id);
+    if (decision.route != FFFPlayer::Spatial::CodecRoute::Licensed &&
+        decision.route != FFFPlayer::Spatial::CodecRoute::Passthrough) return false;
+    if (licensedSpatial_ != nullptr && licensedSpatial_->HasStream()) return true;
+
+    auto host = std::make_unique<FFFPlayer::Spatial::LicensedSpatialHost>();
+    std::string error;
+    const auto modulePath = LicensedSpatialModulePathUtf8();
+    if (modulePath.empty() || !host->Open(modulePath, error)) {
+        ReportError(FFFResult::NotSupported,
+            error.empty()
+                ? std::string("This track needs an authorized spatial module, but no module is installed.")
+                : error,
+            "audio-track");
+        return false;
+    }
+    const auto codecId = static_cast<std::int32_t>(
+        format_->streams[audioStream_]->codecpar->codec_id);
+    if (!host->IsAuthorized(codecId)) {
+        ReportError(FFFResult::NotSupported,
+            std::string("The spatial module is present but is not authorized for ") +
+                decision.family + ".",
+            "audio-track");
+        return false;
+    }
+
+    const auto* stream = format_->streams[audioStream_];
+    const auto* parameters = stream->codecpar;
+    std::uint32_t targetChannels = 2;
+    std::uint32_t targetRate = static_cast<std::uint32_t>(std::max(0, parameters->sample_rate));
+    std::uint32_t route = FFF3FP_LS_ROUTE_PCM_BINAURAL;
+    if (audioRenderer_ != nullptr) {
+        targetChannels = audioRenderer_->OutputChannels();
+        targetRate = audioRenderer_->OutputSampleRate();
+        route = targetChannels == 2 ? FFF3FP_LS_ROUTE_PCM_BINAURAL : FFF3FP_LS_ROUTE_PCM_BED;
+    }
+    if (targetChannels == 0) targetChannels = 2;
+    if (targetRate == 0) targetRate = 48000;
+
+    FFF3FP_LSStreamDesc desc{};
+    desc.size = sizeof(desc);
+    desc.version = FFF3FP_LS_API_VERSION;
+    desc.codecId = codecId;
+    desc.sampleRate = static_cast<std::uint32_t>(std::max(0, parameters->sample_rate));
+    desc.sourceChannels = static_cast<std::uint32_t>(
+        std::max(0, parameters->ch_layout.nb_channels));
+    desc.targetChannels = targetChannels;
+    desc.targetSampleRate = targetRate;
+    desc.route = route;
+    desc.extradata = parameters->extradata;
+    desc.extradataSize = static_cast<std::uint32_t>(std::max(0, parameters->extradata_size));
+    if (!host->OpenStream(desc, error)) {
+        ReportError(FFFResult::NotSupported,
+            error.empty() ? "The spatial module could not open this track." : error,
+            "audio-track");
+        return false;
+    }
+    licensedSpatial_ = std::move(host);
+    Emit(FFF3FPEvent::DeviceChanged,
+        "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"module\":\"" +
+        EscapeJson(licensedSpatial_->Name()) + "\",\"codec\":\"" +
+        EscapeJson(decision.family) + "\"}");
+    return true;
+}
+
+bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept {
+    if (licensedSpatial_ == nullptr || !licensedSpatial_->HasStream()) return false;
+    if (packet == nullptr || packet->size <= 0) return true;
+    auto position = AV_NOPTS_VALUE;
+    const auto timestamp = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+    if (timestamp != AV_NOPTS_VALUE)
+        position = StreamTimestampPosition100ns(format_, audioStream_, timestamp);
+    FFFPlayer::Spatial::LicensedPcm pcm;
+    std::string error;
+    if (!licensedSpatial_->Decode(packet->data, static_cast<std::uint32_t>(packet->size),
+            position, pcm, error)) {
+        ++snapshot_.decodeErrors;
+        HandleInternalAudioDecodeFailure(FFFResult::FfmpegFailure,
+            error.empty() ? "The licensed spatial module failed to decode." : error);
+        return true;
+    }
+    if (pcm.frames == 0 || pcm.interleaved.empty()) return true;
+
+    auto* frame = av_frame_alloc();
+    if (frame == nullptr) return true;
+    frame->format = AV_SAMPLE_FMT_FLT;
+    frame->sample_rate = static_cast<int>(pcm.sampleRate);
+    frame->nb_samples = static_cast<int>(pcm.frames);
+    av_channel_layout_default(&frame->ch_layout, static_cast<int>(pcm.channels));
+    if (av_frame_get_buffer(frame, 0) < 0) {
+        av_frame_free(&frame);
+        return true;
+    }
+    const auto bytes = pcm.interleaved.size() * sizeof(float);
+    std::memcpy(frame->data[0], pcm.interleaved.data(), bytes);
+    const auto framePosition = pcm.position100ns != 0 ? pcm.position100ns : position;
+    if (framePosition != AV_NOPTS_VALUE && audioStream_ >= 0 &&
+        audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
+        frame->pts = av_rescale_q(framePosition,
+            AVRational{1, static_cast<int>(TicksPerSecond)},
+            format_->streams[audioStream_]->time_base);
+        frame->best_effort_timestamp = frame->pts;
+    }
+    // Mark the handoff so a future renderer stage can refuse to spatialize a
+    // module's finished binaural/bed PCM a second time.
+    av_dict_set(&frame->metadata, "FFF3FP_SPATIAL_PROCESSED", "1", 0);
+    QueueAudioFrame(frame, format_, audioStream_);
+    av_frame_free(&frame);
+    return true;
 }
 
 FFFResult PlayerSession::DecodeIamfPacket(AVPacket* packet) noexcept {
@@ -10915,6 +11091,13 @@ void PlayerSession::DecodePendingPacket(const bool video) noexcept {
     // per shared libiamf handle (see the same rule in PumpPlayback).
     // The passthrough seam has the same first claim: an armed/engaged lane
     // normalizes and packs the packet instead of decoding it.
+    // The licensed spatial lane has first claim, exactly like passthrough: the
+    // kernel must not hand a Dolby/DTS access unit to a decoder it is not
+    // licensed to run. A module's PCM is queued by the host.
+    if (!video && HandleLicensedSpatialPacket(packet)) {
+        av_packet_free(&packet);
+        return;
+    }
     if (!video && HandlePassthroughPacket(packet)) {
         av_packet_free(&packet);
         return;
@@ -11860,6 +12043,7 @@ void PlayerSession::DisableFailedInternalAudio(const FFFResult result, std::stri
         const auto position = std::max<std::int64_t>(0, snapshot_.position100ns);
         if (audioDecoder_ != nullptr) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
+        ReleaseLicensedSpatialDecoder();
         ReleasePassthroughTrack();
         if (audioDecodeFrame_ != nullptr) av_frame_unref(audioDecodeFrame_);
         audioStream_ = -1;
@@ -13814,6 +13998,20 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         IsJpegCodec(format_->streams[index]->codecpar->codec_id);
     const auto tryHardware = video && decodeMode_ == FFF3FPDecodeMode::D3D11 &&
         !HardwareRouteKnownUnsupported(format_->streams[index]) && !stillJpegCpuPolicy;
+    const auto selectedCodec = FFFPlayer::Spatial::ClassifyCodec(
+        format_->streams[index]->codecpar->codec_id);
+    if (!video && selectedCodec.route == FFFPlayer::Spatial::CodecRoute::Licensed) {
+        // Track switching must obey the same boundary as opening the file: a
+        // Dolby/DTS track is never handed to the kernel decoder. No module host
+        // is wired on this path yet, so the switch is refused rather than
+        // silently decoding the carrier.
+        ReportError(FFFResult::NotSupported,
+            std::string("The selected audio track uses an authorization-gated spatial format (") +
+                selectedCodec.family +
+                "); install and authorize the matching spatial module before selecting it.",
+            "select-stream");
+        return;
+    }
     auto result = tryHardware
         ? OpenHardwareVideoDecoder(format_, index, &replacement)
         : OpenDecoder(format_, index, video, &replacement, -1, nullptr, false);
@@ -13857,6 +14055,7 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
     else {
         if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
+        ReleaseLicensedSpatialDecoder();
         // The previous track's passthrough ownership dies with it: the new track
         // re-arms below (module reset happens in the release, bursts stop here).
         ReleasePassthroughTrack();
@@ -14022,6 +14221,7 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     asrTapWorker_.reset();
     if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
     ReleaseIamfDecoder();
+    ReleaseLicensedSpatialDecoder();
     // The track (and its passthrough ownership) ends with the media. The
     // renderer was stopped above, so no burst can be inside the module here.
     ReleasePassthroughTrack();

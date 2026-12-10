@@ -1,0 +1,78 @@
+// Host-side ABI test for LicensedSpatialHost. The test module is built next to
+// this executable and passed as argv[1]; no licensed decoder is involved.
+
+#include "3FP/Audio/LicensedSpatialHost.h"
+
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+int failures = 0;
+void Check(const bool condition, const char* what) {
+    if (condition) return;
+    std::fprintf(stderr, "[licensed-host-test] FAIL: %s\n", what);
+    ++failures;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "[licensed-host-test] usage: %s <SpatialMockModule.dll>\n", argv[0]);
+        return 2;
+    }
+    FFFPlayer::Spatial::LicensedSpatialHost host;
+    std::string error;
+    std::printf("[licensed-host-test] loading %s\n", argv[1]);
+    std::fflush(stdout);
+    Check(host.Open(argv[1], error), "module loads");
+    std::printf("[licensed-host-test] loaded=%d name=%s\n", host.Loaded() ? 1 : 0, host.Name());
+    std::fflush(stdout);
+    if (failures != 0) {
+        std::fprintf(stderr, "[licensed-host-test] open error: %s\n", error.c_str());
+        return 1;
+    }
+    Check(host.Loaded(), "module reports loaded");
+    Check(host.IsAuthorized(0x15003), "AC-3 is authorized by the test module");
+    Check(host.IsAuthorized(0x15004), "DTS is authorized by the test module");
+    Check(!host.IsAuthorized(0x15002), "AAC is not authorized by the test module");
+
+    FFF3FP_LSStreamDesc desc{};
+    desc.size = sizeof(desc);
+    desc.version = FFF3FP_LS_API_VERSION;
+    desc.codecId = 0x15003;
+    desc.sampleRate = 48000;
+    desc.sourceChannels = 6;
+    desc.targetChannels = 2;
+    desc.targetSampleRate = 48000;
+    desc.route = FFF3FP_LS_ROUTE_PCM_BINAURAL;
+    std::printf("[licensed-host-test] opening stream\n");
+    std::fflush(stdout);
+    Check(host.OpenStream(desc, error), "stream opens");
+    Check(host.HasStream(), "stream is held");
+
+    FFFPlayer::Spatial::LicensedPcm pcm;
+    const std::uint8_t packet[4] = {0x0b, 0x77, 0, 0};
+    std::printf("[licensed-host-test] decoding\n");
+    std::fflush(stdout);
+    Check(host.Decode(packet, sizeof(packet), 123456, pcm, error), "access unit decodes");
+    Check(pcm.frames == 480, "module frame count");
+    Check(pcm.channels == 2, "module channel count");
+    Check(pcm.sampleRate == 48000, "module sample rate");
+    Check(pcm.spatialProcessed == 1, "module marks spatial processing");
+    Check(pcm.interleaved.size() == 960, "interleaved size");
+    if (!pcm.interleaved.empty()) {
+        Check(pcm.interleaved[0] == 0.25f, "left sample");
+        Check(pcm.interleaved[1] == -0.25f, "right sample");
+    }
+    Check(host.Flush(error), "flush");
+    host.CloseStream();
+    Check(!host.HasStream(), "stream closes");
+    host.Close();
+    Check(!host.Loaded(), "module unloads");
+
+    if (failures == 0) {
+        std::printf("[licensed-host-test] PASS: module ABI + PCM handoff\n");
+        return 0;
+    }
+    return 1;
+}

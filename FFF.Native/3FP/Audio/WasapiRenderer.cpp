@@ -492,6 +492,12 @@ void PlayerWasapiRenderer::SetAsrTap(std::shared_ptr<AsrAudioTap> tap) noexcept 
 }
 
 PlayerWasapiRenderer::BedRoute PlayerWasapiRenderer::SelectBedRoute(const AVFrame* const frame) noexcept {
+    // A licensed module that already produced binaural/bed PCM has done the
+    // spatialization. The kernel must only resample/route that handoff, never
+    // hand it to the bed plug for a second placement.
+    if (frame != nullptr &&
+        av_dict_get(frame->metadata, "FFF3FP_SPATIAL_PROCESSED", nullptr, 0) != nullptr)
+        return BedRoute::Native;
     if (monoAudio_ || !plugInstalled_.load(std::memory_order_acquire)) return BedRoute::Native;
     // The seam renders a stereo pair, so it owns the bed only against a 2-channel
     // endpoint. A multichannel device keeps today's route, unchanged.

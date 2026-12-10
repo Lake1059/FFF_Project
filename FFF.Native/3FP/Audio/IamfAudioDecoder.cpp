@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -204,6 +205,81 @@ int IamfAudioDecoder::ContentChannelsFromElements(
 #endif
 }
 
+void IamfAudioDecoder::CaptureElementInfo(const void* streamInfo) noexcept {
+    elements_.clear();
+#if FFF_WITH_LIBIAMF
+    if (streamInfo == nullptr) return;
+    const auto* info = static_cast<const IAMF_StreamInfo*>(streamInfo);
+    const auto& stream = info->iamf_stream_info;
+    if (stream.audio_elements == nullptr || stream.audio_element_count == 0) return;
+    for (std::uint32_t index = 0; index < stream.audio_element_count; ++index) {
+        const auto& source = stream.audio_elements[index];
+        IamfElementInfo element{};
+        element.id = source.element_id;
+        element.type = static_cast<std::uint32_t>(source.element_type);
+        element.channels = source.num_channels;
+        // The gain range lives on the mix presentation's element entry, not on
+        // the element descriptor. The first presentation is the reference one;
+        // a stream with several presentations would need a presentation picker,
+        // which is a separate authoring decision.
+        if (stream.mix_presentations != nullptr && stream.mix_presentation_count > 0) {
+            const auto& mix = stream.mix_presentations[0];
+            if (mix.elements != nullptr) {
+                for (std::uint32_t presentation = 0; presentation < mix.num_audio_elements; ++presentation) {
+                    const auto& item = mix.elements[presentation];
+                    if (item.eid != element.id || item.gain_offset_range == nullptr) continue;
+                    element.minGainDb = item.gain_offset_range->min;
+                    element.maxGainDb = item.gain_offset_range->max;
+                    break;
+                }
+            }
+        }
+        elements_.push_back(element);
+    }
+#else
+    (void)streamInfo;
+#endif
+}
+
+bool IamfAudioDecoder::GetElementInfo(const std::uint32_t index, IamfElementInfo& out) const noexcept {
+    if (index >= elements_.size()) return false;
+    out = elements_[index];
+    return true;
+}
+
+bool IamfAudioDecoder::SetElementGain(const std::uint32_t elementId, const float gainDb) noexcept {
+#if FFF_WITH_LIBIAMF
+    if (handle_ == nullptr || !configured_ || !std::isfinite(gainDb)) return false;
+    const auto found = std::find_if(elements_.begin(), elements_.end(),
+        [elementId](const IamfElementInfo& element) { return element.id == elementId; });
+    if (found == elements_.end()) return false;
+    if (found->minGainDb < found->maxGainDb &&
+        (gainDb < found->minGainDb || gainDb > found->maxGainDb)) return false;
+    return IAMF_decoder_set_audio_element_gain_offset(
+        static_cast<IAMF_DecoderHandle>(handle_), elementId, gainDb) == IAMF_OK;
+#else
+    (void)elementId;
+    (void)gainDb;
+    return false;
+#endif
+}
+
+bool IamfAudioDecoder::GetElementGain(const std::uint32_t elementId, float& gainDb) const noexcept {
+#if FFF_WITH_LIBIAMF
+    if (handle_ == nullptr || !configured_) return false;
+    float value = 0.0f;
+    if (IAMF_decoder_get_audio_element_gain_offset(
+            static_cast<IAMF_DecoderHandle>(handle_), elementId, &value) != IAMF_OK)
+        return false;
+    gainDb = value;
+    return true;
+#else
+    (void)elementId;
+    (void)gainDb;
+    return false;
+#endif
+}
+
 void IamfAudioDecoder::Close() noexcept {
     if (frame_ != nullptr) {
         av_frame_free(&frame_);
@@ -224,6 +300,7 @@ void IamfAudioDecoder::Close() noexcept {
     fileEnd_ = false;
     endOfStream_ = false;
     configured_ = false;
+    elements_.clear();
 }
 
 bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
@@ -316,6 +393,7 @@ bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
         // audio_elements carries the per-element truth; see ContentChannelsFromStreamInfo.
         contentChannels_ = ContentChannelsFromElements(info->iamf_stream_info.audio_elements,
             info->iamf_stream_info.audio_element_count);
+        CaptureElementInfo(info);
         if (channels_ <= 0 || sampleRate_ <= 0 || maxFrame == 0) {
             error = "libiamf reported an unusable output geometry.";
             Close();
@@ -588,6 +666,7 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
                     // here, so the field stayed 0 for every real file. Read it on both.
                     contentChannels_ = ContentChannelsFromElements(cfgInfo->iamf_stream_info.audio_elements,
                         cfgInfo->iamf_stream_info.audio_element_count);
+                    CaptureElementInfo(cfgInfo);
                 }
                 if (pcm_.empty()) {
                     error = "libiamf reported an unusable output geometry.";

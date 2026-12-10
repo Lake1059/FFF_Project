@@ -23,6 +23,7 @@
 // IAMF needs the AOM reference decoder: FFmpeg splits an IAMF element into
 // dependent substreams and never mixes them (see IamfAudioDecoder.h).
 #include "3FP/Audio/IamfAudioDecoder.h"
+#include "3FP/Audio/LicensedSpatialHost.h"
 #include "3FP/Render/VideoRenderer.h"
 #include "Shared/Ffmpeg/SharedFileInput.h"
 #include "3FP/Disc/DiscInput.h"
@@ -822,6 +823,9 @@ private:
     // from FFmpeg. Null for every other codec, which keeps the ordinary path
     // byte-for-byte unchanged.
     std::unique_ptr<IamfAudioDecoder> iamfDecoder_;
+    // Licensed spatial module host. Non-null only while an authorization-gated
+    // track is open through a module; the body never decodes that carrier.
+    std::unique_ptr<FFFPlayer::Spatial::LicensedSpatialHost> licensedSpatial_;
     // Sound system requested for IAMF output (-1 = decoder default).
     int iamfSoundSystem_ = -1;
     // True once the reference decoder has produced at least one frame, so a
@@ -846,6 +850,13 @@ private:
     /// Abandons the IAMF decoder and re-opens the track through FFmpeg.
     void FallBackFromIamf(const std::string& reason) noexcept;
     void ReleaseIamfDecoder() noexcept;
+    /// Opens a licensed spatial module and its stream for the selected track.
+    /// False leaves the track locked; the caller must not fall back to FFmpeg.
+    bool TryOpenLicensedSpatialAudioDecoder() noexcept;
+    /// Feeds one access unit to the module and queues the returned PCM. True
+    /// means the packet was consumed (even if the module only buffered it).
+    bool HandleLicensedSpatialPacket(AVPacket* packet) noexcept;
+    void ReleaseLicensedSpatialDecoder() noexcept;
     std::int32_t videoStream_;
     // ---- audio bitstream passthrough (3FP/Audio/AudioPassthrough.h) ---------
     // The neutral seam, IAMF-bypass-shaped (TryOpen -> intercept -> fallback).

@@ -11,6 +11,17 @@
 struct AVFrame;
 struct AVFormatContext;
 
+// Per-audio-element view of an open IAMF stream. The kernel uses this for the
+// authoring surface (element list + gain trim); it is plain data so the header
+// stays usable in builds without libiamf.
+struct IamfElementInfo {
+    std::uint32_t id = 0;
+    std::uint32_t type = 0;
+    std::uint32_t channels = 0;
+    float minGainDb = 0.0f;
+    float maxGainDb = 0.0f;
+};
+
 // IAMF (Immersive Audio Model and Formats) decoding, via the Alliance for Open
 // Media reference library `libiamf`.
 //
@@ -107,6 +118,18 @@ public:
     /// The sound system actually in effect, for diagnostics.
     int SoundSystem() const noexcept { return soundSystem_; }
 
+    /// Audio elements reported by libiamf after configuration. This is the
+    /// authoring surface: one row per IAMF audio element, with the gain range the
+    /// mix presentation allows. Empty when the stream reported no elements.
+    std::uint32_t ElementCount() const noexcept {
+        return static_cast<std::uint32_t>(elements_.size());
+    }
+    bool GetElementInfo(std::uint32_t index, IamfElementInfo& out) const noexcept;
+    /// Applies a per-element gain offset in dB. Returns false when the element is
+    /// unknown, the value is outside its declared range, or libiamf rejects it.
+    bool SetElementGain(std::uint32_t elementId, float gainDb) noexcept;
+    bool GetElementGain(std::uint32_t elementId, float& gainDb) const noexcept;
+
 private:
     /// Wraps `producedSamples` of interleaved S16 PCM from pcm_ into an AVFrame
     /// and hands it to `sink`. Shared by Decode and the flush path.
@@ -119,6 +142,9 @@ private:
         std::vector<std::pair<AVFrame*, std::int64_t>>& out, std::string& error);
     /// Advances the sliding buffer past `bytes` already consumed by libiamf.
     void Consume(std::uint32_t bytes);
+    /// Copies element ids/types/channels and the gain range from libiamf's
+    /// IAMF_StreamInfo. Kept as a void* so this header needs no libiamf types.
+    void CaptureElementInfo(const void* streamInfo) noexcept;
     void Close() noexcept;
 
     void* handle_ = nullptr;
@@ -131,6 +157,7 @@ private:
     int bitDepth_ = 0;
     int soundSystem_ = -1;
     bool configured_ = false;
+    std::vector<IamfElementInfo> elements_;
     AVFrame* frame_ = nullptr;
 
     // ── Streaming file state (OpenFile / PumpFile / RestartFile) ──
