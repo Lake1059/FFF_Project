@@ -3791,6 +3791,84 @@ FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexce
     out.size = sizeof(out);
     out.version = FFF3FP_SPATIAL_API_VERSION;
 
+    // The unified engine owns the live native scene. Prefer its snapshot over
+    // the old metadata caches so the host stage shows what is actually being
+    // rendered (bed/object/HOA), not just what the demuxer enumerated.
+    if (spatialAudioBridge_ != nullptr) {
+        const auto snapshot = spatialAudioBridge_->Snapshot();
+        if (!snapshot.elements.empty()) {
+            switch (snapshot.route) {
+                case FFFPlayer::Spatial::Route::ModuleInput:
+                case FFFPlayer::Spatial::Route::ModulePreSpatialized:
+                    out.route = FFF3FPSpatialRoute::ModuleLicensed;
+                    break;
+                case FFFPlayer::Spatial::Route::Passthrough:
+                    out.route = FFF3FPSpatialRoute::ModulePassthrough;
+                    break;
+                case FFFPlayer::Spatial::Route::Locked:
+                    out.route = FFF3FPSpatialRoute::Locked;
+                    break;
+                default:
+                    out.route = FFF3FPSpatialRoute::KernelNative;
+                    break;
+            }
+            out.headTracking = snapshot.capabilities.headTracking ? 1u : 0u;
+            for (const auto& element : snapshot.elements) {
+                if (out.sourceCount >= FFF3FP_SPATIAL_MAX_SOURCES) break;
+                auto& source = out.sources[out.sourceCount++];
+                source.size = sizeof(source);
+                source.version = FFF3FP_SPATIAL_API_VERSION;
+                source.id = element.id;
+                switch (element.type) {
+                    case FFFPlayer::Spatial::ElementType::Object:
+                        source.type = FFF3FPSpatialSourceType::Object;
+                        break;
+                    case FFFPlayer::Spatial::ElementType::Hoa:
+                        source.type = FFF3FPSpatialSourceType::Hoa;
+                        break;
+                    case FFFPlayer::Spatial::ElementType::Binaural:
+                        source.type = FFF3FPSpatialSourceType::Aux;
+                        break;
+                    default:
+                        source.type = FFF3FPSpatialSourceType::Bed;
+                        break;
+                }
+                source.channelCount = element.channels;
+                switch (element.layout) {
+                    case FFFPlayer::Spatial::LayoutId::Mono:
+                        source.layout = FFF3FPSpatialChannelLayout::Mono;
+                        break;
+                    case FFFPlayer::Spatial::LayoutId::Stereo:
+                        source.layout = FFF3FPSpatialChannelLayout::Stereo;
+                        break;
+                    case FFFPlayer::Spatial::LayoutId::Layout5_1:
+                        source.layout = FFF3FPSpatialChannelLayout::Surround51;
+                        break;
+                    case FFFPlayer::Spatial::LayoutId::Layout7_1:
+                        source.layout = FFF3FPSpatialChannelLayout::Surround71;
+                        break;
+                    case FFFPlayer::Spatial::LayoutId::Layout5_1_4:
+                    case FFFPlayer::Spatial::LayoutId::Layout7_1_2:
+                    case FFFPlayer::Spatial::LayoutId::Layout7_1_4:
+                    case FFFPlayer::Spatial::LayoutId::Layout9_1_6:
+                        source.layout = FFF3FPSpatialChannelLayout::Immersive714;
+                        break;
+                    default:
+                        source.layout = FFF3FPSpatialChannelLayout::Unknown;
+                        break;
+                }
+                source.position[0] = element.position.x;
+                source.position[1] = element.position.y;
+                source.position[2] = element.position.z;
+                source.gainDb = element.gainDb;
+                source.spread = std::clamp(element.width + element.divergence, 0.0f, 1.0f);
+                source.polar = 0;
+            }
+            *scene = out;
+            return FFFResult::Success;
+        }
+    }
+
     {
         std::lock_guard lock(spatialElementMutex_);
         if (!spatialElementsCache_.empty()) {
