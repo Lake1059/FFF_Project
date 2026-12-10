@@ -106,6 +106,13 @@ int main() {
         const auto badRead = FFF3FP_GetDecodeAdapterInfo(player, &badVersion);
         std::printf("badVersionAdapter=%d\n", static_cast<int>(badRead));
         if (badRead != FFFResult::InvalidArgument) ++failures;
+        FFF3FPSpatialScene scene{};
+        const auto sceneRead = FFF3FP_GetSpatialScene(player, &scene);
+        std::printf("spatialScene=%d route=%u sources=%u\n", static_cast<int>(sceneRead),
+            static_cast<unsigned>(scene.route), scene.sourceCount);
+        if (sceneRead != FFFResult::Success || scene.size != sizeof(scene) ||
+            scene.version != FFF3FP_SPATIAL_API_VERSION || scene.sourceCount != 0)
+            ++failures;
         FFF3FP_Close(player);
         FFF3FP_Destroy(player);
     }
