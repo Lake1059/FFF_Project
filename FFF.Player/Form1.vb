@@ -2315,6 +2315,10 @@ Public Class Form1
         If 声航控制器 Is Nothing Then
             声航控制器 = New 播放器声航控制器(Me, Function() 播放控制器?.取当前句柄())
         End If
-        声航控制器.显示()
+        If Not 声航控制器.显示() Then
+            LakeUI.ExOverlayMsgBox(Me,
+                "当前没有可用的空间场景：可能尚未打开媒体，或内核未提供声航场景接口。",
+                MsgBoxStyle.Information Or MsgBoxStyle.OkOnly, "声航模式")
+        End If
     End Sub
 End Class

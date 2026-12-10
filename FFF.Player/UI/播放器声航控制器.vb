@@ -19,15 +19,19 @@ Friend NotInheritable Class 播放器声航控制器
         End Get
     End Property
 
-    Friend Sub 显示()
-        If 宿主.IsDisposed Then Return
+    Friend Function 显示() As Boolean
+        If 宿主.IsDisposed Then Return False
+        If Not 读取器.可用 Then Return False
+        ' Opening an empty stage is worse than saying there is nothing to show.
+        If 读取器.读取() Is Nothing Then Return False
         If 窗口 Is Nothing OrElse 窗口.IsDisposed Then
             窗口 = New Form声航(Function() 读取器.读取(),
                 Sub(标识, 增益) 读取器.设置增益(标识, 增益))
             AddHandler 窗口.FormClosed, Sub() 窗口 = Nothing
         End If
         窗口.显示(宿主)
-    End Sub
+        Return True
+    End Function
 
     Public Sub Dispose() Implements IDisposable.Dispose
         If 窗口 IsNot Nothing AndAlso Not 窗口.IsDisposed Then 窗口.Dispose()
