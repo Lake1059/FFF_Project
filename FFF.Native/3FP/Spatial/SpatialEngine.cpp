@@ -263,6 +263,10 @@ bool SpatialEngine::Configure(const SpatialRenderConfig& config, std::string& er
         error = "SpatialEngine: sample rate and output channels are required";
         return false;
     }
+    if (config.headphone && config.outputChannels != 2) {
+        error = "SpatialEngine: binaural output requires exactly two channels";
+        return false;
+    }
     auto layout = config.outputLayout;
     if (layout == LayoutId::Unknown) layout = LayoutForChannels(config.outputChannels);
     if (layout == LayoutId::Unknown || GetLayout(layout).channels != config.outputChannels) {
