@@ -114,3 +114,8 @@ struct FFF3FPSpatialElementInfo {
     float minGainDb;
     float maxGainDb;
 };
+
+// The host marshals this scene by hand; keep its layout pinned so a field
+// addition cannot silently desynchronize the managed copy.
+static_assert(sizeof(FFF3FPSpatialSource) == 60, "spatial source ABI size changed");
+static_assert(sizeof(FFF3FPSpatialScene) == 3872, "spatial scene ABI size changed");

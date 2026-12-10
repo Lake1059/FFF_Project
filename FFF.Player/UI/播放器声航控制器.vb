@@ -1,0 +1,36 @@
+''' <summary>声航窗口的生命周期控制器。窗口只拿读取器/增益委托，不直接持有播放器会话。</summary>
+Friend NotInheritable Class 播放器声航控制器
+    Implements IDisposable
+
+    Private ReadOnly 宿主 As Form
+    Private ReadOnly 读取器 As 声航场景读取器
+    Private 窗口 As Form声航
+
+    Friend Sub New(宿主值 As Form, 句柄提供器 As Func(Of 播放器原生句柄))
+        ArgumentNullException.ThrowIfNull(宿主值)
+        ArgumentNullException.ThrowIfNull(句柄提供器)
+        宿主 = 宿主值
+        读取器 = New 声航场景读取器(句柄提供器)
+    End Sub
+
+    Friend ReadOnly Property 可用 As Boolean
+        Get
+            Return 读取器.可用
+        End Get
+    End Property
+
+    Friend Sub 显示()
+        If 宿主.IsDisposed Then Return
+        If 窗口 Is Nothing OrElse 窗口.IsDisposed Then
+            窗口 = New Form声航(Function() 读取器.读取(),
+                Sub(标识, 增益) 读取器.设置增益(标识, 增益))
+            AddHandler 窗口.FormClosed, Sub() 窗口 = Nothing
+        End If
+        窗口.显示(宿主)
+    End Sub
+
+    Public Sub Dispose() Implements IDisposable.Dispose
+        If 窗口 IsNot Nothing AndAlso Not 窗口.IsDisposed Then 窗口.Dispose()
+        窗口 = Nothing
+    End Sub
+End Class

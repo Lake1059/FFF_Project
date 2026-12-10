@@ -633,6 +633,46 @@ Friend Module 播放器原生接口
         End Get
     End Property
 
+    ' 空间场景与 IAMF 元素增益都是 additive 导出：旧内核没有它们时，
+    ' 声航窗口按“不支持”隐藏，不发生启动崩溃。
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间场景原型(播放器 As IntPtr, 场景 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间场景函数 As 取空间场景原型 =
+        解析可选导出(Of 取空间场景原型)("FFF3FP_GetSpatialScene")
+
+    Friend ReadOnly Property 支持空间场景 As Boolean
+        Get
+            Return 取空间场景函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend Function 读取空间场景(播放器 As IntPtr, 场景 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间场景函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 场景)
+    End Function
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设置空间元素增益原型(
+        播放器 As IntPtr, 元素标识 As UInteger, 增益Db As Single) As 原生播放器结果
+
+    Private ReadOnly 设置空间元素增益函数 As 设置空间元素增益原型 =
+        解析可选导出(Of 设置空间元素增益原型)("FFF3FP_SetSpatialElementGain")
+
+    Friend ReadOnly Property 支持空间元素增益 As Boolean
+        Get
+            Return 设置空间元素增益函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend Function 设置空间元素增益(播放器 As IntPtr, 元素标识 As UInteger,
+                                       增益Db As Single) As 原生播放器结果
+        Dim 函数 = 设置空间元素增益函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 元素标识, 增益Db)
+    End Function
+
     ''' <summary>按路径探测字幕流，返回顶层 JSON；无探测能力或调用失败返回 Nothing。</summary>
     Friend Function 探测字幕流JSON(本地路径 As String) As String
         If String.IsNullOrWhiteSpace(本地路径) Then Return Nothing

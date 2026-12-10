@@ -3801,9 +3801,12 @@ FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexce
                 source.size = sizeof(source);
                 source.version = FFF3FP_SPATIAL_API_VERSION;
                 source.id = element.id;
-                source.type = static_cast<FFF3FPSpatialSourceType>(
-                    element.type <= static_cast<std::uint32_t>(FFF3FPSpatialSourceType::Aux)
-                        ? element.type : static_cast<std::uint32_t>(FFF3FPSpatialSourceType::Bed));
+                // libiamf: 0=channel-based, 1=scene-based, 2=object-based.
+                // The public scene model uses Bed/Object/HOA/Aux, so a direct
+                // cast would turn objects into HOA and scenes into objects.
+                source.type = element.type == 2u ? FFF3FPSpatialSourceType::Object
+                    : element.type == 1u ? FFF3FPSpatialSourceType::Hoa
+                    : FFF3FPSpatialSourceType::Bed;
                 source.channelCount = element.channels;
                 source.layout = element.channels == 1 ? FFF3FPSpatialChannelLayout::Mono
                     : element.channels == 2 ? FFF3FPSpatialChannelLayout::Stereo

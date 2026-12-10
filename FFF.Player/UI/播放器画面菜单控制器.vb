@@ -34,6 +34,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
     Private ReadOnly 原始帧提供器 As Func(Of Bitmap)
     Private ReadOnly 当前旋转提供器 As Func(Of UInteger)
     Private ReadOnly 媒体信息提供器 As Func(Of 媒体信息)
+    Private ReadOnly 打开声航 As Action
     Private 已释放 As Boolean
 
     Friend Sub New(宿主窗口值 As Form,
@@ -49,7 +50,8 @@ Friend NotInheritable Class 播放器画面菜单控制器
                    原始帧提供器值 As Func(Of Bitmap),
                    设置播放速度 As Action(Of Double),
                    Optional 当前旋转提供器值 As Func(Of UInteger) = Nothing,
-                   Optional 媒体信息提供器值 As Func(Of 媒体信息) = Nothing)
+                   Optional 媒体信息提供器值 As Func(Of 媒体信息) = Nothing,
+                   Optional 打开声航值 As Action = Nothing)
         ArgumentNullException.ThrowIfNull(宿主窗口值)
         ArgumentNullException.ThrowIfNull(画面控件值)
         ArgumentNullException.ThrowIfNull(标题栏菜单值)
@@ -76,6 +78,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
         原始帧提供器 = 原始帧提供器值
         当前旋转提供器 = 当前旋转提供器值
         媒体信息提供器 = 媒体信息提供器值
+        打开声航 = 打开声航值
 
         速度菜单 = New LakeUI.ModernContextMenu With {
             .AnimationFPS = 尺寸菜单.AnimationFPS,
@@ -118,6 +121,16 @@ Friend NotInheritable Class 播放器画面菜单控制器
         Dim 位置 = 标题栏菜单.Items.FindIndex(Function(项) 读取菜单文字(项) = "截取当前画面")
         标题栏菜单.Items.Insert(Math.Max(0, 位置 + 1),
             New LakeUI.ModernContextMenu.ModernMenuItem With {.Text = "播放速度", .SubMenu = 速度菜单})
+
+        If 打开声航 IsNot Nothing Then
+            Dim 声航项 As New LakeUI.ModernContextMenu.ModernMenuItem With {
+                .Text = "声航模式",
+                .CloseOnClick = True
+            }
+            AddHandler 声航项.Click, Sub() 打开声航()
+            Dim 速度位置 = 标题栏菜单.Items.FindIndex(Function(项) 读取菜单文字(项) = "播放速度")
+            标题栏菜单.Items.Insert(Math.Max(0, 速度位置 + 1), 声航项)
+        End If
 
         挂接菜单()
     End Sub

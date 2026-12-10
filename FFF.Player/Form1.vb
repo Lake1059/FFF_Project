@@ -69,6 +69,7 @@ Public Class Form1
     Private 显示器唤醒 As 显示器唤醒请求
     Private 按钮图标 As 播放器按钮图标资源
     Private 设置窗口 As Form设置
+    Private 声航控制器 As 播放器声航控制器
     Private 媒体信息窗口 As Form媒体信息
     Private 当前视频打开尺寸策略 As 视频打开尺寸策略?
     Private ReadOnly 播放列表数据 As New 播放列表 With {.播放模式 = 列表播放模式.顺序播放}
@@ -309,7 +310,8 @@ Public Class Form1
             Function() 播放控制器.读取原始帧(),
             AddressOf 播放控制器.设置播放速度,
             Function() 播放控制器.当前视图旋转,
-            AddressOf 播放控制器.安全读取媒体信息)
+            AddressOf 播放控制器.安全读取媒体信息,
+            AddressOf 打开声航模式)
         视角360控制器 = New 播放器360视角控制器(
             Me, 画面控件, MCM_标题栏菜单,
             Sub(启用, 水平角度, 垂直角度, 视场角)
@@ -960,6 +962,7 @@ Public Class Form1
         End If
         光盘控制器?.Dispose()
         画面菜单控制器?.Dispose()
+        声航控制器?.Dispose()
         窗口布局控制器?.释放()
         界面呈现器?.释放()
         信息图层呈现器?.释放()
@@ -2306,5 +2309,12 @@ Public Class Form1
     Private Sub MB_标题栏菜单按钮_Click(sender As Object, e As EventArgs) Handles MB_标题栏菜单按钮.Click
         光盘控制器?.请求扫描光驱()
         MCM_标题栏菜单.Show(MP_DX视频容器, New Point(0, 0))
+    End Sub
+
+    Private Sub 打开声航模式()
+        If 声航控制器 Is Nothing Then
+            声航控制器 = New 播放器声航控制器(Me, Function() 播放控制器?.取当前句柄())
+        End If
+        声航控制器.显示()
     End Sub
 End Class
