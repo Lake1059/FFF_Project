@@ -3811,7 +3811,7 @@ FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexce
                 source.layout = element.channels == 1 ? FFF3FPSpatialChannelLayout::Mono
                     : element.channels == 2 ? FFF3FPSpatialChannelLayout::Stereo
                     : FFF3FPSpatialChannelLayout::Unknown;
-                source.gainDb = 0.0f;
+                source.gainDb = element.gainDb;
                 source.spread = 0.0f;
             }
             *scene = out;
@@ -3888,7 +3888,17 @@ FFFResult PlayerSession::SetSpatialElementGain(const std::uint32_t elementId,
     if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
         state != FFF3FPState::Paused) return FFFResult::InvalidState;
     const auto queued = Enqueue([this, elementId, gainDb] {
-        if (iamfDecoder_ != nullptr) (void)iamfDecoder_->SetElementGain(elementId, gainDb);
+        if (iamfDecoder_ == nullptr) return;
+        if (!iamfDecoder_->SetElementGain(elementId, gainDb)) return;
+        // The scene feed is read from this cache; publishing the new trim here
+        // keeps the slider from snapping back before the next decoded frame.
+        std::lock_guard lock(spatialElementMutex_);
+        for (auto& element : spatialElementsCache_) {
+            if (element.id == elementId) {
+                element.gainDb = gainDb;
+                break;
+            }
+        }
     });
     return queued ? FFFResult::Success : FFFResult::InvalidState;
 }

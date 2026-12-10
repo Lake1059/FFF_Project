@@ -255,8 +255,10 @@ bool IamfAudioDecoder::SetElementGain(const std::uint32_t elementId, const float
     if (found == elements_.end()) return false;
     if (found->minGainDb < found->maxGainDb &&
         (gainDb < found->minGainDb || gainDb > found->maxGainDb)) return false;
-    return IAMF_decoder_set_audio_element_gain_offset(
-        static_cast<IAMF_DecoderHandle>(handle_), elementId, gainDb) == IAMF_OK;
+    const auto result = IAMF_decoder_set_audio_element_gain_offset(
+        static_cast<IAMF_DecoderHandle>(handle_), elementId, gainDb);
+    if (result == IAMF_OK) found->gainDb = gainDb;
+    return result == IAMF_OK;
 #else
     (void)elementId;
     (void)gainDb;

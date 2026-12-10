@@ -20,6 +20,7 @@ struct IamfElementInfo {
     std::uint32_t channels = 0;
     float minGainDb = 0.0f;
     float maxGainDb = 0.0f;
+    float gainDb = 0.0f;
 };
 
 // IAMF (Immersive Audio Model and Formats) decoding, via the Alliance for Open
