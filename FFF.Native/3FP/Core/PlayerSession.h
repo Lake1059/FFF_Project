@@ -125,6 +125,9 @@ public:
     // a gap the renderer's own silence-insertion path bridges. Session-level preference:
     // DoClose does not clear it, so it is expected to survive Close/Open.
     FFFResult SetAudioDelay(std::int64_t delay100ns) noexcept;
+    /// Sets the licensed spatial module PE used for the next authorization-gated
+    /// track. Empty clears it and falls back to the environment/default path.
+    FFFResult SetLicensedSpatialModulePath(const char* pathUtf8) noexcept;
     FFFResult SetVideoRenderBackend(std::uint32_t backend) noexcept;
     std::uint32_t ActiveVideoRenderBackend() const noexcept { return videoRenderer_.ActiveRenderBackend(); }
     void GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
@@ -830,6 +833,8 @@ private:
     // module stream is opened after RecreateAudioRenderer has the real target
     // channel count/rate. The kernel never decodes the carrier in between.
     bool licensedSpatialPending_ = false;
+    mutable std::mutex licensedSpatialPathMutex_;
+    std::string licensedSpatialModulePath_;
     // Sound system requested for IAMF output (-1 = decoder default).
     int iamfSoundSystem_ = -1;
     // True once the reference decoder has produced at least one frame, so a
@@ -1020,8 +1025,7 @@ private:
     // A renderer therefore only borrows the pointer, which is what makes a device
     // restart safe: RecreateAudioRenderer installs the same context into the
     // successor instead of inheriting a renderer instance's ownership of it.
-    mutable std::mutex audioPlugMutex_;
-    FFF3FPAudioRenderPlug audioPlug_{};
+    mutable std::mutex audioPlugMutex_;    FFF3FPAudioRenderPlug audioPlug_{};
     bool audioPlugInstalled_ = false;
     std::string audioPlugName_;
     // Contexts handed over by a replaced or cleared plug, waiting for a worker pass

@@ -538,6 +538,12 @@ FFFResult FFF3FP_GetLastCopyFrameBitDepth(const FFF3FPHandle player,
 // like the VSR, rotation and readback exports, so PlayerApiVersion is unchanged for
 // a host that never resolves this entry point.
 FFFResult FFF3FP_SetAudioDelay(const FFF3FPHandle player, const std::int64_t delay) noexcept { return player ? static_cast<PlayerSession*>(player)->SetAudioDelay(delay) : FFFResult::InvalidArgument; }
+// Licensed spatial module path (additive; PlayerApiVersion unchanged).
+FFFResult FFF3FP_SetLicensedSpatialModulePath(const FFF3FPHandle player,
+    const char* const pathUtf8) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetLicensedSpatialModulePath(pathUtf8)
+                  : FFFResult::InvalidArgument;
+}
 // Neutral frame side-data ring. Additive like the entry points above, so
 // PlayerApiVersion is unchanged and hosts resolve it through GetProcAddress.
 // The side data type is a plain number and the payload is copied untouched:

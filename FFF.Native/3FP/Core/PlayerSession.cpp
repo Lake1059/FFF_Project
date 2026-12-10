@@ -3747,6 +3747,16 @@ FFFResult PlayerSession::SetAudioDelay(const std::int64_t delay) noexcept {
     });
     return FFFResult::Success;
 }
+FFFResult PlayerSession::SetLicensedSpatialModulePath(const char* const pathUtf8) noexcept {
+    if (pathUtf8 == nullptr) return FFFResult::InvalidArgument;
+    try {
+        std::lock_guard lock(licensedSpatialPathMutex_);
+        licensedSpatialModulePath_ = pathUtf8;
+        return FFFResult::Success;
+    } catch (...) {
+        return FFFResult::NativeFailure;
+    }
+}
 FFFResult PlayerSession::SetPresentConfig(const bool enableTearing) noexcept {
     // Pacing preference: safe in any state; the renderer applies it on the next
     // present and remembers the request across device/chain re-creation.
@@ -9587,7 +9597,12 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
 
     auto host = std::make_unique<FFFPlayer::Spatial::LicensedSpatialHost>();
     std::string error;
-    const auto modulePath = LicensedSpatialModulePathUtf8();
+    std::string modulePath;
+    {
+        std::lock_guard lock(licensedSpatialPathMutex_);
+        modulePath = licensedSpatialModulePath_;
+    }
+    if (modulePath.empty()) modulePath = LicensedSpatialModulePathUtf8();
     if (modulePath.empty() || !host->Open(modulePath, error)) {
         ReportError(FFFResult::NotSupported,
             error.empty()

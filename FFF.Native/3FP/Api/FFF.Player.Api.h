@@ -1095,6 +1095,11 @@ FFF3FP_API FFFResult FFF3FP_SetExternalAudioOffset(FFF3FPHandle player,
 // (persists across media); see PlayerSession::SetAudioDelay for the mechanics.
 FFF3FP_API FFFResult FFF3FP_SetAudioDelay(FFF3FPHandle player,
     std::int64_t delay100ns) noexcept;
+// Sets the PE used for the next authorization-gated spatial track. Empty clears
+// the override; the kernel then uses FFF3FP_LICENSED_SPATIAL_MODULE or the
+// module beside the player executable. The kernel still never decodes Dolby/DTS.
+FFF3FP_API FFFResult FFF3FP_SetLicensedSpatialModulePath(FFF3FPHandle player,
+    const char* pathUtf8) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;
