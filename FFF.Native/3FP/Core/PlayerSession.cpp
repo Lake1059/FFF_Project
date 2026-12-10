@@ -3760,7 +3760,6 @@ FFFResult PlayerSession::SetLicensedSpatialModulePath(const char* const pathUtf8
 
 FFFResult PlayerSession::GetSpatialElementCount(std::uint32_t* const count) noexcept {
     if (count == nullptr) return FFFResult::InvalidArgument;
-    if (!snapshot_.iamfActive) return FFFResult::InvalidState;
     std::lock_guard lock(spatialElementMutex_);
     *count = static_cast<std::uint32_t>(spatialElementsCache_.size());
     return FFFResult::Success;
@@ -3769,7 +3768,6 @@ FFFResult PlayerSession::GetSpatialElementCount(std::uint32_t* const count) noex
 FFFResult PlayerSession::GetSpatialElementInfo(const std::uint32_t index,
     FFF3FPSpatialElementInfo* const info) noexcept {
     if (info == nullptr) return FFFResult::InvalidArgument;
-    if (!snapshot_.iamfActive) return FFFResult::InvalidState;
     std::lock_guard lock(spatialElementMutex_);
     if (index >= spatialElementsCache_.size()) return FFFResult::NotFound;
     const auto& element = spatialElementsCache_[index];
@@ -3786,7 +3784,9 @@ FFFResult PlayerSession::GetSpatialElementInfo(const std::uint32_t index,
 
 FFFResult PlayerSession::SetSpatialElementGain(const std::uint32_t elementId,
     const float gainDb) noexcept {
-    if (!snapshot_.iamfActive) return FFFResult::InvalidState;
+    const auto state = state_.load();
+    if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
+        state != FFF3FPState::Paused) return FFFResult::InvalidState;
     const auto queued = Enqueue([this, elementId, gainDb] {
         if (iamfDecoder_ != nullptr) (void)iamfDecoder_->SetElementGain(elementId, gainDb);
     });
