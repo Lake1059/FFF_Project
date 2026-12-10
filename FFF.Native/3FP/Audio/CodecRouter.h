@@ -31,7 +31,7 @@ CodecDecision FFF3FP_SPATIAL_ROUTER_API ClassifyCodec(std::int32_t avCodecId,
     bool passthroughRequested = false) noexcept;
 
 // True for every codec whose decoder/renderer is authorization-gated. The
-// default kernel build must not contain a decoder for these ids.
+// kernel must not route these ids to a decoder; the licensed module owns them.
 bool FFF3FP_SPATIAL_ROUTER_API IsLicensedCodec(std::int32_t avCodecId) noexcept;
 
 } // namespace FFFPlayer::Spatial

@@ -13417,6 +13417,13 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     // re-anchored, and neither the host nor the worker has to be polite about it.
     NoteTapGeneration();
     ResetClock(position);
+    if (licensedSpatial_ != nullptr && licensedSpatial_->HasStream()) {
+        // A seek invalidates the module's bitstream continuity just as it does
+        // the kernel decoder's. Flush it before the renderer is reset so no
+        // pre-seek object tail is emitted against the new timeline.
+        std::string flushError;
+        (void)licensedSpatial_->Flush(flushError);
+    }
     if (audioRenderer_) audioRenderer_->Reset(position);
     seekProfile.Mark("flush");
     if (state_.load() == FFF3FPState::Ended)
@@ -14077,19 +14084,36 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         !HardwareRouteKnownUnsupported(format_->streams[index]) && !stillJpegCpuPolicy;
     const auto selectedCodec = FFFPlayer::Spatial::ClassifyCodec(
         format_->streams[index]->codecpar->codec_id);
-    if (!video && selectedCodec.route == FFFPlayer::Spatial::CodecRoute::Licensed) {
-        // Track switching must obey the same boundary as opening the file: a
-        // Dolby/DTS track is never handed to the kernel decoder. No module host
-        // is wired on this path yet, so the switch is refused rather than
-        // silently decoding the carrier.
-        ReportError(FFFResult::NotSupported,
-            std::string("The selected audio track uses an authorization-gated spatial format (") +
-                selectedCodec.family +
-                "); install and authorize the matching spatial module before selecting it.",
-            "select-stream");
-        return;
+    const bool licensedAudioSelected = !video &&
+        selectedCodec.route == FFFPlayer::Spatial::CodecRoute::Licensed;
+    if (licensedAudioSelected) {
+        // Switching onto a licensed track is a module handoff, not an FFmpeg
+        // decoder switch. Tear down the previous owner first, then let the host
+        // open the new stream against the live endpoint. On failure the track is
+        // locked; there is deliberately no FFmpeg fallback.
+        if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
+        ReleaseIamfDecoder();
+        ReleaseLicensedSpatialDecoder();
+        ReleasePassthroughTrack();
+        audioDecoder_ = nullptr;
+        audioStream_ = index;
+        snapshot_.selectedAudioStream = index;
+        TryAudioHeadroomBorrow();
+        audioTargetBuffer100ns_ = performance_.AudioInitial100ns();
+        seenAudioUnderruns_ = 0;
+        seenAudioJitterFrames_ = 0;
+        seenAudioDiscontinuities_ = 0;
+        seenAudioInsertedSilence_ = 0;
+        seenAudioDroppedOverlap_ = 0;
+        if (!TryOpenLicensedSpatialAudioDecoder()) {
+            audioStream_ = -1;
+            snapshot_.selectedAudioStream = -1;
+        }
+        internalAudioFailurePending_ = false;
+        internalAudioFailureResult_ = FFFResult::Success;
+        internalAudioDecodeErrorCount_ = 0;
     }
-    auto result = tryHardware
+    auto result = licensedAudioSelected ? FFFResult::Success : tryHardware
         ? OpenHardwareVideoDecoder(format_, index, &replacement)
         : OpenDecoder(format_, index, video, &replacement, -1, nullptr, false);
     if (result != FFFResult::Success && video && decodeMode_ == FFF3FPDecodeMode::D3D11) {
@@ -14129,7 +14153,7 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         cachedSeekPacketIndex_ = 0;
         cacheSeekActive_ = false;
     }
-    else {
+    else if (!licensedAudioSelected) {
         if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
         ReleaseLicensedSpatialDecoder();
