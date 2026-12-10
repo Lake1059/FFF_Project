@@ -1,0 +1,172 @@
+// Pure tests for the unified 3FP spatial engine. No media, no device.
+//
+// These pin the S0/S1 contract: one SpatialFrame, one engine, bed policies,
+// object panning, pre-spatialized bypass, and a scene snapshot that the GUI can
+// read without touching codec internals.
+
+#include "3FP/Spatial/SpatialEngine.h"
+
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+using namespace FFFPlayer::Spatial;
+
+int failures = 0;
+
+void Check(const bool condition, const char* what) {
+    if (condition) return;
+    std::fprintf(stderr, "[spatial-engine-test] FAIL: %s\n", what);
+    ++failures;
+}
+
+bool Near(const float value, const float expected, const float tolerance = 1.0e-4f) {
+    return std::fabs(value - expected) <= tolerance;
+}
+
+struct BedFixture {
+    std::vector<std::vector<float>> data;
+    std::vector<const float*> pointers;
+    SpatialFrame frame;
+
+    BedFixture(const LayoutId layout, const std::vector<float>& perChannel, const int frames) {
+        const auto channels = static_cast<int>(perChannel.size());
+        data.resize(static_cast<std::size_t>(channels));
+        pointers.resize(static_cast<std::size_t>(channels));
+        for (int channel = 0; channel < channels; ++channel) {
+            data[static_cast<std::size_t>(channel)].assign(
+                static_cast<std::size_t>(frames), perChannel[static_cast<std::size_t>(channel)]);
+            pointers[static_cast<std::size_t>(channel)] = data[static_cast<std::size_t>(channel)].data();
+        }
+        frame.sampleRate = 48000;
+        frame.frames = static_cast<std::uint32_t>(frames);
+        SpatialElement bed;
+        bed.id = 1;
+        bed.type = ElementType::Bed;
+        bed.channels = static_cast<std::uint32_t>(channels);
+        bed.frames = static_cast<std::uint32_t>(frames);
+        bed.planar = pointers.data();
+        bed.layout = layout;
+        bed.bedPolicy = BedPolicy::Auto;
+        frame.elements.push_back(bed);
+    }
+};
+
+SpatialRenderConfig Config(const LayoutId layout, const std::uint32_t channels) {
+    SpatialRenderConfig config;
+    config.sampleRate = 48000;
+    config.outputLayout = layout;
+    config.outputChannels = channels;
+    return config;
+}
+
+void TestDirect51() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error), "configure 5.1");
+
+    BedFixture fixture(LayoutId::Layout5_1, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, 8);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process 5.1 direct");
+    Check(output.Channels() == 6 && output.Frames() == 8, "5.1 output shape");
+    for (std::uint32_t channel = 0; channel < 6; ++channel) {
+        Check(Near(output.Plane(channel)[0], static_cast<float>(channel + 1)),
+            "5.1 direct channel is not changed");
+    }
+
+    const auto scene = engine.Snapshot();
+    Check(scene.route == Route::Native, "5.1 route is native");
+    Check(scene.outputLayout == LayoutId::Layout5_1, "5.1 scene layout");
+    Check(scene.elements.size() == 1, "5.1 scene element count");
+    Check(scene.capabilities.objectPosition, "object position capability");
+    Check(!scene.capabilities.hoa, "HOA must be false until its node exists");
+}
+
+void TestDownmix51ToStereo() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure stereo");
+    // FL, FR, FC, LFE, BL, BR
+    BedFixture fixture(LayoutId::Layout5_1, {1.0f, 0.5f, 0.25f, 0.5f, 0.2f, 0.1f}, 8);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process 5.1 to stereo");
+    Check(output.Channels() == 2, "downmix output channels");
+    Check(output.Plane(0)[0] > output.Plane(1)[0], "left keeps the left-heavy bed");
+    Check(std::isfinite(output.Plane(0)[0]) && std::isfinite(output.Plane(1)[0]),
+        "downmix stays finite");
+    Check(output.Plane(0)[0] > 1.0f, "left includes center/LFE/back fold-down");
+}
+
+void TestObjectPanning() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error), "configure object 5.1");
+
+    std::vector<float> mono(8, 1.0f);
+    const float* planes[1] = {mono.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 8;
+    SpatialElement object;
+    object.id = 7;
+    object.type = ElementType::Object;
+    object.channels = 1;
+    object.frames = 8;
+    object.planar = planes;
+    object.position = {0.0f, 0.0f, 1.0f};
+    object.editablePosition = true;
+    frame.elements.push_back(object);
+
+    SpatialRenderBuffer output;
+    Check(engine.Process(frame, output, error), "process center object");
+    // 5.1 order: FL FR FC LFE BL BR; the center speaker must dominate.
+    Check(output.Plane(2)[0] > output.Plane(0)[0], "center object favors FC");
+    Check(output.Plane(2)[0] > output.Plane(1)[0], "center object favors FC over FR");
+    Check(output.Plane(3)[0] == 0.0f, "objects do not feed LFE");
+
+    object.position = {-1.0f, 0.0f, 0.0f};
+    frame.elements[0] = object;
+    Check(engine.Process(frame, output, error), "process left object");
+    Check(output.Plane(0)[0] > output.Plane(1)[0], "left object favors FL");
+}
+
+void TestPreSpatializedBed() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure pre-spatialized");
+    BedFixture fixture(LayoutId::Stereo, {0.25f, -0.25f}, 4);
+    fixture.frame.preSpatialized = PreSpatializedMode::Bed;
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process pre-spatialized bed");
+    Check(Near(output.Plane(0)[0], 0.25f), "pre-spatialized left is copied");
+    Check(Near(output.Plane(1)[0], -0.25f), "pre-spatialized right is copied");
+    Check(engine.Snapshot().route == Route::ModulePreSpatialized,
+        "pre-spatialized scene route");
+}
+
+void TestInvalidConfig() {
+    SpatialEngine engine;
+    std::string error;
+    SpatialRenderConfig config;
+    config.sampleRate = 48000;
+    config.outputLayout = LayoutId::Layout5_1;
+    config.outputChannels = 2;
+    Check(!engine.Configure(config, error), "layout/channel mismatch is refused");
+}
+
+} // namespace
+
+int main() {
+    TestDirect51();
+    TestDownmix51ToStereo();
+    TestObjectPanning();
+    TestPreSpatializedBed();
+    TestInvalidConfig();
+    if (failures == 0) {
+        std::printf("[spatial-engine-test] PASS: unified frame + bed + object + snapshot\n");
+        return 0;
+    }
+    return 1;
+}

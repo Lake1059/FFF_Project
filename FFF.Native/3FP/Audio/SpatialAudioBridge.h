@@ -1,0 +1,38 @@
+#pragma once
+
+#include "3FP/Spatial/SpatialEngine.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+struct AVFrame;
+
+namespace FFFPlayer::Spatial {
+
+// Bridges the existing FFmpeg decode path into the unified SpatialFrame model.
+// It is deliberately the only place that knows about AVFrame in the spatial
+// core: the engine itself stays plain C++ and unit-testable.
+class SpatialAudioBridge {
+public:
+    SpatialAudioBridge();
+    ~SpatialAudioBridge();
+    SpatialAudioBridge(const SpatialAudioBridge&) = delete;
+    SpatialAudioBridge& operator=(const SpatialAudioBridge&) = delete;
+
+    bool Configure(std::uint32_t sampleRate, std::uint32_t outputChannels,
+        std::string& error);
+    bool ShouldProcess(const AVFrame* frame) const noexcept;
+    AVFrame* Process(const AVFrame* frame, std::int64_t position100ns,
+        std::string& error) noexcept;
+    void Reset() noexcept;
+
+    SpatialScene Snapshot() const;
+    const SpatialRenderConfig& Config() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace FFFPlayer::Spatial

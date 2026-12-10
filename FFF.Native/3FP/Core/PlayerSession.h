@@ -24,6 +24,7 @@
 // dependent substreams and never mixes them (see IamfAudioDecoder.h).
 #include "3FP/Audio/IamfAudioDecoder.h"
 #include "3FP/Audio/LicensedSpatialHost.h"
+#include "3FP/Audio/SpatialAudioBridge.h"
 #include "3FP/Render/VideoRenderer.h"
 #include "Shared/Ffmpeg/SharedFileInput.h"
 #include "3FP/Disc/DiscInput.h"
@@ -704,6 +705,8 @@ private:
     void ResetTempo(std::int64_t position100ns) noexcept;
     FFFResult TempoAudio(AVFrame* frame, std::int64_t position100ns,
         std::int64_t timestampResolution100ns = 0) noexcept;
+    bool EnsureSpatialAudioBridge(std::string& error) noexcept;
+    void ReleaseSpatialAudioBridge() noexcept;
     std::int64_t AudioMediaPosition(std::int64_t position100ns) const noexcept;
     static int ProbeInterrupt(void* opaque) noexcept;
     // HLS/DASH child opens are routed through the session's abortable HTTP
@@ -837,6 +840,9 @@ private:
     // Licensed spatial module host. Non-null only while an authorization-gated
     // track is open through a module; the body never decodes that carrier.
     std::unique_ptr<FFFPlayer::Spatial::LicensedSpatialHost> licensedSpatial_;
+    // Unified 3FP spatial renderer. It is the only native spatial path; the
+    // old "enumerate a few elements" scene feed is not the render owner.
+    std::unique_ptr<FFFPlayer::Spatial::SpatialAudioBridge> spatialAudioBridge_;
     // A licensed track was selected before the WASAPI endpoint existed, so its
     // module stream is opened after RecreateAudioRenderer has the real target
     // channel count/rate. The kernel never decodes the carrier in between.

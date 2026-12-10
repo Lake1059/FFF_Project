@@ -97,6 +97,10 @@ $Suites = @(
     @{ Name = "MembudgetMathTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     # SpatialAudioTests: codec boundary + ABI headers; no media, links FFF.Native.lib.
     @{ Name = "SpatialAudioTests";      Kind = "Pure";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    # SpatialEngineTests: unified SpatialFrame / BedPolicy / object / snapshot.
+    @{ Name = "SpatialEngineTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp"); Args = @() },
+    # SpatialBridgeTests: AVFrame 5.1 -> SpatialFrame -> engine -> AVFrame.
+    @{ Name = "SpatialBridgeTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib", "swresample-7.lib"); SysLibs = @(); Extra = @("3FP\Audio\SpatialAudioBridge.cpp", "3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp"); Args = @() },
     # LicensedSpatialHostTests: mock module DLL is built by build_spatial_mock.ps1.
     @{ Name = "LicensedSpatialHostTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\LicensedSpatialHost.cpp"); Args = @("SpatialMockModule.dll") },
     # D3D12VideoProcessTests: real D3D12 hardware probe; no media or FFF.Native.lib.

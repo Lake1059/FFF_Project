@@ -4641,7 +4641,49 @@ void PlayerSession::ResetTempo(const std::int64_t position) noexcept {
     tempoSamples_ = 0;
     tempoOrigin_.store(position, std::memory_order_relaxed);
 }
-FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position, const std::int64_t timestampResolution) noexcept {
+bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
+    if (audioRenderer_ == nullptr) return false;
+    const auto channels = static_cast<std::uint32_t>(audioRenderer_->OutputChannels());
+    const auto sampleRate = static_cast<std::uint32_t>(audioRenderer_->OutputSampleRate());
+    if (channels <= 2 || sampleRate == 0) return false;
+    if (spatialAudioBridge_ == nullptr) {
+        try {
+            spatialAudioBridge_ = std::make_unique<FFFPlayer::Spatial::SpatialAudioBridge>();
+        } catch (...) {
+            error = "Could not allocate the spatial audio bridge.";
+            return false;
+        }
+    }
+    const auto& config = spatialAudioBridge_->Config();
+    if (config.sampleRate == sampleRate && config.outputChannels == channels)
+        return true;
+    return spatialAudioBridge_->Configure(sampleRate, channels, error);
+}
+
+void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
+    if (spatialAudioBridge_ == nullptr) return;
+    spatialAudioBridge_->Reset();
+    spatialAudioBridge_.reset();
+}
+
+FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
+    const std::int64_t timestampResolution) noexcept {
+    // Native multichannel PCM enters the one 3FP spatial engine before tempo and
+    // bed routing. Stereo and pre-spatialized module frames stay on the legacy
+    // path until their nodes/semantics are moved over.
+    AVFrame* spatialFrame = nullptr;
+    if (frame != nullptr) {
+        std::string spatialError;
+        if (EnsureSpatialAudioBridge(spatialError) && spatialAudioBridge_->ShouldProcess(frame)) {
+            spatialFrame = spatialAudioBridge_->Process(frame, position, spatialError);
+            if (spatialFrame != nullptr) frame = spatialFrame;
+        }
+    }
+    auto freeSpatialFrame = [](AVFrame* value) noexcept {
+        if (value != nullptr) av_frame_free(&value);
+    };
+    std::unique_ptr<AVFrame, decltype(freeSpatialFrame)> spatialGuard(spatialFrame, freeSpatialFrame);
+
     const double rate = playbackRate_.load();
     if (rate == 1.0) return frame
         ? audioRenderer_->Enqueue(frame, position, timestampResolution) : FFFResult::Success;
