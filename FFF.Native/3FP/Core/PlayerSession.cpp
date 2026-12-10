@@ -4645,7 +4645,7 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
     if (audioRenderer_ == nullptr) return false;
     const auto channels = static_cast<std::uint32_t>(audioRenderer_->OutputChannels());
     const auto sampleRate = static_cast<std::uint32_t>(audioRenderer_->OutputSampleRate());
-    if (channels <= 2 || sampleRate == 0) return false;
+    if (channels == 0 || sampleRate == 0) return false;
     if (spatialAudioBridge_ == nullptr) {
         try {
             spatialAudioBridge_ = std::make_unique<FFFPlayer::Spatial::SpatialAudioBridge>();
@@ -4669,8 +4669,8 @@ void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
 FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
     const std::int64_t timestampResolution) noexcept {
     // Native multichannel PCM enters the one 3FP spatial engine before tempo and
-    // bed routing. Stereo and pre-spatialized module frames stay on the legacy
-    // path until their nodes/semantics are moved over.
+    // bed routing. Stereo sources and pre-spatialized module frames stay on the
+    // legacy path; a stereo endpoint is the automatic binaural target.
     AVFrame* spatialFrame = nullptr;
     if (frame != nullptr) {
         std::string spatialError;

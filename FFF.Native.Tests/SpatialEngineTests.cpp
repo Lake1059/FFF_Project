@@ -81,7 +81,8 @@ void TestDirect51() {
     Check(scene.outputLayout == LayoutId::Layout5_1, "5.1 scene layout");
     Check(scene.elements.size() == 1, "5.1 scene element count");
     Check(scene.capabilities.objectPosition, "object position capability");
-    Check(!scene.capabilities.hoa, "HOA must be false until its node exists");
+    Check(scene.capabilities.hoa, "HOA capability is exposed");
+    Check(!scene.capabilities.binaural, "speaker output is not binaural");
 }
 
 void TestDownmix51ToStereo() {
@@ -146,6 +147,76 @@ void TestPreSpatializedBed() {
         "pre-spatialized scene route");
 }
 
+void TestHoaDecode() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error), "configure HOA 5.1");
+
+    // First-order ACN/SN3D: W, Y, Z, X. A constant W must feed every
+    // non-LFE speaker equally; LFE is intentionally not a HOA target.
+    std::vector<std::vector<float>> data(4, std::vector<float>(8, 0.0f));
+    for (auto& plane : data) plane.assign(8, 0.0f);
+    data[0].assign(8, 1.0f);
+    std::vector<const float*> pointers{data[0].data(), data[1].data(), data[2].data(), data[3].data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 8;
+    SpatialElement hoa;
+    hoa.id = 20;
+    hoa.type = ElementType::Hoa;
+    hoa.channels = 4;
+    hoa.frames = 8;
+    hoa.planar = pointers.data();
+    hoa.hoaOrder = 1;
+    hoa.hoaNormalization = HoaNormalization::SN3D;
+    frame.elements.push_back(hoa);
+
+    SpatialRenderBuffer output;
+    Check(engine.Process(frame, output, error), "process constant-W HOA");
+    Check(Near(output.Plane(0)[0], 1.0f / 6.0f), "HOA W feeds FL");
+    Check(Near(output.Plane(1)[0], 1.0f / 6.0f), "HOA W feeds FR");
+    Check(Near(output.Plane(3)[0], 0.0f), "HOA never feeds LFE");
+
+    // Pure X (right) must lean to the right speaker.
+    data[0].assign(8, 0.0f);
+    data[3].assign(8, 1.0f);
+    Check(engine.Process(frame, output, error), "process X HOA");
+    Check(output.Plane(1)[0] > output.Plane(0)[0], "HOA X leans right");
+    Check(output.Plane(0)[0] < 0.0f && output.Plane(1)[0] > 0.0f,
+        "HOA X keeps opposite signs across the stage");
+}
+
+void TestBinauralHeadphone() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.headphone = true;
+    Check(engine.Configure(config, error), "configure binaural");
+
+    BedFixture fixture(LayoutId::Stereo, {1.0f, 0.0f}, 64);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process binaural bed");
+    Check(output.Channels() == 2, "binaural output is stereo");
+    Check(std::isfinite(output.Plane(0)[0]) && std::isfinite(output.Plane(1)[0]),
+        "binaural output stays finite");
+    Check(output.Plane(0)[0] > output.Plane(1)[0], "left bed leans to left ear");
+    Check(output.Plane(0)[0] > 0.0f, "left ear receives the left bed");
+
+    const auto scene = engine.Snapshot();
+    Check(scene.binaural, "scene marks binaural");
+    Check(scene.renderLayout == LayoutId::Layout7_1_4, "binaural uses 7.1.4 virtual bus");
+    Check(scene.renderChannels == 12, "binaural virtual bus has 12 channels");
+    Check(scene.outputChannels == 2, "binaural output is 2ch");
+    Check(scene.capabilities.binaural, "binaural capability");
+    Check(scene.capabilities.hrtfPersonalization, "HRTF personalization capability");
+
+    // A second block exercises the delay/filter state instead of resetting it.
+    Check(engine.Process(fixture.frame, output, error), "process second binaural block");
+    Check(std::isfinite(output.Plane(0)[0]) && std::isfinite(output.Plane(1)[0]),
+        "binaural state stays finite");
+}
+
+
 void TestInvalidConfig() {
     SpatialEngine engine;
     std::string error;
@@ -163,9 +234,11 @@ int main() {
     TestDownmix51ToStereo();
     TestObjectPanning();
     TestPreSpatializedBed();
+    TestHoaDecode();
+    TestBinauralHeadphone();
     TestInvalidConfig();
     if (failures == 0) {
-        std::printf("[spatial-engine-test] PASS: unified frame + bed + object + snapshot\n");
+        std::printf("[spatial-engine-test] PASS: unified frame + bed + object + HOA + binaural + snapshot\n");
         return 0;
     }
     return 1;

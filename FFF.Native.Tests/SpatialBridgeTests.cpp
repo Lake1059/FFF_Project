@@ -3,6 +3,7 @@
 
 #include "3FP/Audio/SpatialAudioBridge.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -72,7 +73,8 @@ int main() {
         av_frame_free(&source);
     }
 
-    // A stereo endpoint keeps the legacy path: the bridge must not take it.
+    // A stereo endpoint is the automatic binaural target. A stereo source still
+    // stays direct, but a 5.1 source must enter the bridge and come out 2ch.
     Check(bridge.Configure(48000, 2, error), "configure stereo bridge");
     AVFrame* stereo = av_frame_alloc();
     Check(stereo != nullptr, "allocate stereo frame");
@@ -82,8 +84,27 @@ int main() {
         stereo->nb_samples = 8;
         av_channel_layout_default(&stereo->ch_layout, 2);
         Check(av_frame_get_buffer(stereo, 32) >= 0, "allocate stereo planes");
-        Check(!bridge.ShouldProcess(stereo), "stereo stays on the legacy path");
+        Check(!bridge.ShouldProcess(stereo), "stereo source stays direct");
         av_frame_free(&stereo);
+    }
+
+    AVFrame* binauralSource = Make51Frame();
+    Check(binauralSource != nullptr, "allocate binaural source frame");
+    if (binauralSource != nullptr) {
+        Check(bridge.ShouldProcess(binauralSource), "5.1 source enters binaural bridge");
+        AVFrame* binaural = bridge.Process(binauralSource, 0, error);
+        Check(binaural != nullptr, "bridge renders 5.1 to binaural");
+        if (binaural != nullptr) {
+            Check(binaural->ch_layout.nb_channels == 2, "binaural output is stereo");
+            Check(binaural->nb_samples == 16, "binaural keeps frame count");
+            Check(std::isfinite(reinterpret_cast<float*>(binaural->extended_data[0])[0]) &&
+                std::isfinite(reinterpret_cast<float*>(binaural->extended_data[1])[0]),
+                "binaural samples are finite");
+            Check(av_dict_get(binaural->metadata, "FFF3FP_SPATIAL_PROCESSED", nullptr, 0) != nullptr,
+                "binaural frame is marked");
+            av_frame_free(&binaural);
+        }
+        av_frame_free(&binauralSource);
     }
 
     // A module that already spatialized must not be processed twice.

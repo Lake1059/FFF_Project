@@ -137,7 +137,7 @@ bool SpatialAudioBridge::Configure(const std::uint32_t sampleRate,
     config.sampleRate = sampleRate;
     config.outputChannels = outputChannels;
     config.outputLayout = layout;
-    config.headphone = outputChannels <= 2;
+    config.headphone = outputChannels == 2;
     if (!impl_->engine.Configure(config, error)) return false;
     if (impl_->config.sampleRate != sampleRate ||
         impl_->config.outputChannels != outputChannels ||
@@ -150,7 +150,7 @@ bool SpatialAudioBridge::Configure(const std::uint32_t sampleRate,
 
 bool SpatialAudioBridge::ShouldProcess(const AVFrame* const frame) const noexcept {
     if (frame == nullptr || frame->nb_samples <= 0) return false;
-    if (impl_->config.sampleRate == 0 || impl_->config.outputChannels <= 2) return false;
+    if (impl_->config.sampleRate == 0 || impl_->config.outputChannels == 0) return false;
     if (frame->ch_layout.nb_channels <= 2) return false;
     if (frame->metadata != nullptr &&
         av_dict_get(frame->metadata, kSpatialProcessedMetadata, nullptr, 0) != nullptr)

@@ -7,9 +7,42 @@
 namespace FFFPlayer::Spatial {
 namespace {
 
+constexpr float kPi = 3.14159265358979323846f;
+
 float DbToLinear(const float db) noexcept {
     if (db <= -120.0f) return 0.0f;
     return std::pow(10.0f, db / 20.0f);
+}
+
+void HoaBasis(const Vec3 direction, const std::uint32_t order,
+    const HoaNormalization normalization, float* basis) noexcept {
+    const auto x = direction.x;
+    const auto y = direction.y;
+    const auto z = direction.z;
+    basis[0] = 1.0f;
+    if (order >= 1) {
+        const auto n = normalization == HoaNormalization::N3D ? std::sqrt(3.0f) : 1.0f;
+        basis[1] = n * y;
+        basis[2] = n * z;
+        basis[3] = n * x;
+    }
+    if (order >= 2) {
+        const auto n = normalization == HoaNormalization::N3D ? std::sqrt(5.0f) : 1.0f;
+        basis[4] = n * (0.5f * std::sqrt(3.0f) * (x * x - y * y));
+        basis[5] = n * (std::sqrt(3.0f) * x * y);
+        basis[6] = n * (0.5f * (3.0f * z * z - 1.0f));
+        basis[7] = n * (std::sqrt(3.0f) * y * z);
+        basis[8] = n * (std::sqrt(3.0f) * x * z);
+    }
+}
+
+std::uint32_t HoaOrderForChannels(const std::uint32_t channels) noexcept {
+    switch (channels) {
+        case 1: return 0;
+        case 4: return 1;
+        case 9: return 2;
+        default: return 0;
+    }
 }
 
 Vec3 Normalized(const Vec3 value) noexcept {
@@ -178,6 +211,53 @@ void DownmixSpeaker(SpatialRenderBuffer& output, const LayoutDefinition& target,
 
 } // namespace
 
+struct SpatialEngine::BinauralState {
+    struct ChannelState {
+        std::vector<float> delayLeft;
+        std::vector<float> delayRight;
+        std::uint32_t write = 0;
+        float shadowLeft = 0.0f;
+        float shadowRight = 0.0f;
+        float lowLeft = 0.0f;
+        float lowRight = 0.0f;
+    };
+
+    std::uint32_t sampleRate = 0;
+    std::uint32_t channels = 0;
+    std::vector<ChannelState> channelState;
+
+    void Reset(const std::uint32_t rate, const std::uint32_t count) {
+        sampleRate = rate;
+        channels = count;
+        channelState.clear();
+        if (rate == 0 || count == 0) return;
+        const auto maxDelay = static_cast<std::size_t>(rate / 1000 + 4);
+        channelState.resize(count);
+        for (auto& channel : channelState) {
+            channel.delayLeft.assign(maxDelay, 0.0f);
+            channel.delayRight.assign(maxDelay, 0.0f);
+            channel.write = 0;
+            channel.shadowLeft = 0.0f;
+            channel.shadowRight = 0.0f;
+            channel.lowLeft = 0.0f;
+            channel.lowRight = 0.0f;
+        }
+    }
+
+    void Ensure(const std::uint32_t rate, const std::uint32_t count) {
+        if (sampleRate != rate || channels != count) Reset(rate, count);
+    }
+};
+
+SpatialEngine::SpatialEngine() : binaural_(std::make_unique<BinauralState>()) {}
+SpatialEngine::~SpatialEngine() = default;
+
+LayoutId SpatialEngine::RenderLayout() const noexcept {
+    // Headphones render through a fixed 7.1.4 virtual bus, then BinauralNode.
+    // Speaker endpoints render directly into their own layout.
+    return config_.headphone ? LayoutId::Layout7_1_4 : config_.outputLayout;
+}
+
 bool SpatialEngine::Configure(const SpatialRenderConfig& config, std::string& error) {
     if (config.sampleRate == 0 || config.outputChannels == 0) {
         error = "SpatialEngine: sample rate and output channels are required";
@@ -224,8 +304,28 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
         return true;
     }
 
+    const auto renderLayout = RenderLayout();
+    const auto renderChannels = GetLayout(renderLayout).channels;
+    if (renderChannels == 0) {
+        error = "SpatialEngine: render bus layout is unknown";
+        return false;
+    }
+    bus_.Resize(renderChannels, frame.frames);
+    bus_.Clear();
     for (const auto& element : frame.elements) {
-        if (!RenderElement(element, output, error)) return false;
+        if (!RenderElement(element, bus_, error)) return false;
+    }
+
+    if (config_.headphone) {
+        if (!RenderBinaural(bus_, output, error)) return false;
+    } else {
+        if (bus_.Channels() != output.Channels()) {
+            error = "SpatialEngine: speaker bus/output channel mismatch";
+            return false;
+        }
+        for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
+            std::copy_n(bus_.Plane(channel), frame.frames, output.Plane(channel));
+        }
     }
     ApplyMasterGain(output);
     PublishScene(frame, Route::Native);
@@ -233,13 +333,23 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
 }
 
 void SpatialEngine::Reset() noexcept {
+    bus_ = {};
+    if (binaural_ != nullptr) binaural_->Reset(0, 0);
     std::lock_guard lock(sceneMutex_);
     scene_ = {};
 }
 
 void SpatialEngine::Flush() noexcept {
-    // The bed path is stateless today. Keep the entry point so Render Graph
-    // nodes with delay lines (BRIR/room/limiter) can implement it later.
+    if (binaural_ == nullptr) return;
+    for (auto& channel : binaural_->channelState) {
+        std::fill(channel.delayLeft.begin(), channel.delayLeft.end(), 0.0f);
+        std::fill(channel.delayRight.begin(), channel.delayRight.end(), 0.0f);
+        channel.write = 0;
+        channel.shadowLeft = 0.0f;
+        channel.shadowRight = 0.0f;
+        channel.lowLeft = 0.0f;
+        channel.lowRight = 0.0f;
+    }
 }
 
 SpatialScene SpatialEngine::Snapshot() const {
@@ -281,8 +391,7 @@ bool SpatialEngine::RenderElement(const SpatialElement& element,
         case ElementType::Object:
             return RenderObject(element, output, error);
         case ElementType::Hoa:
-            error = "SpatialEngine: HOA node is not implemented yet";
-            return false;
+            return RenderHoa(element, output, error);
         case ElementType::Binaural:
             error = "SpatialEngine: binaural element must be marked pre-spatialized";
             return false;
@@ -305,22 +414,26 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
 
     const auto sourceLayout = element.layout == LayoutId::Unknown
         ? LayoutForChannels(element.channels) : element.layout;
-    const auto target = GetLayout(config_.outputLayout);
+    const auto target = GetLayout(RenderLayout());
     auto policy = element.bedPolicy;
     if (policy == BedPolicy::Auto) {
-        if (sourceLayout == config_.outputLayout) policy = BedPolicy::Direct;
+        if (sourceLayout == RenderLayout()) policy = BedPolicy::Direct;
         else if (target.channels < element.channels) policy = BedPolicy::Downmix;
         else if (target.channels > element.channels) policy = BedPolicy::Upmix;
         else policy = BedPolicy::Direct;
     }
     if (policy == BedPolicy::Binauralize) {
-        error = "SpatialEngine: Binauralize is not available until BinauralNode lands";
-        return false;
+        if (!config_.headphone) {
+            error = "SpatialEngine: BedPolicy::Binauralize requires a headphone output";
+            return false;
+        }
+        policy = target.channels == element.channels ? BedPolicy::Direct
+            : (target.channels > element.channels ? BedPolicy::Upmix : BedPolicy::Downmix);
     }
 
     if (policy == BedPolicy::Off) {
-        if (element.channels != output.Channels()) {
-            error = "SpatialEngine: BedPolicy::Off requires identical channel count";
+        if (config_.headphone || element.channels != output.Channels()) {
+            error = "SpatialEngine: BedPolicy::Off requires identical speaker channels";
             return false;
         }
         for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
@@ -377,7 +490,7 @@ bool SpatialEngine::RenderObject(const SpatialElement& element, SpatialRenderBuf
         error = "SpatialEngine: object element is shorter than the frame";
         return false;
     }
-    const auto target = GetLayout(config_.outputLayout);
+    const auto target = GetLayout(RenderLayout());
     if (target.channels == 0) {
         error = "SpatialEngine: object output layout is unknown";
         return false;
@@ -417,6 +530,154 @@ bool SpatialEngine::RenderObject(const SpatialElement& element, SpatialRenderBuf
     return true;
 }
 
+bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer& output,
+    std::string& error) noexcept {
+    if (element.planar == nullptr || element.channels == 0) {
+        error = "SpatialEngine: HOA element has no PCM";
+        return false;
+    }
+    if (element.frames < output.Frames()) {
+        error = "SpatialEngine: HOA element is shorter than the frame";
+        return false;
+    }
+    auto order = element.hoaOrder;
+    if (order == 0) order = HoaOrderForChannels(element.channels);
+    if (order > 2) {
+        error = "SpatialEngine: HOA order above 2 is not implemented";
+        return false;
+    }
+    const auto needed = (order + 1) * (order + 1);
+    if (element.channels < needed || needed > 9) {
+        error = "SpatialEngine: HOA channel count does not match its order";
+        return false;
+    }
+    if (element.hoaNormalization == HoaNormalization::FuMa) {
+        error = "SpatialEngine: FuMa HOA normalization is not implemented";
+        return false;
+    }
+
+    const auto target = GetLayout(RenderLayout());
+    if (target.channels == 0) {
+        error = "SpatialEngine: HOA output layout is unknown";
+        return false;
+    }
+    std::array<std::array<float, 9>, 24> basis{};
+    for (std::uint32_t channel = 0; channel < target.channels && channel < basis.size(); ++channel) {
+        const auto speaker = target.speakers[channel];
+        if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
+        HoaBasis(Normalized(SpeakerPosition(speaker)), order,
+            element.hoaNormalization, basis[channel].data());
+    }
+
+    const auto gain = DbToLinear(element.gainDb) /
+        static_cast<float>(target.channels);
+    for (std::uint32_t frame = 0; frame < output.Frames(); ++frame) {
+        for (std::uint32_t channel = 0; channel < target.channels && channel < basis.size(); ++channel) {
+            float sample = 0.0f;
+            for (std::uint32_t component = 0; component < needed; ++component) {
+                const auto* plane = element.planar[component];
+                if (plane != nullptr) sample += basis[channel][component] * plane[frame];
+            }
+            output.Plane(channel)[frame] += sample * gain;
+        }
+    }
+    return true;
+}
+
+bool SpatialEngine::RenderBinaural(const SpatialRenderBuffer& bus,
+    SpatialRenderBuffer& output, std::string& error) noexcept {
+    if (config_.outputChannels != 2) {
+        error = "SpatialEngine: binaural output requires exactly two channels";
+        return false;
+    }
+    output.Resize(2, bus.Frames());
+    output.Clear();
+    if (bus.Frames() == 0) return true;
+    if (bus.Channels() == 0) {
+        error = "SpatialEngine: binaural bus has no channels";
+        return false;
+    }
+
+    const auto target = GetLayout(RenderLayout());
+    if (target.channels != bus.Channels()) {
+        error = "SpatialEngine: binaural bus does not match the virtual layout";
+        return false;
+    }
+    binaural_->Ensure(config_.sampleRate, bus.Channels());
+
+    const auto headWidth = std::clamp(config_.hrtfHeadWidthScale, 0.5f, 2.0f);
+    const auto itdScale = std::clamp(config_.hrtfItdScale, 0.5f, 2.0f);
+    const auto earHeight = std::clamp(config_.hrtfEarHeight, -1.0f, 1.0f);
+    const auto brightness = DbToLinear(config_.hrtfBrightnessDb);
+    const auto scale = 0.5f / std::sqrt(static_cast<float>(bus.Channels()));
+
+    for (std::uint32_t channel = 0; channel < bus.Channels(); ++channel) {
+        const auto speaker = target.speakers[channel];
+        const auto* source = bus.Plane(channel);
+        if (source == nullptr) continue;
+        if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) {
+            const auto lfeGain = 0.35f;
+            for (std::uint32_t frame = 0; frame < bus.Frames(); ++frame) {
+                const auto value = source[frame] * lfeGain;
+                output.Plane(0)[frame] += value;
+                output.Plane(1)[frame] += value;
+            }
+            continue;
+        }
+
+        const auto direction = Normalized(SpeakerPosition(speaker));
+        const auto azimuth = std::atan2(direction.x, direction.z);
+        const auto elevation = std::asin(std::clamp(direction.y, -1.0f, 1.0f));
+        const auto lateral = std::clamp(std::sin(azimuth) * std::cos(elevation), -1.0f, 1.0f);
+        const auto itdSamples = lateral * 0.00065f * static_cast<float>(config_.sampleRate)
+            * headWidth * itdScale;
+        auto& state = binaural_->channelState[channel];
+        const auto size = state.delayLeft.size();
+        if (size == 0) continue;
+        const auto delayLeft = static_cast<std::uint32_t>(std::clamp(
+            std::lround(std::max(0.0f, itdSamples)), 0L, static_cast<long>(size - 1)));
+        const auto delayRight = static_cast<std::uint32_t>(std::clamp(
+            std::lround(std::max(0.0f, -itdSamples)), 0L, static_cast<long>(size - 1)));
+        const auto gainLeft = std::sqrt(std::clamp((1.0f - 0.7f * lateral) * 0.5f, 0.01f, 1.0f));
+        const auto gainRight = std::sqrt(std::clamp((1.0f + 0.7f * lateral) * 0.5f, 0.01f, 1.0f));
+        const auto alphaLeft = 0.18f + 0.55f * (1.0f - std::max(0.0f, lateral));
+        const auto alphaRight = 0.18f + 0.55f * (1.0f - std::max(0.0f, -lateral));
+        const auto elevationGain = 1.0f + 0.1f * earHeight * direction.y;
+
+        for (std::uint32_t frame = 0; frame < bus.Frames(); ++frame) {
+            const auto input = source[frame];
+            state.delayLeft[state.write] = input;
+            state.delayRight[state.write] = input;
+            const auto readLeft = (state.write + size - delayLeft) % size;
+            const auto readRight = (state.write + size - delayRight) % size;
+            auto left = state.delayLeft[readLeft];
+            auto right = state.delayRight[readRight];
+            state.shadowLeft += alphaLeft * (left - state.shadowLeft);
+            state.shadowRight += alphaRight * (right - state.shadowRight);
+            left = state.shadowLeft;
+            right = state.shadowRight;
+            state.lowLeft += 0.1f * (left - state.lowLeft);
+            state.lowRight += 0.1f * (right - state.lowRight);
+            left = state.lowLeft + (left - state.lowLeft) * brightness;
+            right = state.lowRight + (right - state.lowRight) * brightness;
+            output.Plane(0)[frame] += left * gainLeft * elevationGain * scale;
+            output.Plane(1)[frame] += right * gainRight * elevationGain * scale;
+            state.write = (state.write + 1) % size;
+        }
+    }
+
+    const auto crossfeed = std::clamp(config_.hrtfCrossfeed, 0.0f, 0.5f);
+    if (crossfeed > 0.0f) {
+        for (std::uint32_t frame = 0; frame < bus.Frames(); ++frame) {
+            const auto left = output.Plane(0)[frame];
+            const auto right = output.Plane(1)[frame];
+            output.Plane(0)[frame] = (1.0f - crossfeed) * left + crossfeed * right;
+            output.Plane(1)[frame] = (1.0f - crossfeed) * right + crossfeed * left;
+        }
+    }
+    return true;
+}
+
 void SpatialEngine::ApplyMasterGain(SpatialRenderBuffer& output) const noexcept {
     if (config_.masterGainDb == 0.0f) return;
     const auto gain = DbToLinear(config_.masterGainDb);
@@ -435,11 +696,15 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
     scene.inputName = scene.preSpatialized ? "Pre-spatialized" : "Native";
     scene.outputLayout = config_.outputLayout;
     scene.outputChannels = config_.outputChannels;
+    const auto renderLayout = RenderLayout();
+    scene.renderLayout = renderLayout;
+    scene.renderChannels = GetLayout(renderLayout).channels;
+    scene.binaural = config_.headphone;
     scene.sampleRate = config_.sampleRate;
     scene.latency.engineFrames = 0;
     scene.latency.outputFrames = 0;
 
-    const auto layout = GetLayout(config_.outputLayout);
+    const auto layout = GetLayout(renderLayout);
     for (std::uint32_t channel = 0; channel < layout.channels; ++channel) {
         SpeakerInfo speaker;
         speaker.id = layout.speakers[channel];
@@ -466,10 +731,13 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
     scene.capabilities.objectWidth = true;
     scene.capabilities.objectDivergence = true;
     scene.capabilities.channelLock = true;
+    scene.capabilities.hoa = true;
+    scene.capabilities.binaural = config_.headphone;
+    scene.capabilities.hrtfPersonalization = config_.headphone;
     scene.capabilities.bedUpmix = true;
     scene.capabilities.preSpatialized = scene.preSpatialized;
-    // HOA, binaural, room, bass, loudness and limiter are deliberately false
-    // until their nodes exist; the GUI must not offer dead controls.
+    // Room, bass, loudness and limiter are deliberately false until their
+    // nodes exist; the GUI must not offer dead controls.
 
     std::lock_guard lock(sceneMutex_);
     scene_ = std::move(scene);

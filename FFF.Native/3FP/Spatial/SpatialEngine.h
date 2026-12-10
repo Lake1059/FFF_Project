@@ -2,6 +2,7 @@
 
 #include "3FP/Spatial/SpatialTypes.h"
 
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -11,8 +12,8 @@ namespace FFFPlayer::Spatial {
 // input modules) produce SpatialFrame; this class owns the only render graph.
 class SpatialEngine {
 public:
-    SpatialEngine() = default;
-    ~SpatialEngine() = default;
+    SpatialEngine();
+    ~SpatialEngine();
     SpatialEngine(const SpatialEngine&) = delete;
     SpatialEngine& operator=(const SpatialEngine&) = delete;
 
@@ -25,6 +26,7 @@ public:
     const SpatialRenderConfig& Config() const noexcept { return config_; }
 
 private:
+    LayoutId RenderLayout() const noexcept;
     bool RenderPreSpatialized(const SpatialFrame& frame, SpatialRenderBuffer& output,
         std::string& error) noexcept;
     bool RenderElement(const SpatialElement& element, SpatialRenderBuffer& output,
@@ -33,10 +35,17 @@ private:
         std::string& error) noexcept;
     bool RenderObject(const SpatialElement& element, SpatialRenderBuffer& output,
         std::string& error) noexcept;
+    bool RenderHoa(const SpatialElement& element, SpatialRenderBuffer& output,
+        std::string& error) noexcept;
+    bool RenderBinaural(const SpatialRenderBuffer& bus, SpatialRenderBuffer& output,
+        std::string& error) noexcept;
     void ApplyMasterGain(SpatialRenderBuffer& output) const noexcept;
     void PublishScene(const SpatialFrame& frame, Route route) noexcept;
 
     SpatialRenderConfig config_{};
+    SpatialRenderBuffer bus_;
+    struct BinauralState;
+    std::unique_ptr<BinauralState> binaural_;
     mutable std::mutex sceneMutex_;
     SpatialScene scene_{};
 };

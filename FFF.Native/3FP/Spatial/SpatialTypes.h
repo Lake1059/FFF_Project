@@ -84,6 +84,12 @@ enum class PreSpatializedMode : std::uint32_t {
     Binaural,
 };
 
+enum class HoaNormalization : std::uint32_t {
+    SN3D = 0,
+    N3D,
+    FuMa,
+};
+
 enum class Route : std::uint32_t {
     Unknown = 0,
     Native,
@@ -119,6 +125,7 @@ struct SpatialElement {
     std::uint32_t priority = 0;
 
     std::uint32_t hoaOrder = 0;
+    HoaNormalization hoaNormalization = HoaNormalization::SN3D;
     bool editablePosition = false;
     bool editableGain = false;
 };
@@ -196,6 +203,9 @@ struct SpatialScene {
     std::string engineName = "3FP Spatial Engine";
     LayoutId outputLayout = LayoutId::Unknown;
     std::uint32_t outputChannels = 0;
+    LayoutId renderLayout = LayoutId::Unknown;
+    std::uint32_t renderChannels = 0;
+    bool binaural = false;
     std::uint32_t sampleRate = 0;
     std::vector<SpeakerInfo> speakers;
     std::vector<SpatialElementInfo> elements;
@@ -209,6 +219,12 @@ struct SpatialRenderConfig {
     std::uint32_t outputChannels = 0;
     bool headphone = false;
     float masterGainDb = 0.0f;
+    // Built-in parametric HRTF fallback until a SOFA/profile node is wired.
+    float hrtfHeadWidthScale = 1.0f;
+    float hrtfEarHeight = 0.0f;
+    float hrtfItdScale = 1.0f;
+    float hrtfBrightnessDb = 0.0f;
+    float hrtfCrossfeed = 0.0f;
 };
 
 class SpatialRenderBuffer {
