@@ -234,6 +234,16 @@ Friend NotInheritable Class Form声航
         If 当前元素 Is Nothing OrElse 当前场景 Is Nothing OrElse Not 当前场景.可编辑IAMF增益 Then Return
         应用增益(当前元素.标识, 增益条.Value / 10.0F)
     End Sub
+
+    Private 已释放计时器 As Boolean
+    Protected Overrides Sub Dispose(disposing As Boolean)
+        If disposing AndAlso Not 已释放计时器 Then
+            已释放计时器 = True
+            刷新计时器.Stop()
+            刷新计时器.Dispose()
+        End If
+        MyBase.Dispose(disposing)
+    End Sub
 End Class
 
 ''' <summary>极坐标舞台：只画报告过的方位；没有坐标的源放在外圈并标记“未定位”。</summary>
