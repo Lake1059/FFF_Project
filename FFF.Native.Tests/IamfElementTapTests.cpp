@@ -21,6 +21,7 @@ extern "C" {
 namespace {
 
 using FFFPlayer::Spatial::ElementType;
+using FFFPlayer::Spatial::SpatialElement;
 using FFFPlayer::Spatial::SpatialFrame;
 
 struct TapStats {
@@ -31,6 +32,12 @@ struct TapStats {
     int hoa = 0;
     int maxChannels = 0;
     bool anyNonSilentPcm = false;
+    bool loudnessDeclared = false;
+    bool loudnessTruePeak = false;
+    float integratedLkfs = 0.0f;
+    float digitalPeakDbfs = 0.0f;
+    float truePeakDbtp = 0.0f;
+    unsigned loudnessRange = 0;
     std::vector<std::string> details;
 };
 
@@ -48,6 +55,17 @@ void Check(const bool condition, const char* what, int& failures) {
     ++failures;
 }
 
+void PrintLoudness(const char* label, const TapStats& stats) {
+    std::printf(
+        "[iamf-tap] %s loudness: declared=%d lkfs=%.1f digitalPeak=%.1f "
+        "truePeak=%s%.1f range=%u\n",
+        label, stats.loudnessDeclared ? 1 : 0,
+        static_cast<double>(stats.integratedLkfs),
+        static_cast<double>(stats.digitalPeakDbfs),
+        stats.loudnessTruePeak ? "" : "(absent)",
+        static_cast<double>(stats.truePeakDbtp), stats.loudnessRange);
+}
+
 const char* TypeName(const ElementType type) noexcept {
     switch (type) {
         case ElementType::Bed: return "bed";
@@ -56,6 +74,52 @@ const char* TypeName(const ElementType type) noexcept {
         case ElementType::Binaural: return "binaural";
         default: return "unknown";
     }
+}
+
+// Renders one constant mono bed through a fresh bridge and returns the output
+// peak. The normalised bridge applies a -6 dB metadata trim, so the two peaks
+// must differ by that exact gain -- this checks the engine stage that IAMF's
+// declared loudness feeds, independently of any fixture's metadata values.
+float RenderConstantPeak(const bool normalized, int& failures) {
+    FFFPlayer::Spatial::SpatialAudioBridge bridge;
+    std::string error;
+    if (!bridge.Configure(48000, 2, error)) {
+        std::fprintf(stderr, "[iamf-tap] normalisation bridge configure failed: %s\n",
+            error.c_str());
+        ++failures;
+        return 0.0f;
+    }
+    if (normalized) bridge.SetNormalizationGainDb(-6.0f);
+
+    std::vector<float> pcm(256, 0.25f);
+    const float* planes[1] = {pcm.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 256;
+    SpatialElement element;
+    element.id = 1;
+    element.type = ElementType::Bed;
+    element.channels = 1;
+    element.frames = 256;
+    element.planar = planes;
+    element.layout = FFFPlayer::Spatial::LayoutId::Mono;
+    frame.elements.push_back(element);
+
+    AVFrame* output = bridge.ProcessSpatialFrame(frame, error);
+    if (output == nullptr) {
+        std::fprintf(stderr, "[iamf-tap] normalisation render failed: %s\n", error.c_str());
+        ++failures;
+        return 0.0f;
+    }
+    float peak = 0.0f;
+    for (int channel = 0; channel < output->ch_layout.nb_channels; ++channel) {
+        const auto* plane = reinterpret_cast<const float*>(output->extended_data[channel]);
+        if (plane == nullptr) continue;
+        for (int sample = 0; sample < output->nb_samples; ++sample)
+            peak = std::max(peak, std::fabs(plane[sample]));
+    }
+    av_frame_free(&output);
+    return peak;
 }
 
 void InspectFrame(const SpatialFrame& frame, TapStats& stats) {
@@ -144,6 +208,13 @@ bool RunFile(const char* path, TapStats& stats, RenderStats* render, int& failur
         ++pumps;
     }
     decoder.SetSpatialFrameSink(nullptr);
+    const auto& loudness = decoder.Loudness();
+    stats.loudnessDeclared = loudness.declared;
+    stats.loudnessTruePeak = loudness.hasTruePeak;
+    stats.integratedLkfs = loudness.integratedLkfs;
+    stats.digitalPeakDbfs = loudness.digitalPeakDbfs;
+    stats.truePeakDbtp = loudness.truePeakDbfs;
+    stats.loudnessRange = loudness.loudnessRange;
     return true;
 }
 
@@ -173,9 +244,19 @@ int main() {
         bedStats.frames, bedStats.elements, bedStats.bed, bedStats.object,
         bedStats.hoa, bedStats.maxChannels, bedRender.frames, bedRender.channels,
         static_cast<double>(bedRender.peak));
+    PrintLoudness("bed", bedStats);
     if (!bedRender.lastError.empty())
         std::printf("[iamf-tap] render error: %s\n", bedRender.lastError.c_str());
     for (const auto& line : bedStats.details) std::printf("[iamf-tap] %s\n", line.c_str());
+
+    const float plainPeak = RenderConstantPeak(false, failures);
+    const float normalizedPeak = RenderConstantPeak(true, failures);
+    std::printf("[iamf-tap] normalization: plain=%.6f minus6dB=%.6f ratio=%.4f\n",
+        static_cast<double>(plainPeak), static_cast<double>(normalizedPeak),
+        plainPeak > 0.0f ? static_cast<double>(normalizedPeak / plainPeak) : 0.0);
+    Check(plainPeak > 0.01f, "constant bed renders a non-silent reference", failures);
+    Check(plainPeak > 0.0f && std::fabs(normalizedPeak / plainPeak - 0.5012f) < 0.02f,
+        "engine applies the IAMF normalisation trim at the master stage", failures);
 
     const std::string scenePath =
         "C:/PLAN/3FUI/30-lanes/iamf-a25/tests/data/fate/iamf-profile-scene-single.iamf";
@@ -195,6 +276,7 @@ int main() {
         sceneStats.frames, sceneStats.elements, sceneStats.bed, sceneStats.object,
         sceneStats.hoa, sceneStats.maxChannels, sceneRender.frames, sceneRender.channels,
         static_cast<double>(sceneRender.peak));
+    PrintLoudness("scene", sceneStats);
     if (!sceneRender.lastError.empty())
         std::printf("[iamf-tap] scene render error: %s\n", sceneRender.lastError.c_str());
     for (const auto& line : sceneStats.details) std::printf("[iamf-tap] %s\n", line.c_str());
@@ -219,6 +301,16 @@ int main() {
         flacStats.frames, flacStats.elements, flacStats.bed, flacStats.object,
         flacStats.hoa, flacStats.maxChannels, flacRender.frames, flacRender.channels,
         static_cast<double>(flacRender.peak));
+    PrintLoudness("flac", flacStats);
+    if (flacStats.loudnessDeclared) {
+        Check(flacStats.integratedLkfs <= 0.0f && flacStats.integratedLkfs > -70.0f,
+            "declared integrated loudness converts to a sane LKFS value", failures);
+        Check(flacStats.digitalPeakDbfs <= 0.0f && flacStats.digitalPeakDbfs > -200.0f,
+            "declared digital peak converts to a sane dBFS value", failures);
+        if (flacStats.loudnessTruePeak)
+            Check(flacStats.truePeakDbtp <= 0.0f && flacStats.truePeakDbtp > -200.0f,
+                "declared true peak converts to a sane dBTP value", failures);
+    }
     if (!flacRender.lastError.empty())
         std::printf("[iamf-tap] flac render error: %s\n", flacRender.lastError.c_str());
 

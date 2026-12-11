@@ -70,7 +70,9 @@ struct FFF3FPSpatialRenderCapabilities {
     std::uint32_t hrtfPersonalization;  // binaural path is active on this endpoint
     std::uint32_t headTracking;         // reserved: no sensor node yet
     std::uint32_t roomCorrection;       // reserved: needs measured IR
-    std::uint32_t loudness;             // reserved: EBU R128 node not wired
+    std::uint32_t loudness;             // reserved: EBU R128 measurement node not wired
+                                        // (IAMF declared-loudness normalisation is
+                                        // reported by FFF3FP_GetSpatialIamfInfo)
     // --- version 2 ---
     std::uint32_t bedPolicy;
     std::uint32_t hoa;

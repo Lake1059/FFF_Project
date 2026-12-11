@@ -91,6 +91,40 @@ int main(int argc, char** argv) {
             static_cast<double>(source.elevationDegrees));
     }
 
+    FFF3FPSpatialIamfInfo iamfInfo{};
+    iamfInfo.size = sizeof(iamfInfo);
+    result = FFF3FP_GetSpatialIamfInfo(player, &iamfInfo);
+    std::printf(
+        "iamf-info=%d active=%u presentation=%u channels=%u declared=%u "
+        "lkfs=%.1f digitalPeak=%.1f truePeak=%.1f range=%u target=%.0f gain=%.2f\n",
+        static_cast<int>(result), iamfInfo.active, iamfInfo.mixPresentationId,
+        iamfInfo.contentChannels, iamfInfo.declaredLoudness,
+        static_cast<double>(iamfInfo.integratedLkfs),
+        static_cast<double>(iamfInfo.digitalPeakDbfs),
+        static_cast<double>(iamfInfo.truePeakDbfs),
+        iamfInfo.loudnessRange,
+        static_cast<double>(iamfInfo.normalizationTargetLkfs),
+        static_cast<double>(iamfInfo.normalizationGainDb));
+    bool loudnessOk = result == FFFResult::Success && iamfInfo.active != 0;
+    if (iamfInfo.declaredLoudness != 0) {
+        // Exercise the live path: target -23 must produce a finite trim derived
+        // from the declared loudness, and reading back must show the target.
+        const auto setResult = FFF3FP_SetSpatialIamfNormalization(player, -23.0f);
+        Sleep(150);
+        FFF3FPSpatialIamfInfo applied{};
+        applied.size = sizeof(applied);
+        const auto readResult = FFF3FP_GetSpatialIamfInfo(player, &applied);
+        std::printf("iamf-normalize set=%d read=%d target=%.0f gain=%.2f\n",
+            static_cast<int>(setResult), static_cast<int>(readResult),
+            static_cast<double>(applied.normalizationTargetLkfs),
+            static_cast<double>(applied.normalizationGainDb));
+        loudnessOk = loudnessOk && setResult == FFFResult::Success &&
+            readResult == FFFResult::Success &&
+            applied.normalizationTargetLkfs < -22.5f &&
+            applied.normalizationTargetLkfs > -23.5f &&
+            applied.normalizationGainDb > -60.0f && applied.normalizationGainDb < 24.0f;
+    }
+
     FFF3FPSpatialRenderMeter meter{};
     meter.size = sizeof(meter);
     result = FFF3FP_GetSpatialRenderMeter(player, &meter);
@@ -115,10 +149,11 @@ int main(int argc, char** argv) {
     const bool sceneOk = scene.sourceCount > 0;
     const bool meterOk = meter.channelCount > 0 && meter.outputPeak > 0.0f;
     const bool iamfOk = snapshot.iamfActive != 0 && snapshot.iamfContentChannels > 2;
-    if (!sceneOk || !meterOk || !iamfOk) {
+    if (!sceneOk || !meterOk || !iamfOk || !loudnessOk) {
         std::fprintf(stderr,
-            "[iamf-session] FAIL: scene=%d meter=%d iamf=%d (content=%u, firstCh=%u, peak=%.6f)\n",
+            "[iamf-session] FAIL: scene=%d meter=%d iamf=%d loudness=%d (content=%u, firstCh=%u, peak=%.6f)\n",
             sceneOk ? 1 : 0, meterOk ? 1 : 0, iamfOk ? 1 : 0,
+            loudnessOk ? 1 : 0,
             snapshot.iamfContentChannels,
             scene.sourceCount > 0 ? scene.sources[0].channelCount : 0u,
             static_cast<double>(meter.outputPeak));

@@ -432,6 +432,10 @@ void SpatialEngine::ClearElementGains() noexcept {
     gainOverrides_.clear();
 }
 
+void SpatialEngine::SetNormalizationGainDb(const float gainDb) noexcept {
+    normalizationGainDb_.store(std::clamp(gainDb, -60.0f, 24.0f));
+}
+
 bool SpatialEngine::RenderPreSpatialized(const SpatialFrame& frame,
     SpatialRenderBuffer& output, std::string& error) noexcept {
     if (frame.elements.empty() || frame.elements[0].planar == nullptr) {
@@ -890,8 +894,9 @@ void SpatialEngine::CaptureMeter(const SpatialFrame& frame, const SpatialRenderB
 }
 
 void SpatialEngine::ApplyMasterGain(SpatialRenderBuffer& output) const noexcept {
-    if (config_.masterGainDb == 0.0f) return;
-    const auto gain = DbToLinear(config_.masterGainDb);
+    const auto gainDb = config_.masterGainDb + normalizationGainDb_.load();
+    if (gainDb == 0.0f) return;
+    const auto gain = DbToLinear(gainDb);
     for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
         auto* plane = output.Plane(channel);
         if (plane == nullptr) continue;

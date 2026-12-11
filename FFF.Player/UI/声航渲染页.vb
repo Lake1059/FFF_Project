@@ -11,6 +11,8 @@ Friend NotInheritable Class 声航渲染页
 
     Friend Event 配置提交(配置 As 声航渲染配置)
     Friend Event 电平重置请求()
+    ''' <summary>切换 IAMF 声明响度归一化目标；0 表示关闭。</summary>
+    Friend Event Iamf归一化请求(目标Lkfs As Single)
 
     Private Const 边距 As Integer = 24
     Private Const 卡片间距 As Integer = 12
@@ -106,6 +108,10 @@ Friend NotInheritable Class 声航渲染页
     Private ReadOnly LFE值标签 As New LakeUI.HtmlColorLabel()
     Private ReadOnly 削波标签 As New LakeUI.HtmlColorLabel()
     Friend ReadOnly 重置电平 As New LakeUI.ModernButton()
+    Friend ReadOnly Iamf归一化 As New LakeUI.ModernComboBox()
+    Private ReadOnly Iamf状态标签 As New LakeUI.HtmlColorLabel()
+    Private ReadOnly Iamf响度标签 As New LakeUI.HtmlColorLabel()
+    Private ReadOnly Iamf峰值标签 As New LakeUI.HtmlColorLabel()
 
     Friend ReadOnly 预设 As New LakeUI.ModernComboBox()
     Friend ReadOnly 槽A按钮 As New LakeUI.ModernButton()
@@ -179,6 +185,7 @@ Friend NotInheritable Class 声航渲染页
         构建限幅卡()
         构建双耳卡()
         构建电平卡()
+        构建Iamf卡()
 
         样式工具按钮(恢复默认, "恢复默认", 96)
         AddHandler 恢复默认.Click, Sub()
@@ -229,7 +236,8 @@ Friend NotInheritable Class 声航渲染页
         提示标签.BackColor = Color.Transparent
         提示标签.Font = 说明字体
         提示标签.ForeColor = Color.FromArgb(110, 120, 132)
-        提示标签.Text = "房间校正、响度归一化与头动需要测量 IR、EBU R128 与传感器，当前能力位为 false，本页不提供假控件。"
+        提示标签.Text = "房间校正与头动需要测量 IR 与传感器，当前能力位为 false，本页不提供假控件；" &
+            "EBU R128 实时测量尚未接入，IAMF 归一化只使用流内声明的响度元数据。"
         Controls.Add(提示标签)
 
         AddHandler ClientSizeChanged, Sub() 重新布局()
@@ -305,6 +313,32 @@ Friend NotInheritable Class 声航渲染页
                                     End Sub
         卡.面板.Controls.Add(重置电平)
         卡.项.Add(New 卡片项(Nothing, 重置电平, 项类型.按钮, 38, True))
+    End Sub
+
+    Private Sub 构建Iamf卡()
+        Dim 卡 = 新建卡片("IAMF 呈现与响度",
+            "数值来自流的 Mix Presentation LoudnessInfo；未声明时留空，不拿 0 LUFS 冒充测量。", Nothing)
+        For Each 标签 In {Iamf状态标签, Iamf响度标签, Iamf峰值标签}
+            标签.AutoSize = False
+            标签.BackColor = Color.Transparent
+            标签.Font = 说明字体
+            标签.ForeColor = Color.FromArgb(150, 160, 172)
+            标签.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft
+            卡.面板.Controls.Add(标签)
+            卡.项.Add(New 卡片项(Nothing, 标签, 项类型.文本, 26))
+        Next
+        添加下拉(卡, "归一化目标", Iamf归一化,
+            New String() {"关闭（按流原响度）", "-23 LUFS（EBU R128）", "-24 LKFS（ATSC A/85）", "-16 LUFS（流媒体）"})
+        AddHandler Iamf归一化.SelectedIndexChanged, Sub()
+                                                       If 正在同步 Then Return
+                                                       Dim 目标 As Single = 0.0F
+                                                       Select Case Iamf归一化.SelectedIndex
+                                                           Case 1 : 目标 = -23.0F
+                                                           Case 2 : 目标 = -24.0F
+                                                           Case 3 : 目标 = -16.0F
+                                                       End Select
+                                                       RaiseEvent Iamf归一化请求(目标)
+                                                   End Sub
     End Sub
 
     Private Function 新建卡片(标题 As String, 说明 As String,
@@ -741,6 +775,48 @@ Friend NotInheritable Class 声航渲染页
        限幅值标签.Text = 限幅电平.Text
        LFE值标签.Text = LFE电平.Text
        削波标签.Text = $"削波计数 {电平.削波计数} · RMS {格式化Db(线性转Db(电平.输出Rms))}"
+   End Sub
+
+   ''' <summary>IAMF 声明响度。未激活或未声明时保持空值，不绘制假读数。</summary>
+   Friend Sub 同步Iamf(信息 As 声航Iamf信息)
+       Dim 原同步 = 正在同步
+       正在同步 = True
+       Try
+           If 信息 Is Nothing OrElse Not 信息.可用 OrElse Not 信息.激活 Then
+               Iamf状态标签.Text = "IAMF 未激活 · 归一化仅对 IAMF 音轨生效"
+               Iamf响度标签.Text = "声明响度 —"
+               Iamf峰值标签.Text = "峰值 —"
+               Iamf归一化.Enabled = False
+               Return
+           End If
+           Iamf状态标签.Text = $"IAMF · Mix Presentation {信息.呈现Id} · 内容 {信息.内容声道数} ch"
+           If Not 信息.已声明响度 Then
+               Iamf响度标签.Text = "声明响度：流未声明（Mix Presentation 无 LoudnessInfo）"
+               Iamf峰值标签.Text = "峰值 —"
+               Iamf归一化.Enabled = False
+               Return
+           End If
+           If 信息.综合响度Lkfs > 0.5F Then
+               Iamf响度标签.Text = $"声明响度异常（{信息.综合响度Lkfs:0.0} LUFS），不参与归一化"
+               Iamf峰值标签.Text = "峰值 —"
+               Iamf归一化.Enabled = False
+               Return
+           End If
+           Dim 增量 = If(Math.Abs(信息.归一化增量Db) < 0.05F, "0.0 dB",
+               $"{If(信息.归一化增量Db > 0, "+", "")}{信息.归一化增量Db:0.0} dB")
+           Iamf响度标签.Text = $"声明综合响度 {信息.综合响度Lkfs:0.0} LUFS · 响度范围 {信息.响度范围Lu} LU · 当前增量 {增量}"
+           Iamf峰值标签.Text = If(信息.有真峰值,
+               $"数字峰值 {信息.数字峰值Dbfs:0.0} dBFS · 真峰值 {信息.真峰值Dbtp:0.0} dBTP",
+               $"数字峰值 {信息.数字峰值Dbfs:0.0} dBFS · 真峰值未声明")
+           Iamf归一化.Enabled = True
+           Dim 目标 = 信息.归一化目标Lkfs
+           Iamf归一化.SelectedIndex = If(目标 > -0.5F, 0,
+               If(Math.Abs(目标 + 23.0F) < 0.5F, 1,
+               If(Math.Abs(目标 + 24.0F) < 0.5F, 2,
+               If(Math.Abs(目标 + 16.0F) < 0.5F, 3, 0))))
+       Finally
+           正在同步 = 原同步
+       End Try
    End Sub
 
    Private Sub 清零电平()

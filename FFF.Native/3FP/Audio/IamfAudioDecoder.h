@@ -28,6 +28,21 @@ struct IamfElementInfo {
     float gainDb = 0.0f;
 };
 
+// Loudness the IAMF bitstream declares for a sub-mix of the active mix
+// presentation. These are metadata figures (LoudnessInfo), not measurements:
+// `declared` is false when the stream carries no entry, and callers must show
+// that as "not declared" rather than as a real 0 LUFS.
+struct IamfLoudness {
+    bool declared = false;
+    bool hasTruePeak = false;
+    std::uint32_t mixPresentationId = 0;
+    std::uint32_t subMixIndex = 0;
+    float integratedLkfs = 0.0f;
+    float digitalPeakDbfs = 0.0f;
+    float truePeakDbfs = 0.0f;
+    std::uint32_t loudnessRange = 0;
+};
+
 // IAMF (Immersive Audio Model and Formats) decoding, via the Alliance for Open
 // Media reference library `libiamf`.
 //
@@ -136,6 +151,10 @@ public:
     bool SetElementGain(std::uint32_t elementId, float gainDb) noexcept;
     bool GetElementGain(std::uint32_t elementId, float& gainDb) const noexcept;
 
+    /// Loudness metadata declared for sub-mix 0 of the active presentation.
+    /// Captured once at configure time, so it is valid for the whole track.
+    const IamfLoudness& Loudness() const noexcept { return loudness_; }
+
     /// Optional per-element spatial sink. When set, every decoded frame also
     /// produces a SpatialFrame carrying the reconstructed IAMF audio elements
     /// (bed / HOA / object) before libiamf's renderer and mixer. The PCM
@@ -162,6 +181,9 @@ private:
     /// Copies element ids/types/channels and the gain range from libiamf's
     /// IAMF_StreamInfo. Kept as a void* so this header needs no libiamf types.
     void CaptureElementInfo(const void* streamInfo) noexcept;
+    /// Copies the declared loudness metadata of sub-mix 0 from the active
+    /// presentation. Must run after libiamf has configured the presentation.
+    void CaptureLoudness() noexcept;
     void Close() noexcept;
 
 #if FFF_WITH_LIBIAMF
@@ -200,6 +222,7 @@ private:
     int soundSystem_ = -1;
     bool configured_ = false;
     std::vector<IamfElementInfo> elements_;
+    IamfLoudness loudness_;
     AVFrame* frame_ = nullptr;
 
     // ── Streaming file state (OpenFile / PumpFile / RestartFile) ──

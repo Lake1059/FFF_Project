@@ -1,7 +1,8 @@
 diff --git a/code/include/IAMF_decoder.h b/code/include/IAMF_decoder.h
+index 2e954e1..19878b5 100644
 --- a/code/include/IAMF_decoder.h
 +++ b/code/include/IAMF_decoder.h
-@@ -47,6 +47,59 @@ typedef struct IamfElementPresentationInfo {
+@@ -47,6 +47,85 @@ typedef struct IamfElementPresentationInfo {
    iamf_element_gain_offset_range_t *gain_offset_range; /**< Gain offset range */
  } iamf_element_presentation_info_t;
  
@@ -58,10 +59,36 @@ diff --git a/code/include/IAMF_decoder.h b/code/include/IAMF_decoder.h
 +typedef void (*IAMF_ElementTapCallback)(void *user_data,
 +                                        const iamf_element_tap_info_t *info);
 +
++/**
++ * @brief Loudness metadata declared by one sub-mix of the active mix
++ *        presentation (IAMF LoudnessInfo, not a measurement).
++ *
++ * The values come straight from the bitstream: integrated loudness, digital
++ * peak and (when the stream declares it) true peak for the layout the decoder
++ * matched. `has_loudness` is 0 when the sub-mix carries no loudness entry for
++ * that layout, in which case the numeric fields are zero and must be shown as
++ * "not declared" rather than as a measured 0 LUFS. This is a low-level
++ * extension of the decoder API; the reference decoder output is unchanged.
++ */
++typedef struct IamfMixLoudnessInfo {
++  uint32_t size;        /**< sizeof(IamfMixLoudnessInfo) */
++  uint32_t version;     /**< Payload version, currently 1 */
++  uint32_t mix_presentation_id; /**< Active mix presentation id */
++  uint32_t sub_mix_index;       /**< Sub-mix the values belong to */
++
++  uint32_t has_loudness;   /**< 1 when the stream declared an entry */
++  uint32_t has_true_peak;  /**< 1 when the entry carries true peak */
++  float integrated_loudness_lkfs; /**< Declared integrated loudness */
++  float digital_peak_dbfs;        /**< Declared digital peak */
++  float true_peak_dbfs;           /**< Declared true peak */
++  uint32_t loudness_range;        /**< Declared loudness range in LU */
++  uint32_t reserved;              /**< Reserved, must be zero */
++} iamf_mix_loudness_info_t;
++
  /**
   * @brief Mix presentation information structure.
   *
-@@ -370,6 +423,23 @@ int IAMF_decoder_set_audio_element_gain_offset(IAMF_DecoderHandle handle,
+@@ -370,6 +449,40 @@ int IAMF_decoder_set_audio_element_gain_offset(IAMF_DecoderHandle handle,
  int IAMF_decoder_get_audio_element_gain_offset(IAMF_DecoderHandle handle,
                                                 uint32_t id, float *gain);
  
@@ -82,327 +109,28 @@ diff --git a/code/include/IAMF_decoder.h b/code/include/IAMF_decoder.h
 +                                          IAMF_ElementTapCallback callback,
 +                                          void *user_data);
 +
++/**
++ * @brief     Read the loudness metadata declared for one sub-mix of the
++ *            active mix presentation.
++ * @param     [in] handle : iamf decoder handle.
++ * @param     [in] sub_mix_index : sub-mix index (0 or 1).
++ * @param     [in & out] info : caller-initialised payload; set `size` to
++ *                              sizeof(iamf_mix_loudness_info_t).
++ * @return    @ref IAErrCode. IAMF_OK when the active presentation answered,
++ *            IAMF_ERR_INVALID_STATE before a presentation exists.
++ * @note      `info->has_loudness` distinguishes a declared loudness entry from
++ *            "the stream carries none". The values are metadata copied from the
++ *            bitstream, not measurements performed by the decoder.
++ */
++int IAMF_decoder_get_mix_loudness(IAMF_DecoderHandle handle,
++                                  uint32_t sub_mix_index,
++                                  iamf_mix_loudness_info_t *info);
++
  /**
   * @brief     Enable or disable head tracking for 3D audio rendering.
   *
-
-diff --git a/code/src/iamf_dec/iamf_decoder_private.h b/code/src/iamf_dec/iamf_decoder_private.h
---- a/code/src/iamf_dec/iamf_decoder_private.h
-+++ b/code/src/iamf_dec/iamf_decoder_private.h
-@@ -22,6 +22,7 @@
- 
- #include <stdint.h>
- 
-+#include "IAMF_decoder.h"
- #include "iamf_database.h"
- #include "iamf_element_reconstructor.h"
- #include "iamf_post_processor.h"
-@@ -78,6 +79,9 @@ struct IAMF_Decoder {
-   iamf_element_reconstructor_t *reconstructor;
-   iamf_presentation_t *presentation;
-   iamf_post_processor_t *post_processor;
-+
-+  IAMF_ElementTapCallback element_tap_callback;
-+  void *element_tap_user_data;
- };
- 
- typedef struct IAMF_Decoder iamf_decoder_t;
-
-diff --git a/code/src/iamf_dec/iamf_decoder.c b/code/src/iamf_dec/iamf_decoder.c
---- a/code/src/iamf_dec/iamf_decoder.c
-+++ b/code/src/iamf_dec/iamf_decoder.c
-@@ -336,6 +336,8 @@ static int iamf_decoder_priv_enable_mix_presentation(
-   pst = iamf_presentation_create(mpo->mix_presentation_id, database,
-                                  self->reconstructor, ctx->layout);
-   if (!pst) return IAMF_ERR_ALLOC_FAIL;
-+  iamf_presentation_set_element_tap_callback(
-+      pst, self->element_tap_callback, self->element_tap_user_data);
- 
-   debug("enable mix presentation id %u, %p", mpo->mix_presentation_id, mpo);
- 
-@@ -1116,6 +1118,21 @@ int IAMF_decoder_get_audio_element_gain_offset(IAMF_DecoderHandle handle,
-   return IAMF_OK;
- }
- 
-+int IAMF_decoder_set_element_tap_callback(IAMF_DecoderHandle handle,
-+                                          IAMF_ElementTapCallback callback,
-+                                          void *user_data) {
-+  iamf_decoder_t *self = (iamf_decoder_t *)handle;
-+  if (!self) return IAMF_ERR_BAD_ARG;
-+
-+  self->element_tap_callback = callback;
-+  self->element_tap_user_data = user_data;
-+
-+  if (self->presentation)
-+    iamf_presentation_set_element_tap_callback(self->presentation, callback,
-+                                               user_data);
-+  return IAMF_OK;
-+}
-+
- int IAMF_decoder_set_head_rotation(IAMF_DecoderHandle handle, float w, float x,
-                                    float y, float z) {
-   iamf_decoder_t *self = (iamf_decoder_t *)handle;
-
-diff --git a/code/src/iamf_dec/iamf_presentation.h b/code/src/iamf_dec/iamf_presentation.h
---- a/code/src/iamf_dec/iamf_presentation.h
-+++ b/code/src/iamf_dec/iamf_presentation.h
-@@ -20,6 +20,7 @@
- #ifndef __IAMF_PRESENTATION_H__
- #define __IAMF_PRESENTATION_H__
- 
-+#include "IAMF_decoder.h"
- #include "IAMF_defines.h"
- #include "chashmap.h"
- #include "iamf_audio_block.h"
-@@ -43,6 +44,17 @@ int iamf_presentation_set_element_gain_offset(iamf_presentation_t* self,
- int iamf_presentation_get_element_gain_offset(iamf_presentation_t* self,
-                                               uint32_t eid, float* offset);
- 
-+/**
-+ * @brief Install the per-element PCM tap callback for this presentation.
-+ *
-+ * @param     [in] self : Pointer to the presentation instance.
-+ * @param     [in] callback : Callback, or NULL to clear.
-+ * @param     [in] user_data : Opaque pointer passed to the callback.
-+ */
-+void iamf_presentation_set_element_tap_callback(
-+    iamf_presentation_t* self, IAMF_ElementTapCallback callback,
-+    void* user_data);
-+
- /**
-  * @brief Set loudness normalization parameters.
-  *
-
-diff --git a/code/src/iamf_dec/iamf_presentation.c b/code/src/iamf_dec/iamf_presentation.c
---- a/code/src/iamf_dec/iamf_presentation.c
-+++ b/code/src/iamf_dec/iamf_presentation.c
-@@ -72,6 +72,13 @@ typedef struct IamfPresentationElement {
-                              // avoid conflicts
- 
-   iamf_audio_block_t* block;
-+
-+  uint32_t num_objects;
-+  float object_position[IAMF_ELEMENT_TAP_MAX_OBJECTS][3];
-+  float gain_db;
-+  float gain_end_db;
-+  uint32_t gain_animation;
-+  uint32_t gain_duration;
- } iamf_presentation_element_t;
- 
- /**
-@@ -95,6 +102,9 @@ typedef struct IamfPresentation {
- 
-   float loudnesses[def_max_sub_mixes];
-   int num_loudnesses;
-+
-+  IAMF_ElementTapCallback element_tap_callback;
-+  void* element_tap_user_data;
- } iamf_presentation_t;
- 
- /**
-@@ -224,6 +234,18 @@ static animated_cartesian_t _create_step_animated_cartesian(float x, float y,
-   return animated_cartesian;
- }
- 
-+static void _iamf_tap_polar_to_cartesian(float azimuth_degrees,
-+                                         float elevation_degrees,
-+                                         float distance, float out[3]) {
-+  const float deg_to_rad = 3.14159265358979323846f / 180.0f;
-+  const float az = azimuth_degrees * deg_to_rad;
-+  const float el = elevation_degrees * deg_to_rad;
-+  const float ce = cosf(el);
-+  out[0] = distance * ce * sinf(az);
-+  out[1] = distance * sinf(el);
-+  out[2] = distance * ce * cosf(az);
-+}
-+
- // Helper function to free all element presentations in a hash_map_t
- static void iamf_presentation_priv_delete_all_elements(hash_map_t* elements) {
-   if (!elements || !hash_map_size(elements)) return;
-@@ -391,6 +413,10 @@ static iamf_presentation_element_t* iamf_presentation_priv_make_element(
-     object_based_audio_element_obu_t* obo =
-         def_object_based_audio_element_obu_ptr(aeo);
-     element->num_channels = obo->num_objects;
-+    element->num_objects =
-+        obo->num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
-+            ? IAMF_ELEMENT_TAP_MAX_OBJECTS
-+            : obo->num_objects;
- 
-     // Get position parameter ID from rendering_config for object-based elements
-     element->in.position_id = def_i32_id_none;  // Initialize to invalid value
-@@ -822,6 +848,15 @@ static int iamf_presentation_priv_update_element_mix_gain(
- 
-       mix_gain_parameter_subblock_t* subblock =
-           def_mix_gain_parameter_subblock_ptr(subblocks[i]);
-+      if (i == 0) {
-+        const float offset =
-+            element->enable_gain_offset ? element->gain_offset.offset : 0.0f;
-+        element->gain_db = subblock->gain_db.data.start + offset;
-+        element->gain_end_db = subblock->gain_db.data.end + offset;
-+        element->gain_animation = subblock->gain_db.animation_type;
-+        element->gain_duration =
-+            duration > 0.0f ? (uint32_t)(duration + 0.5f) : 0;
-+      }
-       iamf_renderer_update_element_animated_gain(
-           &self->renderer, element->element_id, element->mix_gain_id,
-           subblock->gain_db, duration);
-@@ -840,6 +875,12 @@ static int iamf_presentation_priv_update_element_mix_gain(
-           (mix_gain_parameter_base_t*)param_base;
-       animated_float32_t animated_gain =
-           _create_step_animated_gain(mix_gain_param->default_mix_gain_db);
-+      const float offset =
-+          element->enable_gain_offset ? element->gain_offset.offset : 0.0f;
-+      element->gain_db = mix_gain_param->default_mix_gain_db + offset;
-+      element->gain_end_db = element->gain_db;
-+      element->gain_animation = ck_iamf_animation_type_step;
-+      element->gain_duration = element->block->num_samples_per_channel;
- 
-       // Use the entire frame duration
-       iamf_renderer_update_element_animated_gain(
-@@ -942,6 +983,18 @@ static int iamf_presentation_priv_update_element_positions(
-         iamf_renderer_update_element_animated_polar_positions(
-             &self->renderer, element->element_id, position_param_id,
-             polars_subblock->polars, polars_subblock->num_polars, duration);
-+        if (j == 0) {
-+          element->num_objects =
-+              num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                  ? IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                  : num_objects;
-+          for (uint32_t k = 0; k < element->num_objects; ++k)
-+            _iamf_tap_polar_to_cartesian(
-+                polars_subblock->polars[k].azimuth.start,
-+                polars_subblock->polars[k].elevation.start,
-+                polars_subblock->polars[k].distance.start,
-+                element->object_position[k]);
-+        }
- 
-         durations += duration;
-       }
-@@ -962,6 +1015,14 @@ static int iamf_presentation_priv_update_element_positions(
-           &self->renderer, element->element_id, position_param_id,
-           animated_polar_positions, num_objects,
-           element->block->num_samples_per_channel);
-+      element->num_objects = num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                                 ? IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                                 : num_objects;
-+      for (uint32_t k = 0; k < element->num_objects; ++k)
-+        _iamf_tap_polar_to_cartesian(polars_param->default_polars[k].azimuth,
-+                                     polars_param->default_polars[k].elevation,
-+                                     polars_param->default_polars[k].distance,
-+                                     element->object_position[k]);
-     }
- 
-     if (element->block->second_padding) {
-@@ -1026,6 +1087,20 @@ static int iamf_presentation_priv_update_element_positions(
-             &self->renderer, element->element_id,
-             cartesians_subblock->cartesians,
-             cartesians_subblock->num_cartesians, duration);
-+        if (j == 0) {
-+          element->num_objects =
-+              num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                  ? IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                  : num_objects;
-+          for (uint32_t k = 0; k < element->num_objects; ++k) {
-+            element->object_position[k][0] =
-+                cartesians_subblock->cartesians[k].x.start;
-+            element->object_position[k][1] =
-+                cartesians_subblock->cartesians[k].z.start;
-+            element->object_position[k][2] =
-+                cartesians_subblock->cartesians[k].y.start;
-+          }
-+        }
- 
-         durations += duration;
-       }
-@@ -1047,6 +1122,17 @@ static int iamf_presentation_priv_update_element_positions(
-       iamf_renderer_update_element_animated_cartesian_positions(
-           &self->renderer, element->element_id, animated_cartesian_positions,
-           num_objects, element->block->num_samples_per_channel);
-+      element->num_objects = num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                                 ? IAMF_ELEMENT_TAP_MAX_OBJECTS
-+                                 : num_objects;
-+      for (uint32_t k = 0; k < element->num_objects; ++k) {
-+        element->object_position[k][0] =
-+            cartesians_param->default_cartesians[k].x;
-+        element->object_position[k][1] =
-+            cartesians_param->default_cartesians[k].z;
-+        element->object_position[k][2] =
-+            cartesians_param->default_cartesians[k].y;
-+      }
-     }
- 
-     if (element->block->second_padding) {
-@@ -1366,6 +1452,14 @@ void iamf_presentation_destroy(iamf_presentation_t* self) {
-   def_free(self);
- }
- 
-+void iamf_presentation_set_element_tap_callback(
-+    iamf_presentation_t* self, IAMF_ElementTapCallback callback,
-+    void* user_data) {
-+  if (!self) return;
-+  self->element_tap_callback = callback;
-+  self->element_tap_user_data = user_data;
-+}
-+
- int iamf_presentation_set_element_gain_offset(iamf_presentation_t* self,
-                                               uint32_t eid, float offset) {
-   if (!self) {
-@@ -1547,6 +1641,44 @@ int iamf_presentation_add_audio_block(iamf_presentation_t* self,
-   return ret;
- }
- 
-+static void iamf_presentation_priv_tap_element(
-+    iamf_presentation_t* self, iamf_presentation_element_t* element) {
-+  if (!self->element_tap_callback || !element || !element->block) return;
-+
-+  iamf_element_tap_info_t info;
-+  memset(&info, 0, sizeof(info));
-+  info.size = sizeof(info);
-+  info.version = 1;
-+  info.element_id = element->element_id;
-+  info.sub_mix_index = element->sub_mix_index;
-+  info.element_type = (IAMF_AudioElementType)element->scheme;
-+  info.channel_layout =
-+      element->scheme == ck_audio_element_type_channel_based
-+          ? (IAChannelLayoutType)element->in.layout
-+          : IA_CHANNEL_LAYOUT_NONE;
-+  info.num_channels = element->block->num_channels;
-+  info.num_samples_per_channel = element->block->num_samples_per_channel;
-+  info.sampling_rate = element->sampling_rate;
-+  info.planar = element->block->data;
-+  info.planar_stride = element->block->capacity_per_channel;
-+  info.num_objects = element->num_objects;
-+  for (uint32_t k = 0; k < info.num_objects; ++k) {
-+    info.object_position[k][0] = element->object_position[k][0];
-+    info.object_position[k][1] = element->object_position[k][1];
-+    info.object_position[k][2] = element->object_position[k][2];
-+  }
-+  info.gain_db = element->gain_db;
-+  info.gain_end_db = element->gain_end_db;
-+  info.gain_animation = element->gain_animation;
-+  info.gain_duration = element->gain_duration
-+                           ? element->gain_duration
-+                           : element->block->num_samples_per_channel;
-+  info.second_skip = element->block->second_skip;
-+  info.second_padding = element->block->second_padding;
-+
-+  self->element_tap_callback(self->element_tap_user_data, &info);
-+}
-+
- iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
-   fraction_t num_samples_frac;
-   uint32_t num_output_samples = 0;
-@@ -1607,6 +1739,8 @@ iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
- 
-     iamf_presentation_priv_update_element_positions(self, element);
- 
-+    iamf_presentation_priv_tap_element(self, element);
-+
-     ret = iamf_renderer_add_element_audio_data(&self->renderer, element->block);
-     if (ret != IAMF_OK) {
-       error("Failed to add audio data for element_id: %u", element->element_id);
-
 diff --git a/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c b/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c
+index 19a2f25..9ebaef1 100644
 --- a/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c
 +++ b/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c
 @@ -62,17 +62,28 @@ static FLAC__StreamDecoderReadStatus flac_stream_read(
@@ -457,4 +185,542 @@ diff --git a/code/src/iamf_dec/codec/flac/flac_multistream_decoder.c b/code/src/
  
    for (int i = 0; i < handle->stream_info.channels; ++i) {
      memcpy(out, (void *)buffer[i], fss);
-
+diff --git a/code/src/iamf_dec/iamf_decoder.c b/code/src/iamf_dec/iamf_decoder.c
+index 91c17c6..7eaba78 100644
+--- a/code/src/iamf_dec/iamf_decoder.c
++++ b/code/src/iamf_dec/iamf_decoder.c
+@@ -336,6 +336,8 @@ static int iamf_decoder_priv_enable_mix_presentation(
+   pst = iamf_presentation_create(mpo->mix_presentation_id, database,
+                                  self->reconstructor, ctx->layout);
+   if (!pst) return IAMF_ERR_ALLOC_FAIL;
++  iamf_presentation_set_element_tap_callback(
++      pst, self->element_tap_callback, self->element_tap_user_data);
+ 
+   debug("enable mix presentation id %u, %p", mpo->mix_presentation_id, mpo);
+ 
+@@ -1116,6 +1118,31 @@ int IAMF_decoder_get_audio_element_gain_offset(IAMF_DecoderHandle handle,
+   return IAMF_OK;
+ }
+ 
++int IAMF_decoder_set_element_tap_callback(IAMF_DecoderHandle handle,
++                                          IAMF_ElementTapCallback callback,
++                                          void *user_data) {
++  iamf_decoder_t *self = (iamf_decoder_t *)handle;
++  if (!self) return IAMF_ERR_BAD_ARG;
++
++  self->element_tap_callback = callback;
++  self->element_tap_user_data = user_data;
++
++  if (self->presentation)
++    iamf_presentation_set_element_tap_callback(self->presentation, callback,
++                                               user_data);
++  return IAMF_OK;
++}
++
++int IAMF_decoder_get_mix_loudness(IAMF_DecoderHandle handle,
++                                  uint32_t sub_mix_index,
++                                  iamf_mix_loudness_info_t *info) {
++  iamf_decoder_t *self = (iamf_decoder_t *)handle;
++  if (!self || !info) return IAMF_ERR_BAD_ARG;
++  if (!self->presentation) return IAMF_ERR_INVALID_STATE;
++  return iamf_presentation_get_mix_loudness(self->presentation, sub_mix_index,
++                                            info);
++}
++
+ int IAMF_decoder_set_head_rotation(IAMF_DecoderHandle handle, float w, float x,
+                                    float y, float z) {
+   iamf_decoder_t *self = (iamf_decoder_t *)handle;
+diff --git a/code/src/iamf_dec/iamf_decoder_private.h b/code/src/iamf_dec/iamf_decoder_private.h
+index 7e8b7ae..a57a8eb 100644
+--- a/code/src/iamf_dec/iamf_decoder_private.h
++++ b/code/src/iamf_dec/iamf_decoder_private.h
+@@ -22,6 +22,7 @@
+ 
+ #include <stdint.h>
+ 
++#include "IAMF_decoder.h"
+ #include "iamf_database.h"
+ #include "iamf_element_reconstructor.h"
+ #include "iamf_post_processor.h"
+@@ -78,6 +79,9 @@ struct IAMF_Decoder {
+   iamf_element_reconstructor_t *reconstructor;
+   iamf_presentation_t *presentation;
+   iamf_post_processor_t *post_processor;
++
++  IAMF_ElementTapCallback element_tap_callback;
++  void *element_tap_user_data;
+ };
+ 
+ typedef struct IAMF_Decoder iamf_decoder_t;
+diff --git a/code/src/iamf_dec/iamf_presentation.c b/code/src/iamf_dec/iamf_presentation.c
+index 5db351d..ff5aece 100644
+--- a/code/src/iamf_dec/iamf_presentation.c
++++ b/code/src/iamf_dec/iamf_presentation.c
+@@ -72,6 +72,13 @@ typedef struct IamfPresentationElement {
+                              // avoid conflicts
+ 
+   iamf_audio_block_t* block;
++
++  uint32_t num_objects;
++  float object_position[IAMF_ELEMENT_TAP_MAX_OBJECTS][3];
++  float gain_db;
++  float gain_end_db;
++  uint32_t gain_animation;
++  uint32_t gain_duration;
+ } iamf_presentation_element_t;
+ 
+ /**
+@@ -95,8 +102,29 @@ typedef struct IamfPresentation {
+ 
+   float loudnesses[def_max_sub_mixes];
+   int num_loudnesses;
++  // Declared loudness metadata for the layout the decoder matched, one entry
++  // per sub-mix. has_loudness stays 0 when the stream carries no entry, so a
++  // consumer can tell "not declared" from a real 0 LUFS reading.
++  float digital_peaks[def_max_sub_mixes];
++  float true_peaks[def_max_sub_mixes];
++  uint32_t loudness_ranges[def_max_sub_mixes];
++  uint8_t has_loudness[def_max_sub_mixes];
++  uint8_t has_true_peak[def_max_sub_mixes];
++
++  IAMF_ElementTapCallback element_tap_callback;
++  void* element_tap_user_data;
+ } iamf_presentation_t;
+ 
++/** Declared loudness of one sub-mix for the matched layout. */
++typedef struct SubMixLoudness {
++  float integrated_lkfs;
++  float digital_peak_dbfs;
++  float true_peak_dbfs;
++  uint32_t loudness_range;
++  int has_loudness;
++  int has_true_peak;
++} sub_mix_loudness_t;
++
+ /**
+  * @brief Check if a parameter ID conflicts with existing parameter IDs
+  *
+@@ -224,6 +252,18 @@ static animated_cartesian_t _create_step_animated_cartesian(float x, float y,
+   return animated_cartesian;
+ }
+ 
++static void _iamf_tap_polar_to_cartesian(float azimuth_degrees,
++                                         float elevation_degrees,
++                                         float distance, float out[3]) {
++  const float deg_to_rad = 3.14159265358979323846f / 180.0f;
++  const float az = azimuth_degrees * deg_to_rad;
++  const float el = elevation_degrees * deg_to_rad;
++  const float ce = cosf(el);
++  out[0] = distance * ce * sinf(az);
++  out[1] = distance * sinf(el);
++  out[2] = distance * ce * cosf(az);
++}
++
+ // Helper function to free all element presentations in a hash_map_t
+ static void iamf_presentation_priv_delete_all_elements(hash_map_t* elements) {
+   if (!elements || !hash_map_size(elements)) return;
+@@ -391,6 +431,10 @@ static iamf_presentation_element_t* iamf_presentation_priv_make_element(
+     object_based_audio_element_obu_t* obo =
+         def_object_based_audio_element_obu_ptr(aeo);
+     element->num_channels = obo->num_objects;
++    element->num_objects =
++        obo->num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
++            ? IAMF_ELEMENT_TAP_MAX_OBJECTS
++            : obo->num_objects;
+ 
+     // Get position parameter ID from rendering_config for object-based elements
+     element->in.position_id = def_i32_id_none;  // Initialize to invalid value
+@@ -822,6 +866,15 @@ static int iamf_presentation_priv_update_element_mix_gain(
+ 
+       mix_gain_parameter_subblock_t* subblock =
+           def_mix_gain_parameter_subblock_ptr(subblocks[i]);
++      if (i == 0) {
++        const float offset =
++            element->enable_gain_offset ? element->gain_offset.offset : 0.0f;
++        element->gain_db = subblock->gain_db.data.start + offset;
++        element->gain_end_db = subblock->gain_db.data.end + offset;
++        element->gain_animation = subblock->gain_db.animation_type;
++        element->gain_duration =
++            duration > 0.0f ? (uint32_t)(duration + 0.5f) : 0;
++      }
+       iamf_renderer_update_element_animated_gain(
+           &self->renderer, element->element_id, element->mix_gain_id,
+           subblock->gain_db, duration);
+@@ -840,6 +893,12 @@ static int iamf_presentation_priv_update_element_mix_gain(
+           (mix_gain_parameter_base_t*)param_base;
+       animated_float32_t animated_gain =
+           _create_step_animated_gain(mix_gain_param->default_mix_gain_db);
++      const float offset =
++          element->enable_gain_offset ? element->gain_offset.offset : 0.0f;
++      element->gain_db = mix_gain_param->default_mix_gain_db + offset;
++      element->gain_end_db = element->gain_db;
++      element->gain_animation = ck_iamf_animation_type_step;
++      element->gain_duration = element->block->num_samples_per_channel;
+ 
+       // Use the entire frame duration
+       iamf_renderer_update_element_animated_gain(
+@@ -942,6 +1001,18 @@ static int iamf_presentation_priv_update_element_positions(
+         iamf_renderer_update_element_animated_polar_positions(
+             &self->renderer, element->element_id, position_param_id,
+             polars_subblock->polars, polars_subblock->num_polars, duration);
++        if (j == 0) {
++          element->num_objects =
++              num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
++                  ? IAMF_ELEMENT_TAP_MAX_OBJECTS
++                  : num_objects;
++          for (uint32_t k = 0; k < element->num_objects; ++k)
++            _iamf_tap_polar_to_cartesian(
++                polars_subblock->polars[k].azimuth.start,
++                polars_subblock->polars[k].elevation.start,
++                polars_subblock->polars[k].distance.start,
++                element->object_position[k]);
++        }
+ 
+         durations += duration;
+       }
+@@ -962,6 +1033,14 @@ static int iamf_presentation_priv_update_element_positions(
+           &self->renderer, element->element_id, position_param_id,
+           animated_polar_positions, num_objects,
+           element->block->num_samples_per_channel);
++      element->num_objects = num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
++                                 ? IAMF_ELEMENT_TAP_MAX_OBJECTS
++                                 : num_objects;
++      for (uint32_t k = 0; k < element->num_objects; ++k)
++        _iamf_tap_polar_to_cartesian(polars_param->default_polars[k].azimuth,
++                                     polars_param->default_polars[k].elevation,
++                                     polars_param->default_polars[k].distance,
++                                     element->object_position[k]);
+     }
+ 
+     if (element->block->second_padding) {
+@@ -1026,6 +1105,20 @@ static int iamf_presentation_priv_update_element_positions(
+             &self->renderer, element->element_id,
+             cartesians_subblock->cartesians,
+             cartesians_subblock->num_cartesians, duration);
++        if (j == 0) {
++          element->num_objects =
++              num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
++                  ? IAMF_ELEMENT_TAP_MAX_OBJECTS
++                  : num_objects;
++          for (uint32_t k = 0; k < element->num_objects; ++k) {
++            element->object_position[k][0] =
++                cartesians_subblock->cartesians[k].x.start;
++            element->object_position[k][1] =
++                cartesians_subblock->cartesians[k].z.start;
++            element->object_position[k][2] =
++                cartesians_subblock->cartesians[k].y.start;
++          }
++        }
+ 
+         durations += duration;
+       }
+@@ -1047,6 +1140,17 @@ static int iamf_presentation_priv_update_element_positions(
+       iamf_renderer_update_element_animated_cartesian_positions(
+           &self->renderer, element->element_id, animated_cartesian_positions,
+           num_objects, element->block->num_samples_per_channel);
++      element->num_objects = num_objects > IAMF_ELEMENT_TAP_MAX_OBJECTS
++                                 ? IAMF_ELEMENT_TAP_MAX_OBJECTS
++                                 : num_objects;
++      for (uint32_t k = 0; k < element->num_objects; ++k) {
++        element->object_position[k][0] =
++            cartesians_param->default_cartesians[k].x;
++        element->object_position[k][1] =
++            cartesians_param->default_cartesians[k].z;
++        element->object_position[k][2] =
++            cartesians_param->default_cartesians[k].y;
++      }
+     }
+ 
+     if (element->block->second_padding) {
+@@ -1146,31 +1250,36 @@ static int iamf_presentation_priv_update_output_mix_gain(
+  * @brief Get best loudness for a specific sub_mix
+  *
+  * This function searches for the best loudness value in a specific sub_mix
+- * that matches the given audio layout.
++ * that matches the given audio layout, and copies every declared figure of the
++ * selected entry (integrated loudness, digital peak, true peak, range).
+  *
+  * @param obj Pointer to mix presentation OBU
+  * @param layout Target audio layout
+  * @param sub_mix_index Index of sub_mix to search
+- * @return Loudness value in dB (LKFS), or default loudness if not found
++ * @param out Receives the selected entry; zeroed and marked absent if none
++ * @return 1 when the sub-mix declared an entry, 0 otherwise
+  */
+-static float _sub_mix_get_best_loudness(iamf_mix_presentation_obu_t* obj,
+-                                        iamf_layout_t* layout,
+-                                        int sub_mix_index) {
++static int _sub_mix_get_best_loudness(iamf_mix_presentation_obu_t* obj,
++                                      iamf_layout_t* layout,
++                                      int sub_mix_index,
++                                      sub_mix_loudness_t* out) {
+   obu_sub_mix_t* sub;
+-  float loudness_lkfs = def_default_loudness_lkfs;
++  obu_loudness_info_t* best = 0;
+   iamf_layout_t highest_layout =
+       def_sound_system_layout_instance(SOUND_SYSTEM_NONE);
+ 
++  memset(out, 0, sizeof(*out));
++
+   sub = def_value_wrap_optional_ptr(array_at(obj->sub_mixes, sub_mix_index));
+   if (!sub) {
+     warning("Sub_mix at index %d is NULL", sub_mix_index);
+-    return loudness_lkfs;
++    return 0;
+   }
+ 
+   int n = array_size(sub->loudness_layouts);
+   if (n <= 0) {
+     debug("No loudness layouts in sub_mix %d", sub_mix_index);
+-    return loudness_lkfs;
++    return 0;
+   }
+ 
+   for (int i = 0; i < n; ++i) {
+@@ -1182,14 +1291,13 @@ static float _sub_mix_get_best_loudness(iamf_mix_presentation_obu_t* obj,
+       obu_loudness_info_t* li =
+           def_value_wrap_optional_ptr(array_at(sub->loudness, i));
+       if (li) {
+-        loudness_lkfs =
+-            iamf_gain_q78_to_db(def_lsb_16bits(li->integrated_loudness));
++        best = li;
+         info(
+             "selected loudness %f db from exact match layout in sub_mix[%d] "
+             "<- 0x%x",
+-            loudness_lkfs, sub_mix_index,
+-            def_lsb_16bits(li->integrated_loudness));
+-        return loudness_lkfs;
++            iamf_gain_q78_to_db(def_lsb_16bits(li->integrated_loudness)),
++            sub_mix_index, def_lsb_16bits(li->integrated_loudness));
++        break;
+       }
+     }
+ 
+@@ -1200,21 +1308,37 @@ static float _sub_mix_get_best_loudness(iamf_mix_presentation_obu_t* obj,
+           def_value_wrap_optional_ptr(array_at(sub->loudness, i));
+       if (li) {
+         highest_layout = *loudness_layout;
+-        loudness_lkfs =
+-            iamf_gain_q78_to_db(def_lsb_16bits(li->integrated_loudness));
++        best = li;
+         debug(
+             "selected loudness %f db from highest layout in sub_mix[%d] <- "
+             "0x%x",
+-            loudness_lkfs, sub_mix_index,
+-            def_lsb_16bits(li->integrated_loudness));
++            iamf_gain_q78_to_db(def_lsb_16bits(li->integrated_loudness)),
++            sub_mix_index, def_lsb_16bits(li->integrated_loudness));
+       }
+     }
+   }
+ 
+-  debug("selected loudness %f db from highest layout %s in sub_mix[%d]",
+-        loudness_lkfs, iamf_layout_string(highest_layout), sub_mix_index);
++  if (!best) {
++    debug("no loudness entry matched layout %s in sub_mix[%d]",
++          iamf_layout_string(highest_layout), sub_mix_index);
++    return 0;
++  }
+ 
+-  return loudness_lkfs;
++  out->has_loudness = 1;
++  out->integrated_lkfs =
++      iamf_gain_q78_to_db(def_lsb_16bits(best->integrated_loudness));
++  out->digital_peak_dbfs =
++      iamf_gain_q78_to_db(def_lsb_16bits(best->digital_peak));
++  out->loudness_range = best->loudness_range;
++  if (best->info_type & def_loudness_info_type_true_peak) {
++    out->has_true_peak = 1;
++    out->true_peak_dbfs =
++        iamf_gain_q78_to_db(def_lsb_16bits(best->true_peak));
++  }
++  debug("selected loudness %f db from highest layout %s in sub_mix[%d]",
++        out->integrated_lkfs, iamf_layout_string(highest_layout),
++        sub_mix_index);
++  return 1;
+ }
+ 
+ /**
+@@ -1230,10 +1354,10 @@ static float _sub_mix_get_best_loudness(iamf_mix_presentation_obu_t* obj,
+  * @return IAMF_OK on success, error code on failure
+  *
+  * @note This function:
+- *       • Iterates through all sub-mixes in the mix presentation
+- *       • Retrieves loudness for each sub-mix matching the given layout
+- *       • Stores loudness values in self->loudnesses[] array
+- *       • No need to re-fetch during iamf_presentation_set_loudness()
++ *       ï¿½ Iterates through all sub-mixes in the mix presentation
++ *       ï¿½ Retrieves loudness for each sub-mix matching the given layout
++ *       ï¿½ Stores loudness values in self->loudnesses[] array
++ *       ï¿½ No need to re-fetch during iamf_presentation_set_loudness()
+  */
+ static int iamf_presentation_priv_init_loudness(iamf_presentation_t* self,
+                                                 iamf_layout_t* layout) {
+@@ -1249,11 +1373,20 @@ static int iamf_presentation_priv_init_loudness(iamf_presentation_t* self,
+   }
+ 
+   int num_sub_mixes = array_size(mpo->sub_mixes);
++  if (num_sub_mixes > def_max_sub_mixes) num_sub_mixes = def_max_sub_mixes;
+ 
+   for (int sub_idx = 0; sub_idx < num_sub_mixes; ++sub_idx) {
+-    self->loudnesses[sub_idx] =
+-        _sub_mix_get_best_loudness(mpo, layout, sub_idx);
+-    debug("Sub_mix[%d] loudness: %f dB", sub_idx, self->loudnesses[sub_idx]);
++    sub_mix_loudness_t loudness;
++    const int declared = _sub_mix_get_best_loudness(mpo, layout, sub_idx, &loudness);
++    self->has_loudness[sub_idx] = (uint8_t)declared;
++    self->has_true_peak[sub_idx] = (uint8_t)loudness.has_true_peak;
++    self->loudnesses[sub_idx] = declared ? loudness.integrated_lkfs
++                                         : def_default_loudness_lkfs;
++    self->digital_peaks[sub_idx] = loudness.digital_peak_dbfs;
++    self->true_peaks[sub_idx] = loudness.true_peak_dbfs;
++    self->loudness_ranges[sub_idx] = loudness.loudness_range;
++    debug("Sub_mix[%d] loudness: %f dB (declared=%d)", sub_idx,
++          self->loudnesses[sub_idx], declared);
+   }
+ 
+   self->num_loudnesses = num_sub_mixes;
+@@ -1366,6 +1499,14 @@ void iamf_presentation_destroy(iamf_presentation_t* self) {
+   def_free(self);
+ }
+ 
++void iamf_presentation_set_element_tap_callback(
++    iamf_presentation_t* self, IAMF_ElementTapCallback callback,
++    void* user_data) {
++  if (!self) return;
++  self->element_tap_callback = callback;
++  self->element_tap_user_data = user_data;
++}
++
+ int iamf_presentation_set_element_gain_offset(iamf_presentation_t* self,
+                                               uint32_t eid, float offset) {
+   if (!self) {
+@@ -1512,6 +1653,27 @@ int iamf_presentation_get_sampling_rate(iamf_presentation_t* self) {
+   return self->out_sampling_rate;
+ }
+ 
++int iamf_presentation_get_mix_loudness(iamf_presentation_t* self,
++                                       uint32_t sub_mix_index,
++                                       iamf_mix_loudness_info_t* out) {
++  if (!self || !out) return IAMF_ERR_BAD_ARG;
++  if (out->size < sizeof(iamf_mix_loudness_info_t)) return IAMF_ERR_BAD_ARG;
++  if (sub_mix_index >= (uint32_t)self->num_loudnesses) return IAMF_ERR_BAD_ARG;
++
++  memset(out, 0, sizeof(*out));
++  out->size = sizeof(iamf_mix_loudness_info_t);
++  out->version = 1;
++  out->mix_presentation_id = self->id;
++  out->sub_mix_index = sub_mix_index;
++  out->has_loudness = self->has_loudness[sub_mix_index] ? 1u : 0u;
++  out->has_true_peak = self->has_true_peak[sub_mix_index] ? 1u : 0u;
++  out->integrated_loudness_lkfs = self->loudnesses[sub_mix_index];
++  out->digital_peak_dbfs = self->digital_peaks[sub_mix_index];
++  out->true_peak_dbfs = self->true_peaks[sub_mix_index];
++  out->loudness_range = self->loudness_ranges[sub_mix_index];
++  return IAMF_OK;
++}
++
+ int iamf_presentation_add_audio_block(iamf_presentation_t* self,
+                                       iamf_audio_block_t* audio_block) {
+   int ret = IAMF_OK;
+@@ -1547,6 +1709,44 @@ int iamf_presentation_add_audio_block(iamf_presentation_t* self,
+   return ret;
+ }
+ 
++static void iamf_presentation_priv_tap_element(
++    iamf_presentation_t* self, iamf_presentation_element_t* element) {
++  if (!self->element_tap_callback || !element || !element->block) return;
++
++  iamf_element_tap_info_t info;
++  memset(&info, 0, sizeof(info));
++  info.size = sizeof(info);
++  info.version = 1;
++  info.element_id = element->element_id;
++  info.sub_mix_index = element->sub_mix_index;
++  info.element_type = (IAMF_AudioElementType)element->scheme;
++  info.channel_layout =
++      element->scheme == ck_audio_element_type_channel_based
++          ? (IAChannelLayoutType)element->in.layout
++          : IA_CHANNEL_LAYOUT_NONE;
++  info.num_channels = element->block->num_channels;
++  info.num_samples_per_channel = element->block->num_samples_per_channel;
++  info.sampling_rate = element->sampling_rate;
++  info.planar = element->block->data;
++  info.planar_stride = element->block->capacity_per_channel;
++  info.num_objects = element->num_objects;
++  for (uint32_t k = 0; k < info.num_objects; ++k) {
++    info.object_position[k][0] = element->object_position[k][0];
++    info.object_position[k][1] = element->object_position[k][1];
++    info.object_position[k][2] = element->object_position[k][2];
++  }
++  info.gain_db = element->gain_db;
++  info.gain_end_db = element->gain_end_db;
++  info.gain_animation = element->gain_animation;
++  info.gain_duration = element->gain_duration
++                           ? element->gain_duration
++                           : element->block->num_samples_per_channel;
++  info.second_skip = element->block->second_skip;
++  info.second_padding = element->block->second_padding;
++
++  self->element_tap_callback(self->element_tap_user_data, &info);
++}
++
+ iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
+   fraction_t num_samples_frac;
+   uint32_t num_output_samples = 0;
+@@ -1607,6 +1807,8 @@ iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
+ 
+     iamf_presentation_priv_update_element_positions(self, element);
+ 
++    iamf_presentation_priv_tap_element(self, element);
++
+     ret = iamf_renderer_add_element_audio_data(&self->renderer, element->block);
+     if (ret != IAMF_OK) {
+       error("Failed to add audio data for element_id: %u", element->element_id);
+diff --git a/code/src/iamf_dec/iamf_presentation.h b/code/src/iamf_dec/iamf_presentation.h
+index 8b161f9..7b88bc4 100644
+--- a/code/src/iamf_dec/iamf_presentation.h
++++ b/code/src/iamf_dec/iamf_presentation.h
+@@ -20,6 +20,7 @@
+ #ifndef __IAMF_PRESENTATION_H__
+ #define __IAMF_PRESENTATION_H__
+ 
++#include "IAMF_decoder.h"
+ #include "IAMF_defines.h"
+ #include "chashmap.h"
+ #include "iamf_audio_block.h"
+@@ -43,6 +44,17 @@ int iamf_presentation_set_element_gain_offset(iamf_presentation_t* self,
+ int iamf_presentation_get_element_gain_offset(iamf_presentation_t* self,
+                                               uint32_t eid, float* offset);
+ 
++/**
++ * @brief Install the per-element PCM tap callback for this presentation.
++ *
++ * @param     [in] self : Pointer to the presentation instance.
++ * @param     [in] callback : Callback, or NULL to clear.
++ * @param     [in] user_data : Opaque pointer passed to the callback.
++ */
++void iamf_presentation_set_element_tap_callback(
++    iamf_presentation_t* self, IAMF_ElementTapCallback callback,
++    void* user_data);
++
+ /**
+  * @brief Set loudness normalization parameters.
+  *
+@@ -62,6 +74,16 @@ int iamf_presentation_set_loudness(iamf_presentation_t* self,
+ uint32_t iamf_presentation_get_id(iamf_presentation_t* self);
+ int iamf_presentation_get_sampling_rate(iamf_presentation_t* self);
+ 
++/**
++ * @brief Read the declared loudness metadata of one sub-mix.
++ *
++ * `out->size` must be set to sizeof(iamf_mix_loudness_info_t) before the call.
++ * Returns IAMF_OK and fills the payload for a valid sub-mix index.
++ */
++int iamf_presentation_get_mix_loudness(iamf_presentation_t* self,
++                                       uint32_t sub_mix_index,
++                                       iamf_mix_loudness_info_t* out);
++
+ int iamf_presentation_add_audio_block(iamf_presentation_t* self,
+                                       iamf_audio_block_t* audio_block);
+ 

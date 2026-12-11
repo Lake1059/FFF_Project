@@ -115,7 +115,33 @@ struct FFF3FPSpatialElementInfo {
     float maxGainDb;
 };
 
+// IAMF presentation facts a host needs in order to label a professional
+// monitor honestly: what the bitstream declares about loudness, and what trim
+// the kernel would apply for the selected normalisation target.
+//
+// `declaredLoudness` is 0 when the stream's Mix Presentation carries no
+// LoudnessInfo entry for the matched layout. In that case the numeric fields
+// are zero and a UI must say "not declared" -- 0 LUFS would be a fabricated
+// measurement, not metadata. Nothing here is an EBU R128 measurement.
+struct FFF3FPSpatialIamfInfo {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t active;              // 1 while an IAMF track is open
+    std::uint32_t mixPresentationId;
+    std::uint32_t subMixIndex;
+    std::uint32_t contentChannels;
+    std::uint32_t declaredLoudness;     // 1 when LoudnessInfo exists
+    std::uint32_t hasTruePeak;          // 1 when the entry carries true peak
+    float integratedLkfs;
+    float digitalPeakDbfs;
+    float truePeakDbfs;
+    std::uint32_t loudnessRange;        // LU, as declared
+    float normalizationTargetLkfs;      // 0 = off
+    float normalizationGainDb;          // trim the engine applies now
+};
+
 // The host marshals this scene by hand; keep its layout pinned so a field
 // addition cannot silently desynchronize the managed copy.
 static_assert(sizeof(FFF3FPSpatialSource) == 60, "spatial source ABI size changed");
 static_assert(sizeof(FFF3FPSpatialScene) == 3872, "spatial scene ABI size changed");
+static_assert(sizeof(FFF3FPSpatialIamfInfo) == 56, "spatial IAMF info ABI size changed");

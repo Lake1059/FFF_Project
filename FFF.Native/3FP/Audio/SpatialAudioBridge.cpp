@@ -543,4 +543,8 @@ void SpatialAudioBridge::SetElementGain(const std::uint32_t id, const float gain
     impl_->engine.SetElementGain(id, gainDb);
 }
 
+void SpatialAudioBridge::SetNormalizationGainDb(const float gainDb) noexcept {
+    impl_->engine.SetNormalizationGainDb(gainDb);
+}
+
 } // namespace FFFPlayer::Spatial

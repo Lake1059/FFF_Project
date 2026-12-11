@@ -138,6 +138,23 @@ Friend NotInheritable Class 声航渲染电平
     End Function
 End Class
 
+''' <summary>IAMF 流声明的事实。已声明响度 = False 时数值无效，界面必须写“未声明”，
+''' 不能把 0 LUFS 当成测量值显示。</summary>
+Friend NotInheritable Class 声航Iamf信息
+    Public 可用 As Boolean
+    Public 激活 As Boolean
+    Public 呈现Id As UInteger
+    Public 内容声道数 As UInteger
+    Public 已声明响度 As Boolean
+    Public 有真峰值 As Boolean
+    Public 综合响度Lkfs As Single
+    Public 数字峰值Dbfs As Single
+    Public 真峰值Dbtp As Single
+    Public 响度范围Lu As UInteger
+    Public 归一化目标Lkfs As Single
+    Public 归一化增量Db As Single
+End Class
+
 ''' <summary>窗口拿到的渲染回调集合；测试可注入假的实现，不依赖原生会话。</summary>
 Friend NotInheritable Class 声航渲染接口
     Public 读取配置 As Func(Of 声航渲染配置)
@@ -145,6 +162,8 @@ Friend NotInheritable Class 声航渲染接口
     Public 读取能力 As Func(Of 声航渲染能力)
     Public 读取电平 As Func(Of 声航渲染电平)
     Public 重置电平 As Func(Of Boolean)
+    Public 读取Iamf As Func(Of 声航Iamf信息)
+    Public 设置Iamf归一化 As Func(Of Single, Boolean)
 End Class
 
 ''' <summary>把 FFF3FP_Get/SetSpatialRenderConfig、Capabilities 与 Meter 包成托管模型。
@@ -153,6 +172,7 @@ Friend NotInheritable Class 声航渲染读取器
     Private Const 配置字节数 As Integer = 80
     Private Const 能力字节数 As Integer = 80
     Private Const 电平字节数 As Integer = 132
+    Private Const Iamf字节数 As Integer = 56
     Private Const 渲染接口版本 As UInteger = 2UI
 
     Private ReadOnly 句柄提供器 As Func(Of 播放器原生句柄)
@@ -171,6 +191,12 @@ Friend NotInheritable Class 声航渲染读取器
     Friend ReadOnly Property 电平可用 As Boolean
         Get
             Return 播放器原生接口.支持空间渲染电平
+        End Get
+    End Property
+
+    Friend ReadOnly Property Iamf可用 As Boolean
+        Get
+            Return 播放器原生接口.支持空间Iamf信息
         End Get
     End Property
 
@@ -365,6 +391,67 @@ Friend NotInheritable Class 声航渲染读取器
             句柄.DangerousAddRef(已加引用)
             Return 播放器原生接口.重置空间渲染电平(
                 句柄.DangerousGetHandle()) = 原生播放器结果.成功
+        Catch ex As ObjectDisposedException
+            Return False
+        Catch ex As Exception
+            Return False
+        Finally
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    ''' <summary>没有 IAMF 音轨或旧内核时返回 Nothing；激活但流未声明响度时
+    ''' 返回 已声明响度 = False，由界面决定怎么标注。</summary>
+    Friend Function 读取Iamf() As 声航Iamf信息
+        If Not Iamf可用 Then Return Nothing
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return Nothing
+
+        Dim 已加引用 As Boolean = False
+        Dim 缓冲区 As IntPtr = IntPtr.Zero
+        Try
+            句柄.DangerousAddRef(已加引用)
+            缓冲区 = Marshal.AllocHGlobal(Iamf字节数)
+            Marshal.WriteInt32(缓冲区, 0, Iamf字节数)
+            Marshal.WriteInt32(缓冲区, 4, CInt(渲染接口版本))
+            If 播放器原生接口.读取空间Iamf信息(句柄.DangerousGetHandle(), 缓冲区) <> 原生播放器结果.成功 Then
+                Return Nothing
+            End If
+            If Marshal.ReadInt32(缓冲区, 0) < Iamf字节数 Then Return Nothing
+            Dim 原生 = Marshal.PtrToStructure(Of 原生空间Iamf信息)(缓冲区)
+            Return New 声航Iamf信息 With {
+                .可用 = True,
+                .激活 = 原生.激活 <> 0UI,
+                .呈现Id = 原生.呈现Id,
+                .内容声道数 = 原生.内容声道数,
+                .已声明响度 = 原生.已声明响度 <> 0UI,
+                .有真峰值 = 原生.有真峰值 <> 0UI,
+                .综合响度Lkfs = 原生.综合响度Lkfs,
+                .数字峰值Dbfs = 原生.数字峰值Dbfs,
+                .真峰值Dbtp = 原生.真峰值Dbtp,
+                .响度范围Lu = 原生.响度范围Lu,
+                .归一化目标Lkfs = 原生.归一化目标Lkfs,
+                .归一化增量Db = 原生.归一化增量Db
+            }
+        Catch ex As ObjectDisposedException
+            Return Nothing
+        Catch ex As Exception
+            Return Nothing
+        Finally
+            If 缓冲区 <> IntPtr.Zero Then Marshal.FreeHGlobal(缓冲区)
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    Friend Function 设置Iamf归一化(目标Lkfs As Single) As Boolean
+        If Not Iamf可用 Then Return False
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return False
+        Dim 已加引用 As Boolean = False
+        Try
+            句柄.DangerousAddRef(已加引用)
+            Return 播放器原生接口.设置空间Iamf归一化(
+                句柄.DangerousGetHandle(), 目标Lkfs) = 原生播放器结果.成功
         Catch ex As ObjectDisposedException
             Return False
         Catch ex As Exception

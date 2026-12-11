@@ -295,6 +295,25 @@ void IamfAudioDecoder::CaptureElementInfo(const void* streamInfo) noexcept {
 #endif
 }
 
+void IamfAudioDecoder::CaptureLoudness() noexcept {
+    loudness_ = {};
+#if FFF_WITH_LIBIAMF
+    if (handle_ == nullptr) return;
+    iamf_mix_loudness_info_t info{};
+    info.size = sizeof(info);
+    if (IAMF_decoder_get_mix_loudness(static_cast<IAMF_DecoderHandle>(handle_), 0,
+            &info) != IAMF_OK) return;
+    loudness_.declared = info.has_loudness != 0;
+    loudness_.hasTruePeak = info.has_true_peak != 0;
+    loudness_.mixPresentationId = info.mix_presentation_id;
+    loudness_.subMixIndex = info.sub_mix_index;
+    loudness_.integratedLkfs = info.integrated_loudness_lkfs;
+    loudness_.digitalPeakDbfs = info.digital_peak_dbfs;
+    loudness_.truePeakDbfs = info.true_peak_dbfs;
+    loudness_.loudnessRange = info.loudness_range;
+#endif
+}
+
 bool IamfAudioDecoder::GetElementInfo(const std::uint32_t index, IamfElementInfo& out) const noexcept {
     if (index >= elements_.size()) return false;
     out = elements_[index];
@@ -483,6 +502,7 @@ void IamfAudioDecoder::Close() noexcept {
     endOfStream_ = false;
     configured_ = false;
     elements_.clear();
+    loudness_ = {};
     tapElements_.clear();
     tapFrames_ = 0;
     tapSampleRate_ = 0;
@@ -581,6 +601,7 @@ bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
         contentChannels_ = ContentChannelsFromElements(info->iamf_stream_info.audio_elements,
             info->iamf_stream_info.audio_element_count);
         CaptureElementInfo(info);
+        CaptureLoudness();
         if (channels_ <= 0 || sampleRate_ <= 0 || maxFrame == 0) {
             error = "libiamf reported an unusable output geometry.";
             Close();
@@ -866,6 +887,7 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
                     contentChannels_ = ContentChannelsFromElements(cfgInfo->iamf_stream_info.audio_elements,
                         cfgInfo->iamf_stream_info.audio_element_count);
                     CaptureElementInfo(cfgInfo);
+                    CaptureLoudness();
                 }
                 if (pcm_.empty()) {
                     error = "libiamf reported an unusable output geometry.";

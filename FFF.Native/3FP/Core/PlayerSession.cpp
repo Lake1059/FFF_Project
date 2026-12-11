@@ -3960,6 +3960,31 @@ FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexce
     return FFFResult::Success;
 }
 
+FFFResult PlayerSession::GetSpatialIamfInfo(FFF3FPSpatialIamfInfo* const info) noexcept {
+    if (info == nullptr) return FFFResult::InvalidArgument;
+    if (info->size != 0 && info->size < sizeof(*info)) return FFFResult::InvalidArgument;
+    std::lock_guard lock(spatialIamfMutex_);
+    auto out = spatialIamfInfo_;
+    out.size = sizeof(out);
+    out.version = 1;
+    out.normalizationTargetLkfs = spatialIamfNormalizationTarget_;
+    *info = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::SetSpatialIamfNormalization(const float targetLkfs) noexcept {
+    if (!std::isfinite(targetLkfs) || targetLkfs > 0.0f || targetLkfs < -40.0f)
+        return FFFResult::InvalidArgument;
+    {
+        std::lock_guard lock(spatialIamfMutex_);
+        spatialIamfNormalizationTarget_ = targetLkfs;
+    }
+    // Recompute on the worker; if the session is idle the preference is kept
+    // and applied the next time an IAMF track configures its presentation.
+    (void)Enqueue([this] { UpdateSpatialIamfInfo(); });
+    return FFFResult::Success;
+}
+
 namespace {
 
 bool SpatialRenderValuesFinite(const std::initializer_list<float> values) noexcept {
@@ -4944,8 +4969,17 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
         }
     }
     const auto config = spatialAudioBridge_->Config();
-    if (config.sampleRate == sampleRate && config.outputChannels == channels)
+    if (config.sampleRate == sampleRate && config.outputChannels == channels) {
+        // A bridge that already matches may have been built before the IAMF
+        // loudness was known; keep its normalisation trim in sync.
+        float gainDb = 0.0f;
+        {
+            std::lock_guard lock(spatialIamfMutex_);
+            gainDb = spatialIamfInfo_.normalizationGainDb;
+        }
+        spatialAudioBridge_->SetNormalizationGainDb(gainDb);
         return true;
+    }
     if (!spatialAudioBridge_->Configure(sampleRate, channels, error)) return false;
     // The host may have tuned bass/limiter/HRTF before an endpoint existed; the
     // first spatial frame must already use those values instead of the defaults.
@@ -4955,6 +4989,14 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
         tuning = spatialRenderTuning_;
     }
     if (!spatialAudioBridge_->ApplyTuning(tuning, error)) return false;
+    {
+        float gainDb = 0.0f;
+        {
+            std::lock_guard lock(spatialIamfMutex_);
+            gainDb = spatialIamfInfo_.normalizationGainDb;
+        }
+        spatialAudioBridge_->SetNormalizationGainDb(gainDb);
+    }
     const auto applied = spatialAudioBridge_->Config();
     {
         std::lock_guard lock(spatialRenderMutex_);
@@ -9926,7 +9968,12 @@ static bool IsIamfFormat(const AVFormatContext* format) noexcept {
 }
 
 bool PlayerSession::TryOpenIamfAudioDecoder() noexcept {
-    if (!IsIamfFormat(format_)) return false;
+    if (!IsIamfFormat(format_)) {
+        // A non-IAMF track must not inherit the previous track's IAMF facts or
+        // normalisation trim.
+        ClearSpatialIamfInfo();
+        return false;
+    }
     if (audioStream_ < 0 || audioStream_ >= static_cast<std::int32_t>(format_->nb_streams))
         return false;
     if (!IamfAudioDecoder::Available()) return false;
@@ -9959,7 +10006,63 @@ bool PlayerSession::TryOpenIamfAudioDecoder() noexcept {
     snapshot_.iamfContentChannels = static_cast<std::uint32_t>(
         std::max(0, iamfDecoder_->ContentChannels()));
     snapshot_.iamfSoundSystem = iamfDecoder_->SoundSystem();
+    UpdateSpatialIamfInfo();
     return true;
+}
+
+void PlayerSession::UpdateSpatialIamfInfo() noexcept {
+    FFF3FPSpatialIamfInfo info{};
+    info.size = sizeof(info);
+    info.version = 1;
+    float target = 0.0f;
+    {
+        std::lock_guard lock(spatialIamfMutex_);
+        target = spatialIamfNormalizationTarget_;
+    }
+    float gainDb = 0.0f;
+    if (iamfDecoder_ != nullptr) {
+        const auto& loudness = iamfDecoder_->Loudness();
+        info.active = 1;
+        info.mixPresentationId = loudness.mixPresentationId;
+        info.subMixIndex = loudness.subMixIndex;
+        info.contentChannels = static_cast<std::uint32_t>(
+            std::max(0, iamfDecoder_->ContentChannels()));
+        info.declaredLoudness = loudness.declared ? 1u : 0u;
+        info.hasTruePeak = loudness.hasTruePeak ? 1u : 0u;
+        info.integratedLkfs = loudness.integratedLkfs;
+        info.digitalPeakDbfs = loudness.digitalPeakDbfs;
+        info.truePeakDbfs = loudness.truePeakDbfs;
+        info.loudnessRange = loudness.loudnessRange;
+        // Only declared metadata can drive normalisation, and only when it is
+        // physically plausible. Some authored test streams carry a placeholder
+        // 0/1 LKFS entry; trimming the mix by that would be worse than leaving
+        // it alone, so those are reported as declared but not applied.
+        const bool plausible = loudness.declared &&
+            loudness.integratedLkfs <= 0.5f && loudness.integratedLkfs >= -70.0f;
+        if (plausible && target != 0.0f) {
+            gainDb = std::clamp(target - loudness.integratedLkfs, -60.0f, 24.0f);
+        }
+    }
+    info.normalizationTargetLkfs = target;
+    info.normalizationGainDb = gainDb;
+    {
+        std::lock_guard lock(spatialIamfMutex_);
+        spatialIamfInfo_ = info;
+    }
+    if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->SetNormalizationGainDb(gainDb);
+}
+
+void PlayerSession::ClearSpatialIamfInfo() noexcept {
+    float target = 0.0f;
+    {
+        std::lock_guard lock(spatialIamfMutex_);
+        target = spatialIamfNormalizationTarget_;
+        spatialIamfInfo_ = {};
+        spatialIamfInfo_.size = sizeof(spatialIamfInfo_);
+        spatialIamfInfo_.version = 1;
+        spatialIamfInfo_.normalizationTargetLkfs = target;
+    }
+    if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->SetNormalizationGainDb(0.0f);
 }
 
 // Pulls decoded IAMF frames into the renderer until the audio buffer is satisfied.
@@ -10005,6 +10108,9 @@ void PlayerSession::PumpIamfAudio() noexcept {
         return;
     }
     iamfDecoder_->SetSpatialFrameSink(nullptr);
+    // Presentation loudness only exists after the first configure inside the
+    // pump, so refresh it here -- the open path could only see zeros.
+    UpdateSpatialIamfInfo();
     // One spatial frame is emitted per decoded frame. Only replace the final
     // libiamf PCM when every frame rendered: a partial replacement would make
     // the element path and the legacy path interleave and double-render.
@@ -10109,6 +10215,7 @@ void PlayerSession::ReleaseIamfDecoder() noexcept {
         std::lock_guard lock(spatialElementMutex_);
         spatialElementsCache_.clear();
     }
+    ClearSpatialIamfInfo();
 }
 
 void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {

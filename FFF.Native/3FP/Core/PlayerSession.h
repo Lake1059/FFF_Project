@@ -138,6 +138,11 @@ public:
     /// renders anything: IAMF answers from the kernel element cache, a licensed
     /// track answers from the module's own get_scene_info snapshot.
     FFFResult GetSpatialScene(FFF3FPSpatialScene* scene) noexcept;
+    /// IAMF presentation facts (declared loudness + normalisation trim).
+    FFFResult GetSpatialIamfInfo(FFF3FPSpatialIamfInfo* info) noexcept;
+    /// Metadata-based loudness normalisation target; 0 disables it. A
+    /// session-level preference, remembered across tracks and Close/Open.
+    FFFResult SetSpatialIamfNormalization(float targetLkfs) noexcept;
     /// Kernel-native render tuning (bass management / limiter / parametric
     /// HRTF). Session-level preference: it survives Close/Open and is applied
     /// to the next audio endpoint before the first spatial frame.
@@ -871,6 +876,11 @@ private:
     bool licensedSceneValid_ = false;
     mutable std::mutex spatialElementMutex_;
     std::vector<IamfElementInfo> spatialElementsCache_;
+    // IAMF presentation facts for the host. Guarded because the worker
+    // recomputes it after configure/pump while the UI thread polls it.
+    mutable std::mutex spatialIamfMutex_;
+    FFF3FPSpatialIamfInfo spatialIamfInfo_{};
+    float spatialIamfNormalizationTarget_ = 0.0f;
     // Host-tunable post-stage parameters. This is the desired state, not a
     // mirror of the bridge: EnsureSpatialAudioBridge applies it before the first
     // rendered frame, and SetSpatialRenderConfig applies it live when a bridge
@@ -906,6 +916,12 @@ private:
     FFFResult DecodeIamfPacket(AVPacket* packet) noexcept;
     /// Pulls decoded IAMF frames from the streaming decoder into the renderer.
     void PumpIamfAudio() noexcept;
+    /// Refreshes the IAMF presentation facts and the normalisation trim from
+    /// the decoder's declared loudness. Worker thread only.
+    void UpdateSpatialIamfInfo() noexcept;
+    /// Clears the IAMF facts when the decoder goes away; keeps the user's
+    /// normalisation target so it applies to the next IAMF track.
+    void ClearSpatialIamfInfo() noexcept;
     /// Abandons the IAMF decoder and re-opens the track through FFmpeg.
     void FallBackFromIamf(const std::string& reason) noexcept;
     void ReleaseIamfDecoder() noexcept;

@@ -44,6 +44,8 @@ public:
     SpatialMeter Meters() const;
     void ResetMeters() noexcept;
     void SetElementGain(std::uint32_t id, float gainDb) noexcept;
+    // Loudness-normalisation trim applied inside the engine (see SpatialEngine).
+    void SetNormalizationGainDb(float gainDb) noexcept;
 
 private:
     struct Impl;

@@ -741,6 +741,24 @@ Friend Module 播放器原生接口
         Public 声道峰值 As Single()
     End Structure
 
+    ''' <summary>IAMF 流声明的事实：Mix Presentation 响度元数据与当前归一化增量。</summary>
+    Friend Structure 原生空间Iamf信息
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 激活 As UInteger
+        Public 呈现Id As UInteger
+        Public 子混音索引 As UInteger
+        Public 内容声道数 As UInteger
+        Public 已声明响度 As UInteger
+        Public 有真峰值 As UInteger
+        Public 综合响度Lkfs As Single
+        Public 数字峰值Dbfs As Single
+        Public 真峰值Dbtp As Single
+        Public 响度范围Lu As UInteger
+        Public 归一化目标Lkfs As Single
+        Public 归一化增量Db As Single
+    End Structure
+
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 取空间渲染配置原型(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
 
@@ -771,6 +789,18 @@ Friend Module 播放器原生接口
     Private ReadOnly 重置空间渲染电平函数 As 重置空间渲染电平原型 =
         解析可选导出(Of 重置空间渲染电平原型)("FFF3FP_ResetSpatialRenderMeter")
 
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间Iamf信息原型(播放器 As IntPtr, 信息 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间Iamf信息函数 As 取空间Iamf信息原型 =
+        解析可选导出(Of 取空间Iamf信息原型)("FFF3FP_GetSpatialIamfInfo")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设空间Iamf归一化原型(播放器 As IntPtr, 目标Lkfs As Single) As 原生播放器结果
+
+    Private ReadOnly 设空间Iamf归一化函数 As 设空间Iamf归一化原型 =
+        解析可选导出(Of 设空间Iamf归一化原型)("FFF3FP_SetSpatialIamfNormalization")
+
     Friend ReadOnly Property 支持空间渲染配置 As Boolean
         Get
             Return 取空间渲染配置函数 IsNot Nothing AndAlso 设空间渲染配置函数 IsNot Nothing
@@ -782,6 +812,24 @@ Friend Module 播放器原生接口
             Return 取空间渲染电平函数 IsNot Nothing AndAlso 重置空间渲染电平函数 IsNot Nothing
         End Get
     End Property
+
+    Friend ReadOnly Property 支持空间Iamf信息 As Boolean
+        Get
+            Return 取空间Iamf信息函数 IsNot Nothing AndAlso 设空间Iamf归一化函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend Function 读取空间Iamf信息(播放器 As IntPtr, 信息 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间Iamf信息函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 信息)
+    End Function
+
+    Friend Function 设置空间Iamf归一化(播放器 As IntPtr, 目标Lkfs As Single) As 原生播放器结果
+        Dim 函数 = 设空间Iamf归一化函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 目标Lkfs)
+    End Function
 
     Friend Function 读取空间渲染配置(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
         Dim 函数 = 取空间渲染配置函数

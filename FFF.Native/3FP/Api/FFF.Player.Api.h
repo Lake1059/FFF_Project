@@ -1111,6 +1111,17 @@ FFF3FP_API FFFResult FFF3FP_GetSpatialElementInfo(FFF3FPHandle player,
     std::uint32_t index, FFF3FPSpatialElementInfo* info) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetSpatialElementGain(FFF3FPHandle player,
     std::uint32_t elementId, float gainDb) noexcept;
+// IAMF presentation facts: declared loudness metadata plus the trim that the
+// selected normalisation target produces. `info->size` must be zero or at
+// least sizeof(FFF3FPSpatialIamfInfo). Additive export.
+FFF3FP_API FFFResult FFF3FP_GetSpatialIamfInfo(FFF3FPHandle player,
+    FFF3FPSpatialIamfInfo* info) noexcept;
+// Selects metadata-based loudness normalisation. targetLkfs = 0 disables it;
+// negative values are the target integrated loudness (-23 EBU R128, -24
+// ATSC A/85, -16 streaming). Only a stream that declares LoudnessInfo can be
+// normalised; otherwise the request is remembered but no gain is applied.
+FFF3FP_API FFFResult FFF3FP_SetSpatialIamfNormalization(FFF3FPHandle player,
+    float targetLkfs) noexcept;
 // Read-only scene feed for a host's spatial UI. Fills `scene` from the IAMF
 // element table or from a licensed module's get_scene_info snapshot; it never
 // asks the kernel to place or render licensed content. `scene->size` must be

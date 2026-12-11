@@ -32,7 +32,9 @@ Friend NotInheritable Class 播放器声航控制器
                 New 声航渲染接口 With {
                     .读取配置 = Function() 渲染读取器.读取配置(),
                     .写入配置 = Function(配置) 渲染读取器.写入配置(配置),
-                    .读取能力 = Function() 渲染读取器.读取能力()
+                    .读取能力 = Function() 渲染读取器.读取能力(),
+                    .读取Iamf = Function() 渲染读取器.读取Iamf(),
+                    .设置Iamf归一化 = Function(目标) 渲染读取器.设置Iamf归一化(目标)
                 })
             AddHandler 窗口.FormClosed, Sub() 窗口 = Nothing
         End If

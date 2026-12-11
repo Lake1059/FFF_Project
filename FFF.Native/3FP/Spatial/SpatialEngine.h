@@ -2,6 +2,7 @@
 
 #include "3FP/Spatial/SpatialTypes.h"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,6 +30,12 @@ public:
     void ResetMeters() noexcept;
     void SetElementGain(std::uint32_t id, float gainDb) noexcept;
     void ClearElementGains() noexcept;
+    // Loudness-normalisation trim derived from IAMF's declared loudness
+    // metadata. Applied with the master gain, before mono/limiter/metering, so
+    // the limiter and the meters see what actually leaves the engine. Zero when
+    // normalisation is off or the stream declared no loudness.
+    void SetNormalizationGainDb(float gainDb) noexcept;
+    float NormalizationGainDb() const noexcept { return normalizationGainDb_.load(); }
 
 private:
     LayoutId RenderLayout() const noexcept;
@@ -56,6 +63,7 @@ private:
     SpatialRenderBuffer bus_;
     std::vector<float> bassLowState_;
     float limiterEnvelope_ = 0.0f;
+    std::atomic<float> normalizationGainDb_{0.0f};
     mutable std::mutex gainMutex_;
     std::unordered_map<std::uint32_t, float> gainOverrides_;
     struct BinauralState;

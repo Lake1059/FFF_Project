@@ -564,6 +564,16 @@ FFFResult FFF3FP_GetSpatialScene(const FFF3FPHandle player,
     return player ? static_cast<PlayerSession*>(player)->GetSpatialScene(scene)
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetSpatialIamfInfo(const FFF3FPHandle player,
+    FFF3FPSpatialIamfInfo* const info) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialIamfInfo(info)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialIamfNormalization(const FFF3FPHandle player,
+    const float targetLkfs) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialIamfNormalization(targetLkfs)
+                  : FFFResult::InvalidArgument;
+}
 // Kernel-native render tuning. Additive; PlayerApiVersion is unchanged and an
 // older host simply never resolves these entry points.
 FFFResult FFF3FP_GetSpatialRenderConfig(const FFF3FPHandle player,

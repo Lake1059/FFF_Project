@@ -51,6 +51,7 @@ Friend NotInheritable Class Form声航
         构建界面()
         AddHandler 渲染页控件.配置提交, AddressOf 提交渲染配置
         AddHandler 渲染页控件.电平重置请求, AddressOf 重置渲染电平
+        AddHandler 渲染页控件.Iamf归一化请求, AddressOf 提交Iamf归一化
         刷新计时器.Interval = 300
         AddHandler 刷新计时器.Tick, Sub() 刷新场景()
         AddHandler Shown, Sub()
@@ -225,6 +226,16 @@ Friend NotInheritable Class Form声航
         Dim 电平 As 声航渲染电平 = Nothing
         If 渲染.读取电平 IsNot Nothing Then 电平 = 渲染.读取电平()
         渲染页控件.同步电平(电平)
+        Dim Iamf As 声航Iamf信息 = Nothing
+        If 渲染.读取Iamf IsNot Nothing Then Iamf = 渲染.读取Iamf()
+        渲染页控件.同步Iamf(Iamf)
+    End Sub
+
+    Private Sub 提交Iamf归一化(目标Lkfs As Single)
+        If 渲染 Is Nothing OrElse 渲染.设置Iamf归一化 Is Nothing Then Return
+        If Not 渲染.设置Iamf归一化(目标Lkfs) Then
+            状态标签.Text = "IAMF 归一化写入失败：当前会话拒绝或内核不支持。"
+        End If
     End Sub
 
     Private Sub 提交渲染配置(配置 As 声航渲染配置)
