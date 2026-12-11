@@ -168,6 +168,11 @@ bool SpatialAudioBridge::ApplyTuning(const SpatialRenderConfig& tuning,
     // Endpoint geometry stays as the session derived it; only the post-stage
     // fields the host owns are replaced.
     config.masterGainDb = tuning.masterGainDb;
+    config.bedPolicy = tuning.bedPolicy;
+    config.hoaMaxOrder = tuning.hoaMaxOrder;
+    config.monoMonitor = tuning.monoMonitor;
+    config.objectWidthScale = tuning.objectWidthScale;
+    config.objectDivergenceScale = tuning.objectDivergenceScale;
     config.hrtfHeadWidthScale = tuning.hrtfHeadWidthScale;
     config.hrtfEarHeight = tuning.hrtfEarHeight;
     config.hrtfItdScale = tuning.hrtfItdScale;
@@ -299,7 +304,7 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
     bed.frames = frames;
     bed.planar = impl_->planes.data();
     bed.layout = sourceLayoutId;
-    bed.bedPolicy = BedPolicy::Auto;
+    bed.bedPolicy = impl_->config.bedPolicy;
     bed.channelMap = sourceMap;
     spatialFrame.elements.push_back(std::move(bed));
 
@@ -377,6 +382,14 @@ SpatialScene SpatialAudioBridge::Snapshot() const {
 SpatialRenderConfig SpatialAudioBridge::Config() const {
     std::lock_guard lock(impl_->configMutex);
     return impl_->config;
+}
+
+SpatialMeter SpatialAudioBridge::Meters() const {
+    return impl_->engine.Meters();
+}
+
+void SpatialAudioBridge::ResetMeters() noexcept {
+    impl_->engine.ResetMeters();
 }
 
 void SpatialAudioBridge::SetElementGain(const std::uint32_t id, const float gainDb) noexcept {

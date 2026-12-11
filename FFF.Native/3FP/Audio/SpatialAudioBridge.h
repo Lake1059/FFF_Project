@@ -41,6 +41,8 @@ public:
     // Returns a copy so a UI-thread read cannot race the worker reconfiguring
     // the bridge.
     SpatialRenderConfig Config() const;
+    SpatialMeter Meters() const;
+    void ResetMeters() noexcept;
     void SetElementGain(std::uint32_t id, float gainDb) noexcept;
 
 private:

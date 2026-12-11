@@ -25,6 +25,8 @@ public:
 
     SpatialScene Snapshot() const;
     const SpatialRenderConfig& Config() const noexcept { return config_; }
+    SpatialMeter Meters() const;
+    void ResetMeters() noexcept;
     void SetElementGain(std::uint32_t id, float gainDb) noexcept;
     void ClearElementGains() noexcept;
 
@@ -43,8 +45,11 @@ private:
     bool RenderBinaural(const SpatialRenderBuffer& bus, SpatialRenderBuffer& output,
         std::string& error) noexcept;
     void ApplyBassManagement(SpatialRenderBuffer& bus) noexcept;
-    void ApplyLimiter(SpatialRenderBuffer& output) noexcept;
+    float ApplyLimiter(SpatialRenderBuffer& output) noexcept;
     void ApplyMasterGain(SpatialRenderBuffer& output) const noexcept;
+    void ApplyMonoMonitor(SpatialRenderBuffer& output) noexcept;
+    void CaptureMeter(const SpatialFrame& frame, const SpatialRenderBuffer& output,
+        float inputPeak, float lfePeak, float limiterGainDb) noexcept;
     void PublishScene(const SpatialFrame& frame, Route route) noexcept;
 
     SpatialRenderConfig config_{};
@@ -57,6 +62,8 @@ private:
     std::unique_ptr<BinauralState> binaural_;
     mutable std::mutex sceneMutex_;
     SpatialScene scene_{};
+    mutable std::mutex meterMutex_;
+    SpatialMeter meter_{};
 };
 
 } // namespace FFFPlayer::Spatial

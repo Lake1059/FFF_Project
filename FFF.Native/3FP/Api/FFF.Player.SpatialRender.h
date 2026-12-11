@@ -2,27 +2,34 @@
 // FFF.Player.Spatial.h, which describes the scene the body renders.
 //
 // The unified engine owns the only render graph. This header is the narrow
-// window the host may use to read and write the post-stage parameters that are
+// window the host may use to read and write the parameters that are
 // legitimately its business:
+//   - monitor output (master trim, mono check)
+//   - bed routing policy (auto / direct / downmix / binauralize / off)
+//   - HOA decode ceiling and object width/divergence scaling
 //   - bass management (enable / crossover / LFE send)
 //   - programme limiter (enable / threshold / release)
 //   - built-in parametric HRTF (head width / ear height / ITD / brightness /
 //     crossfeed)
-//   - master trim
+// and to read a real metering snapshot from the same render graph.
 //
-// Endpoint geometry (sample rate, channel count, headphone) is deliberately not
-// here: it is derived from the active WASAPI endpoint and stays with
-// PlayerSession. Dolby/DTS stay out as well; a licensed module never renders
-// through this surface.
+// Endpoint geometry (sample rate, channel count, headphone) is derived from the
+// active WASAPI endpoint and stays with PlayerSession; capabilities expose the
+// resolved values read-only. Dolby/DTS stay out as well; a licensed module never
+// renders through this surface.
 //
-// Every structure is plain-old-data with a size/version pair so a host built
-// against an older header can still call the exports after a field is appended.
+// Every structure is plain-old-data with a size/version pair. Version 2 extends
+// the version-1 surface. This build requires the caller to pass the full current
+// structure: an older, smaller buffer is rejected explicitly rather than read
+// past its end. A host that wants to stay compatible with both versions should
+// query Get() first and branch on the returned version/size.
 
 #pragma once
 
 #include <cstdint>
 
-#define FFF3FP_SPATIAL_RENDER_API_VERSION 1u
+#define FFF3FP_SPATIAL_RENDER_API_VERSION 2u
+#define FFF3FP_SPATIAL_RENDER_MAX_CHANNELS 24u
 
 struct FFF3FPSpatialRenderConfig {
     std::uint32_t size;
@@ -39,6 +46,15 @@ struct FFF3FPSpatialRenderConfig {
     std::uint32_t limiter;        // 0/1
     float limiterThresholdDb;     // -60..0
     float limiterReleaseMs;       // 1..1000
+    // --- version 2 ---
+    std::uint32_t bedPolicy;      // 0 auto, 1 direct, 2 downmix, 3 upmix
+                                  // (fills missing speakers with silence; not a
+                                  // synthetic decorrelator), 4 binauralize, 5 off
+    std::uint32_t hoaMaxOrder;    // 0..2 decode ceiling for HOA elements
+    std::uint32_t monoMonitor;    // 0/1 fold the monitor output to mono
+    float objectWidthScale;       // 0..2 multiplier on object width
+    float objectDivergenceScale;  // 0..2 multiplier on object divergence
+    std::uint32_t reserved;
 };
 
 // What the engine can actually do on the current endpoint. The false entries
@@ -55,9 +71,38 @@ struct FFF3FPSpatialRenderCapabilities {
     std::uint32_t headTracking;         // reserved: no sensor node yet
     std::uint32_t roomCorrection;       // reserved: needs measured IR
     std::uint32_t loudness;             // reserved: EBU R128 node not wired
+    // --- version 2 ---
+    std::uint32_t bedPolicy;
+    std::uint32_t hoa;
+    std::uint32_t objectWidth;
+    std::uint32_t objectDivergence;
+    std::uint32_t meter;
+    std::uint32_t monoMonitor;
+    std::uint32_t outputChannels;
+    std::uint32_t renderChannels;
+    std::uint32_t sampleRate;
+    std::uint32_t reserved;
 };
 
-static_assert(sizeof(FFF3FPSpatialRenderConfig) == 56,
+// A real snapshot of the last rendered frame, not an animation. Peaks are
+// linear full-scale values; limiterGainDb is the maximum reduction applied in
+// that frame (0 = untouched). clipCount is cumulative until reset.
+struct FFF3FPSpatialRenderMeter {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t channelCount;
+    std::uint32_t clipCount;
+    float inputPeak;
+    float outputPeak;
+    float outputRms;
+    float limiterGainDb;
+    float lfePeak;
+    float channelPeak[FFF3FP_SPATIAL_RENDER_MAX_CHANNELS];
+};
+
+static_assert(sizeof(FFF3FPSpatialRenderConfig) == 80,
     "spatial render config ABI size changed");
-static_assert(sizeof(FFF3FPSpatialRenderCapabilities) == 40,
+static_assert(sizeof(FFF3FPSpatialRenderCapabilities) == 80,
     "spatial render capabilities ABI size changed");
+static_assert(sizeof(FFF3FPSpatialRenderMeter) == 132,
+    "spatial render meter ABI size changed");

@@ -3,6 +3,8 @@ Imports System.Drawing
 Imports System.Drawing.Imaging
 Imports System.IO
 Imports System.Runtime.InteropServices
+Imports System.Text
+Imports System.Text.Json
 Imports System.Threading
 Imports System.Windows.Forms
 
@@ -27,13 +29,17 @@ Friend Module 声航界面冒烟
         Catch ex As Exception
             Console.WriteLine($"WARN LakeUI 后端初始化失败：{ex.Message}")
         End Try
-        ' 托管结构与 C 侧 FFF3FPSpatialRenderConfig/Capabilities 必须逐字节一致。
-        If Marshal.SizeOf(Of 原生空间渲染配置)() <> 56 Then
-            Console.WriteLine($"FAIL 原生空间渲染配置大小 {Marshal.SizeOf(Of 原生空间渲染配置)()} != 56")
+        ' 托管结构与 C 侧 FFF3FPSpatialRenderConfig/Capabilities/Meter 必须逐字节一致。
+        If Marshal.SizeOf(Of 原生空间渲染配置)() <> 80 Then
+            Console.WriteLine($"FAIL 原生空间渲染配置大小 {Marshal.SizeOf(Of 原生空间渲染配置)()} != 80")
             失败 += 1
         End If
-        If Marshal.SizeOf(Of 原生空间渲染能力)() <> 40 Then
-            Console.WriteLine($"FAIL 原生空间渲染能力大小 {Marshal.SizeOf(Of 原生空间渲染能力)()} != 40")
+        If Marshal.SizeOf(Of 原生空间渲染能力)() <> 80 Then
+            Console.WriteLine($"FAIL 原生空间渲染能力大小 {Marshal.SizeOf(Of 原生空间渲染能力)()} != 80")
+            失败 += 1
+        End If
+        If Marshal.SizeOf(Of 原生空间渲染电平)() <> 132 Then
+            Console.WriteLine($"FAIL 原生空间渲染电平大小 {Marshal.SizeOf(Of 原生空间渲染电平)()} != 132")
             失败 += 1
         End If
         Dim 场景 As New 声航场景 With {.路由 = 声航路由.内核原生}
@@ -145,17 +151,44 @@ Friend Module 声航界面冒烟
 
         ' 渲染页：能力位控制可用性，提交走注入的写入委托，不依赖原生会话。
         Dim 假配置 As New 声航渲染配置 With {
+            .声床策略 = 声航声床策略.自动, .HOA最大阶数 = 2UI,
+            .对象宽度缩放 = 1.0F, .对象扩散缩放 = 1.0F,
             .低音管理 = False, .低音分频Hz = 80.0F, .低音增益Db = 0.0F,
             .限幅 = False, .限幅阈值Db = -1.0F, .限幅释放Ms = 120.0F
         }
         Dim 写回 As 声航渲染配置 = Nothing
+        Try
+            Dim JSON选项 As New JsonSerializerOptions With {.IncludeFields = True}
+            Dim JSON文本 = JsonSerializer.Serialize(假配置, JSON选项)
+            Dim 回读 = JsonSerializer.Deserialize(Of 声航渲染配置)(JSON文本, JSON选项)
+            If 回读 Is Nothing OrElse 回读.声床策略 <> 假配置.声床策略 OrElse
+                回读.对象宽度缩放 <> 假配置.对象宽度缩放 Then
+                Console.WriteLine("FAIL 渲染配置 JSON 往返失败")
+                失败 += 1
+            End If
+        Catch ex As Exception
+            Console.WriteLine($"FAIL 渲染配置 JSON 往返异常：{ex.Message}")
+            失败 += 1
+        End Try
         Dim 假能力 As New 声航渲染能力 With {
             .可用 = True, .耳机 = True, .低音管理 = True,
-            .限幅 = True, .HRTF = True, .HRTF个性化 = True
+            .限幅 = True, .HRTF = True, .HRTF个性化 = True,
+            .声床策略 = True, .HOA = True, .对象宽度 = True,
+            .对象扩散 = True, .电平表 = True, .单声道检查 = True,
+            .输出声道数 = 2UI, .渲染声道数 = 12UI, .采样率 = 48000UI
         }
+        Dim 假电平 As New 声航渲染电平 With {
+            .可用 = True, .声道数 = 2UI, .削波计数 = 3UI,
+            .输入峰值 = 1.0F, .输出峰值 = 0.5F, .输出Rms = 0.35F,
+            .限幅衰减Db = 6.0F, .LFE峰值 = 0.1F
+        }
+        假电平.声道峰值.Add(0.5F)
+        假电平.声道峰值.Add(0.4F)
         Dim 假渲染 As New 声航渲染接口 With {
             .读取配置 = Function() 假配置.复制(),
             .读取能力 = Function() 假能力,
+            .读取电平 = Function() 假电平.复制(),
+            .重置电平 = Function() True,
             .写入配置 = Function(值)
                             写回 = 值.复制()
                             Return True
@@ -180,8 +213,52 @@ Friend Module 声航界面冒烟
                 Console.WriteLine("FAIL 渲染页：能力位允许时限幅应可用")
                 失败 += 1
             End If
-            If Not 渲染窗口.渲染页控件.端点标签.Text.Contains("耳机") Then
-                Console.WriteLine($"FAIL 渲染页：耳机端点文案不对：{渲染窗口.渲染页控件.端点标签.Text}")
+            If Not 渲染窗口.渲染页控件.主增益.Enabled Then
+                Console.WriteLine("FAIL 渲染页：主增益应可用")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.声床策略.Enabled OrElse
+                Not 渲染窗口.渲染页控件.HOA阶数.Enabled OrElse
+                Not 渲染窗口.渲染页控件.单声道检查.Enabled Then
+                Console.WriteLine("FAIL 渲染页：路由/HOA/单声道能力位没有落到控件")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.输出电平.Enabled OrElse
+                Not 渲染窗口.渲染页控件.重置电平.Enabled Then
+                Console.WriteLine("FAIL 渲染页：真实电平能力位没有落到控件")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.端点标签.Text.Contains("48000") Then
+                Console.WriteLine($"FAIL 渲染页：端点没有显示采样率：{渲染窗口.渲染页控件.端点标签.Text}")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.输出电平.Text.Contains("dBFS") Then
+                Console.WriteLine($"FAIL 渲染页：电平没有显示 dBFS：{渲染窗口.渲染页控件.输出电平.Text}")
+                失败 += 1
+            End If
+
+            渲染窗口.渲染页控件.声床策略.SelectedIndex = 2
+            Application.DoEvents()
+            If 写回 Is Nothing OrElse 写回.声床策略 <> 声航声床策略.下混 Then
+                Console.WriteLine("FAIL 渲染页：声床策略没有提交")
+                失败 += 1
+            End If
+            渲染窗口.渲染页控件.HOA阶数.SelectedIndex = 2
+            Application.DoEvents()
+            If 写回 Is Nothing OrElse 写回.HOA最大阶数 <> 1UI Then
+                Console.WriteLine("FAIL 渲染页：HOA 阶数没有提交")
+                失败 += 1
+            End If
+            渲染窗口.渲染页控件.单声道检查.Checked = True
+            Application.DoEvents()
+            If 写回 Is Nothing OrElse Not 写回.单声道检查 Then
+                Console.WriteLine("FAIL 渲染页：单声道检查没有提交")
+                失败 += 1
+            End If
+            渲染窗口.渲染页控件.预设.SelectedIndex = 2
+            Application.DoEvents()
+            If 写回 Is Nothing OrElse Not 写回.低音管理 OrElse Not 写回.限幅 Then
+                Console.WriteLine("FAIL 渲染页：电影预设没有提交低音/限幅")
                 失败 += 1
             End If
 
@@ -210,6 +287,26 @@ Friend Module 声航界面冒烟
             渲染图.Save(渲染路径, ImageFormat.Png)
             渲染图.Dispose()
             Console.WriteLine($"渲染页截图：{渲染路径}")
+
+            ' 滚到电平卡，确认底部不是空白或控件越界。
+            Try
+                渲染窗口.渲染页控件.ScrollTo(0, 2200)
+                For i = 1 To 10
+                    Application.DoEvents()
+                    Thread.Sleep(60)
+                Next
+                Dim 底部图 As New Bitmap(渲染窗口.ClientSize.Width, 渲染窗口.ClientSize.Height)
+                Using g = Graphics.FromImage(底部图)
+                    g.CopyFromScreen(渲染窗口.PointToScreen(Point.Empty), Point.Empty, 渲染窗口.ClientSize)
+                End Using
+                Dim 底部路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-render-bottom.png")
+                底部图.Save(底部路径, ImageFormat.Png)
+                底部图.Dispose()
+                Console.WriteLine($"渲染页底部截图：{底部路径}")
+            Catch ex As Exception
+                Console.WriteLine($"FAIL 渲染页滚动截图：{ex.Message}")
+                失败 += 1
+            End Try
         End Using
 
         Dim 无能力 As 声航渲染接口 = Nothing

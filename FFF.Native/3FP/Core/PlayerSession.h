@@ -145,6 +145,11 @@ public:
     FFFResult SetSpatialRenderConfig(const FFF3FPSpatialRenderConfig* config) noexcept;
     FFFResult GetSpatialRenderCapabilities(
         FFF3FPSpatialRenderCapabilities* capabilities) noexcept;
+    /// Last rendered frame's real meter snapshot. Safe from the UI thread: the
+    /// worker publishes it after each Process(), so this never touches the
+    /// bridge while it is being reconfigured.
+    FFFResult GetSpatialRenderMeter(FFF3FPSpatialRenderMeter* meter) noexcept;
+    FFFResult ResetSpatialRenderMeter() noexcept;
     FFFResult SetVideoRenderBackend(std::uint32_t backend) noexcept;
     std::uint32_t ActiveVideoRenderBackend() const noexcept { return videoRenderer_.ActiveRenderBackend(); }
     void GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
@@ -715,6 +720,7 @@ private:
         std::int64_t timestampResolution100ns = 0) noexcept;
     bool EnsureSpatialAudioBridge(std::string& error) noexcept;
     void ReleaseSpatialAudioBridge() noexcept;
+    void PublishSpatialMeter() noexcept;
     std::int64_t AudioMediaPosition(std::int64_t position100ns) const noexcept;
     static int ProbeInterrupt(void* opaque) noexcept;
     // HLS/DASH child opens are routed through the session's abortable HTTP
@@ -873,6 +879,12 @@ private:
     FFFPlayer::Spatial::SpatialRenderConfig spatialRenderTuning_{};
     bool spatialRenderHeadphone_ = false;
     bool spatialRenderEndpointReady_ = false;
+    std::uint32_t spatialRenderSampleRate_ = 0;
+    std::uint32_t spatialRenderOutputChannels_ = 0;
+    // Published by the worker after each render; never read from the bridge
+    // directly on the UI thread.
+    mutable std::mutex spatialMeterMutex_;
+    FFFPlayer::Spatial::SpatialMeter spatialMeter_{};
     // Sound system requested for IAMF output (-1 = decoder default).
     int iamfSoundSystem_ = -1;
     // True once the reference decoder has produced at least one frame, so a

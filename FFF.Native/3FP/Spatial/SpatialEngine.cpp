@@ -14,6 +14,25 @@ float DbToLinear(const float db) noexcept {
     return std::pow(10.0f, db / 20.0f);
 }
 
+float LinearToDb(const float value) noexcept {
+    return value <= 1.0e-9f ? -120.0f : 20.0f * std::log10(value);
+}
+
+float FrameInputPeak(const SpatialFrame& frame) noexcept {
+    float peak = 0.0f;
+    for (const auto& element : frame.elements) {
+        if (element.planar == nullptr) continue;
+        for (std::uint32_t channel = 0; channel < element.channels; ++channel) {
+            const auto* plane = element.planar[channel];
+            if (plane == nullptr) continue;
+            for (std::uint32_t sample = 0; sample < frame.frames; ++sample) {
+                peak = std::max(peak, std::fabs(plane[sample]));
+            }
+        }
+    }
+    return peak;
+}
+
 void HoaBasis(const Vec3 direction, const std::uint32_t order,
     const HoaNormalization normalization, float* basis) noexcept {
     const auto x = direction.x;
@@ -76,8 +95,7 @@ bool IsTopSpeaker(const SpeakerId id) noexcept {
 }
 
 void AddChannel(SpatialRenderBuffer& output, const std::uint32_t target,
-    const float* source, const std::uint32_t frames, const float gain) noexcept {
-    if (target >= output.Channels() || source == nullptr || gain == 0.0f) return;
+    const float* source, const std::uint32_t frames, const float gain) noexcept {    if (target >= output.Channels() || source == nullptr || gain == 0.0f) return;
     auto* destination = output.Plane(target);
     if (destination == nullptr) return;
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
@@ -296,7 +314,9 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     }
     output.Resize(config_.outputChannels, frame.frames);
     output.Clear();
+    const auto inputPeak = FrameInputPeak(frame);
     if (frame.frames == 0) {
+        CaptureMeter(frame, output, inputPeak, 0.0f, 0.0f);
         PublishScene(frame, Route::Native);
         return true;
     }
@@ -304,6 +324,9 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     if (frame.preSpatialized != PreSpatializedMode::None) {
         if (!RenderPreSpatialized(frame, output, error)) return false;
         ApplyMasterGain(output);
+        ApplyMonoMonitor(output);
+        const auto limiterGain = config_.limiter ? ApplyLimiter(output) : 0.0f;
+        CaptureMeter(frame, output, inputPeak, 0.0f, limiterGain);
         PublishScene(frame, Route::ModulePreSpatialized);
         return true;
     }
@@ -321,6 +344,17 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     }
     if (config_.bassManagement) ApplyBassManagement(bus_);
 
+    float lfePeak = 0.0f;
+    const auto busLayout = GetLayout(renderLayout);
+    const auto lfeIndex = FindSpeaker(busLayout, SpeakerId::LowFrequency);
+    if (lfeIndex >= 0 && static_cast<std::uint32_t>(lfeIndex) < bus_.Channels()) {
+        const auto* lfePlane = bus_.Plane(static_cast<std::uint32_t>(lfeIndex));
+        if (lfePlane != nullptr) {
+            for (std::uint32_t sample = 0; sample < frame.frames; ++sample)
+                lfePeak = std::max(lfePeak, std::fabs(lfePlane[sample]));
+        }
+    }
+
     if (config_.headphone) {
         if (!RenderBinaural(bus_, output, error)) return false;
     } else {
@@ -333,7 +367,9 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
         }
     }
     ApplyMasterGain(output);
-    if (config_.limiter) ApplyLimiter(output);
+    ApplyMonoMonitor(output);
+    const auto limiterGain = config_.limiter ? ApplyLimiter(output) : 0.0f;
+    CaptureMeter(frame, output, inputPeak, lfePeak, limiterGain);
     PublishScene(frame, Route::Native);
     return true;
 }
@@ -344,6 +380,10 @@ void SpatialEngine::Reset() noexcept {
     limiterEnvelope_ = 0.0f;
     ClearElementGains();
     if (binaural_ != nullptr) binaural_->Reset(0, 0);
+    {
+        std::lock_guard lock(meterMutex_);
+        meter_ = {};
+    }
     std::lock_guard lock(sceneMutex_);
     scene_ = {};
 }
@@ -366,6 +406,16 @@ void SpatialEngine::Flush() noexcept {
 SpatialScene SpatialEngine::Snapshot() const {
     std::lock_guard lock(sceneMutex_);
     return scene_;
+}
+
+SpatialMeter SpatialEngine::Meters() const {
+    std::lock_guard lock(meterMutex_);
+    return meter_;
+}
+
+void SpatialEngine::ResetMeters() noexcept {
+    std::lock_guard lock(meterMutex_);
+    meter_ = {};
 }
 
 void SpatialEngine::SetElementGain(const std::uint32_t id, const float gainDb) noexcept {
@@ -443,6 +493,8 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
         ? LayoutForChannels(element.channels) : element.layout;
     const auto target = GetLayout(RenderLayout());
     auto policy = element.bedPolicy;
+    if (policy == BedPolicy::Auto && config_.bedPolicy != BedPolicy::Auto)
+        policy = config_.bedPolicy;
     if (policy == BedPolicy::Auto) {
         if (sourceLayout == RenderLayout()) policy = BedPolicy::Direct;
         else if (target.channels < element.channels) policy = BedPolicy::Downmix;
@@ -524,7 +576,10 @@ bool SpatialEngine::RenderObject(const SpatialElement& element, SpatialRenderBuf
     }
 
     auto direction = Normalized(element.position);
-    const auto spread = std::clamp(element.divergence + element.width * 0.5f, 0.0f, 1.0f);
+    const auto width = std::clamp(element.width * config_.objectWidthScale, 0.0f, 1.0f);
+    const auto divergence = std::clamp(
+        element.divergence * config_.objectDivergenceScale, 0.0f, 1.0f);
+    const auto spread = std::clamp(divergence + width * 0.5f, 0.0f, 1.0f);
     const auto exponent = 8.0f - 6.0f * spread;
     std::array<float, 24> weights{};
     float sum = 0.0f;
@@ -569,6 +624,7 @@ bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer
     }
     auto order = element.hoaOrder;
     if (order == 0) order = HoaOrderForChannels(element.channels);
+    order = std::min(order, std::min(config_.hoaMaxOrder, 2u));
     if (order > 2) {
         error = "SpatialEngine: HOA order above 2 is not implemented";
         return false;
@@ -736,13 +792,14 @@ void SpatialEngine::ApplyBassManagement(SpatialRenderBuffer& bus) noexcept {
     }
 }
 
-void SpatialEngine::ApplyLimiter(SpatialRenderBuffer& output) noexcept {
-    if (output.Frames() == 0 || output.Channels() == 0 || config_.sampleRate == 0) return;
+float SpatialEngine::ApplyLimiter(SpatialRenderBuffer& output) noexcept {
+    if (output.Frames() == 0 || output.Channels() == 0 || config_.sampleRate == 0) return 0.0f;
     const auto threshold = DbToLinear(std::clamp(config_.limiterThresholdDb, -60.0f, 0.0f));
-    if (threshold <= 0.0f) return;
+    if (threshold <= 0.0f) return 0.0f;
     const auto releaseSeconds = std::max(0.001f, config_.limiterReleaseMs * 0.001f);
     const auto release = std::exp(-1.0f /
         (static_cast<float>(config_.sampleRate) * releaseSeconds));
+    float maxReduction = 0.0f;
     for (std::uint32_t frame = 0; frame < output.Frames(); ++frame) {
         float peak = 0.0f;
         for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
@@ -752,11 +809,80 @@ void SpatialEngine::ApplyLimiter(SpatialRenderBuffer& output) noexcept {
         limiterEnvelope_ = std::max(peak, limiterEnvelope_ * release);
         const auto gain = limiterEnvelope_ > threshold ? threshold / limiterEnvelope_ : 1.0f;
         if (gain >= 1.0f) continue;
+        maxReduction = std::max(maxReduction, -LinearToDb(gain));
         for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
             auto* plane = output.Plane(channel);
             if (plane != nullptr) plane[frame] *= gain;
         }
     }
+    return maxReduction;
+}
+
+void SpatialEngine::ApplyMonoMonitor(SpatialRenderBuffer& output) noexcept {
+    if (!config_.monoMonitor || output.Channels() < 2 || output.Frames() == 0) return;
+    const auto target = GetLayout(RenderLayout());
+    std::uint32_t contributors = 0;
+    for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
+        const auto speaker = channel < target.channels ? target.speakers[channel] : SpeakerId::Unknown;
+        if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
+        ++contributors;
+    }
+    if (contributors == 0) return;
+    const auto scale = 1.0f / static_cast<float>(contributors);
+    for (std::uint32_t frame = 0; frame < output.Frames(); ++frame) {
+        float sum = 0.0f;
+        for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
+            const auto speaker = channel < target.channels ? target.speakers[channel] : SpeakerId::Unknown;
+            if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
+            sum += output.Plane(channel)[frame];
+        }
+        const auto value = sum * scale;
+        for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
+            const auto speaker = channel < target.channels ? target.speakers[channel] : SpeakerId::Unknown;
+            output.Plane(channel)[frame] =
+                (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2)
+                    ? 0.0f : value;
+        }
+    }
+}
+
+void SpatialEngine::CaptureMeter(const SpatialFrame& frame, const SpatialRenderBuffer& output,
+    const float inputPeak, const float lfePeak, const float limiterGainDb) noexcept {
+    SpatialMeter meter;
+    meter.inputPeak = inputPeak;
+    meter.lfePeak = lfePeak;
+    meter.limiterGainDb = limiterGainDb;
+    meter.channelCount = std::min<std::uint32_t>(output.Channels(), 24u);
+    double sumSquares = 0.0;
+    std::uint32_t clipCount = 0;
+    for (std::uint32_t channel = 0; channel < output.Channels(); ++channel) {
+        const auto* plane = output.Plane(channel);
+        float peak = 0.0f;
+        if (plane != nullptr) {
+            for (std::uint32_t sample = 0; sample < output.Frames(); ++sample) {
+                const auto value = plane[sample];
+                peak = std::max(peak, std::fabs(value));
+                sumSquares += static_cast<double>(value) * value;
+                if (std::fabs(value) > 1.0f) ++clipCount;
+            }
+        }
+        if (channel < meter.channelPeak.size()) meter.channelPeak[channel] = peak;
+        meter.outputPeak = std::max(meter.outputPeak, peak);
+    }
+    const auto samples = static_cast<double>(output.Frames()) * output.Channels();
+    meter.outputRms = samples > 0.0 ? static_cast<float>(std::sqrt(sumSquares / samples)) : 0.0f;
+    meter.clipCount = clipCount;
+
+    std::lock_guard lock(meterMutex_);
+    meter_.inputPeak = meter.inputPeak;
+    meter_.outputPeak = meter.outputPeak;
+    meter_.outputRms = meter.outputRms;
+    meter_.limiterGainDb = meter.limiterGainDb;
+    meter_.lfePeak = meter.lfePeak;
+    meter_.channelPeak = meter.channelPeak;
+    meter_.channelCount = meter.channelCount;
+    meter_.clipCount += meter.clipCount;
+    (void)frame;
 }
 
 void SpatialEngine::ApplyMasterGain(SpatialRenderBuffer& output) const noexcept {

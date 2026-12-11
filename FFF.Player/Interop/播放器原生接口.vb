@@ -673,8 +673,8 @@ Friend Module 播放器原生接口
         Return 函数(播放器, 元素标识, 增益Db)
     End Function
 
-    ' 统一引擎的渲染参数（低音管理/限幅/双耳 HRTF）与能力位。
-    ' 与 C 侧 FFF3FPSpatialRenderConfig / FFF3FPSpatialRenderCapabilities 逐字段一致；
+    ' 统一引擎的渲染参数（监听/路由/对象/HOA/低音/限幅/HRTF）与能力位。
+    ' 与 C 侧 FFF3FPSpatialRenderConfig / Capabilities / Meter 逐字段一致；
     ' 内核按 size/version 校验，字段顺序错位不会报错，只会读到别的数。
     <StructLayout(LayoutKind.Sequential)>
     Friend Structure 原生空间渲染配置
@@ -692,6 +692,13 @@ Friend Module 播放器原生接口
         Public 限幅器 As UInteger
         Public 限幅阈值Db As Single
         Public 限幅释放Ms As Single
+        ' --- 版本 2 ---
+        Public 声床策略 As UInteger
+        Public HOA最大阶数 As UInteger
+        Public 单声道检查 As UInteger
+        Public 对象宽度缩放 As Single
+        Public 对象扩散缩放 As Single
+        Public 保留 As UInteger
     End Structure
 
     <StructLayout(LayoutKind.Sequential)>
@@ -706,6 +713,32 @@ Friend Module 播放器原生接口
         Public 头部追踪 As UInteger
         Public 房间校正 As UInteger
         Public 响度 As UInteger
+        ' --- 版本 2 ---
+        Public 声床策略 As UInteger
+        Public HOA As UInteger
+        Public 对象宽度 As UInteger
+        Public 对象扩散 As UInteger
+        Public 电平表 As UInteger
+        Public 单声道检查 As UInteger
+        Public 输出声道数 As UInteger
+        Public 渲染声道数 As UInteger
+        Public 采样率 As UInteger
+        Public 保留 As UInteger
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生空间渲染电平
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 声道数 As UInteger
+        Public 削波计数 As UInteger
+        Public 输入峰值 As Single
+        Public 输出峰值 As Single
+        Public 输出Rms As Single
+        Public 限幅衰减Db As Single
+        Public LFE峰值 As Single
+        <MarshalAs(UnmanagedType.ByValArray, SizeConst:=24)>
+        Public 声道峰值 As Single()
     End Structure
 
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
@@ -726,9 +759,27 @@ Friend Module 播放器原生接口
     Private ReadOnly 取空间渲染能力函数 As 取空间渲染能力原型 =
         解析可选导出(Of 取空间渲染能力原型)("FFF3FP_GetSpatialRenderCapabilities")
 
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间渲染电平原型(播放器 As IntPtr, 电平 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间渲染电平函数 As 取空间渲染电平原型 =
+        解析可选导出(Of 取空间渲染电平原型)("FFF3FP_GetSpatialRenderMeter")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 重置空间渲染电平原型(播放器 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 重置空间渲染电平函数 As 重置空间渲染电平原型 =
+        解析可选导出(Of 重置空间渲染电平原型)("FFF3FP_ResetSpatialRenderMeter")
+
     Friend ReadOnly Property 支持空间渲染配置 As Boolean
         Get
             Return 取空间渲染配置函数 IsNot Nothing AndAlso 设空间渲染配置函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend ReadOnly Property 支持空间渲染电平 As Boolean
+        Get
+            Return 取空间渲染电平函数 IsNot Nothing AndAlso 重置空间渲染电平函数 IsNot Nothing
         End Get
     End Property
 
@@ -748,6 +799,18 @@ Friend Module 播放器原生接口
         Dim 函数 = 取空间渲染能力函数
         If 函数 Is Nothing Then Return 原生播放器结果.不支持
         Return 函数(播放器, 能力)
+    End Function
+
+    Friend Function 读取空间渲染电平(播放器 As IntPtr, 电平 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间渲染电平函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 电平)
+    End Function
+
+    Friend Function 重置空间渲染电平(播放器 As IntPtr) As 原生播放器结果
+        Dim 函数 = 重置空间渲染电平函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器)
     End Function
 
     ''' <summary>按路径探测字幕流，返回顶层 JSON；无探测能力或调用失败返回 Nothing。</summary>

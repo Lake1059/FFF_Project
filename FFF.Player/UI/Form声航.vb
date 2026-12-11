@@ -50,6 +50,7 @@ Friend NotInheritable Class Form声航
 
         构建界面()
         AddHandler 渲染页控件.配置提交, AddressOf 提交渲染配置
+        AddHandler 渲染页控件.电平重置请求, AddressOf 重置渲染电平
         刷新计时器.Interval = 300
         AddHandler 刷新计时器.Tick, Sub() 刷新场景()
         AddHandler Shown, Sub()
@@ -221,6 +222,9 @@ Friend NotInheritable Class Form声航
         Else
             渲染页控件.同步(配置, 能力)
         End If
+        Dim 电平 As 声航渲染电平 = Nothing
+        If 渲染.读取电平 IsNot Nothing Then 电平 = 渲染.读取电平()
+        渲染页控件.同步电平(电平)
     End Sub
 
     Private Sub 提交渲染配置(配置 As 声航渲染配置)
@@ -228,6 +232,12 @@ Friend NotInheritable Class Form声航
         If Not 渲染.写入配置(配置) Then
             状态标签.Text = "渲染参数写入失败：当前会话拒绝或内核不支持。"
         End If
+    End Sub
+
+    Private Sub 重置渲染电平()
+        If 渲染 Is Nothing OrElse 渲染.重置电平 Is Nothing Then Return
+        渲染.重置电平()
+        刷新渲染()
     End Sub
 
     Friend Sub 显示(owner As Form)
@@ -244,6 +254,7 @@ Friend NotInheritable Class Form声航
         If 正在拖动增益 Then Return
         Dim 场景 = 读取场景()
         当前场景 = 场景
+        渲染页控件.同步场景(场景)
         舞台.场景 = 场景
         舞台.Invalidate()
         正在刷新 = True

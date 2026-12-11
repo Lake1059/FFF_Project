@@ -219,6 +219,12 @@ struct SpatialRenderConfig {
     std::uint32_t outputChannels = 0;
     bool headphone = false;
     float masterGainDb = 0.0f;
+    // Host routing / decode policy. Auto keeps the per-frame metadata choice.
+    BedPolicy bedPolicy = BedPolicy::Auto;
+    std::uint32_t hoaMaxOrder = 2;
+    bool monoMonitor = false;
+    float objectWidthScale = 1.0f;
+    float objectDivergenceScale = 1.0f;
     // Built-in parametric HRTF fallback until a SOFA/profile node is wired.
     float hrtfHeadWidthScale = 1.0f;
     float hrtfEarHeight = 0.0f;
@@ -231,6 +237,19 @@ struct SpatialRenderConfig {
     bool limiter = false;
     float limiterThresholdDb = -1.0f;
     float limiterReleaseMs = 120.0f;
+};
+
+// Last-frame metering snapshot. Linear peaks; limiterGainDb is the maximum
+// reduction applied in the frame. clipCount is cumulative until ResetMeters().
+struct SpatialMeter {
+    float inputPeak = 0.0f;
+    float outputPeak = 0.0f;
+    float outputRms = 0.0f;
+    float limiterGainDb = 0.0f;
+    float lfePeak = 0.0f;
+    std::array<float, 24> channelPeak{};
+    std::uint32_t channelCount = 0;
+    std::uint32_t clipCount = 0;
 };
 
 class SpatialRenderBuffer {

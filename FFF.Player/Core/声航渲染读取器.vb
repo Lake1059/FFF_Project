@@ -1,9 +1,24 @@
 Imports System.Runtime.InteropServices
 
-''' <summary>统一空间引擎的可调渲染参数（低音管理 / 峰值限幅 / 双耳 HRTF）。
+''' <summary>声床路由策略；数值与 C 侧 FFFPlayer::Spatial::BedPolicy 一致。</summary>
+Friend Enum 声航声床策略 As UInteger
+    自动 = 0
+    直通 = 1
+    下混 = 2
+    上混 = 3
+    双耳化 = 4
+    关闭 = 5
+End Enum
+
+''' <summary>统一空间引擎的可调渲染/监听参数。
 ''' 默认值与内核 SpatialRenderConfig 的默认值一致，未播放时也能先调好。</summary>
 Friend NotInheritable Class 声航渲染配置
     Public 主增益Db As Single
+    Public 声床策略 As 声航声床策略 = 声航声床策略.自动
+    Public HOA最大阶数 As UInteger = 2UI
+    Public 单声道检查 As Boolean
+    Public 对象宽度缩放 As Single = 1.0F
+    Public 对象扩散缩放 As Single = 1.0F
     Public 头宽缩放 As Single = 1.0F
     Public 耳高 As Single
     Public 双耳时差缩放 As Single = 1.0F
@@ -19,6 +34,11 @@ Friend NotInheritable Class 声航渲染配置
     Friend Function 复制() As 声航渲染配置
         Return New 声航渲染配置 With {
             .主增益Db = 主增益Db,
+            .声床策略 = 声床策略,
+            .HOA最大阶数 = HOA最大阶数,
+            .单声道检查 = 单声道检查,
+            .对象宽度缩放 = 对象宽度缩放,
+            .对象扩散缩放 = 对象扩散缩放,
             .头宽缩放 = 头宽缩放,
             .耳高 = 耳高,
             .双耳时差缩放 = 双耳时差缩放,
@@ -33,10 +53,34 @@ Friend NotInheritable Class 声航渲染配置
         }
     End Function
 
+    ''' <summary>把导入 JSON 或旧配置钳制到内核接受的范围内。</summary>
+    Friend Function 已规范化() As 声航渲染配置
+        Dim 值 = 复制()
+        值.主增益Db = Math.Clamp(值.主增益Db, -96.0F, 24.0F)
+        值.HOA最大阶数 = Math.Min(值.HOA最大阶数, 2UI)
+        值.对象宽度缩放 = Math.Clamp(值.对象宽度缩放, 0.0F, 2.0F)
+        值.对象扩散缩放 = Math.Clamp(值.对象扩散缩放, 0.0F, 2.0F)
+        值.头宽缩放 = Math.Clamp(值.头宽缩放, 0.5F, 2.0F)
+        值.耳高 = Math.Clamp(值.耳高, -1.0F, 1.0F)
+        值.双耳时差缩放 = Math.Clamp(值.双耳时差缩放, 0.5F, 2.0F)
+        值.亮度Db = Math.Clamp(值.亮度Db, -24.0F, 24.0F)
+        值.交叉馈送 = Math.Clamp(值.交叉馈送, 0.0F, 0.5F)
+        值.低音分频Hz = Math.Clamp(值.低音分频Hz, 20.0F, 400.0F)
+        值.低音增益Db = Math.Clamp(值.低音增益Db, -24.0F, 24.0F)
+        值.限幅阈值Db = Math.Clamp(值.限幅阈值Db, -60.0F, 0.0F)
+        值.限幅释放Ms = Math.Clamp(值.限幅释放Ms, 1.0F, 1000.0F)
+        If 值.声床策略 > 声航声床策略.关闭 Then 值.声床策略 = 声航声床策略.自动
+        Return 值
+    End Function
+
     ''' <summary>用于 300 ms 回读时避免把用户正在拖的滑块拽回去。</summary>
     Friend Function 近似等于(其他 As 声航渲染配置) As Boolean
         If 其他 Is Nothing Then Return False
-        Return 近似(主增益Db, 其他.主增益Db) AndAlso 近似(头宽缩放, 其他.头宽缩放) AndAlso
+        Return 近似(主增益Db, 其他.主增益Db) AndAlso 声床策略 = 其他.声床策略 AndAlso
+            HOA最大阶数 = 其他.HOA最大阶数 AndAlso 单声道检查 = 其他.单声道检查 AndAlso
+            近似(对象宽度缩放, 其他.对象宽度缩放) AndAlso
+            近似(对象扩散缩放, 其他.对象扩散缩放) AndAlso
+            近似(头宽缩放, 其他.头宽缩放) AndAlso
             近似(耳高, 其他.耳高) AndAlso 近似(双耳时差缩放, 其他.双耳时差缩放) AndAlso
             近似(亮度Db, 其他.亮度Db) AndAlso 近似(交叉馈送, 其他.交叉馈送) AndAlso
             低音管理 = 其他.低音管理 AndAlso 近似(低音分频Hz, 其他.低音分频Hz) AndAlso
@@ -60,6 +104,38 @@ Friend NotInheritable Class 声航渲染能力
     Public 头部追踪 As Boolean
     Public 房间校正 As Boolean
     Public 响度 As Boolean
+    Public 声床策略 As Boolean
+    Public HOA As Boolean
+    Public 对象宽度 As Boolean
+    Public 对象扩散 As Boolean
+    Public 电平表 As Boolean
+    Public 单声道检查 As Boolean
+    Public 输出声道数 As UInteger
+    Public 渲染声道数 As UInteger
+    Public 采样率 As UInteger
+End Class
+
+''' <summary>内核最后一帧的真实电平；不是 UI 动画。</summary>
+Friend NotInheritable Class 声航渲染电平
+    Public 可用 As Boolean
+    Public 声道数 As UInteger
+    Public 削波计数 As UInteger
+    Public 输入峰值 As Single
+    Public 输出峰值 As Single
+    Public 输出Rms As Single
+    Public 限幅衰减Db As Single
+    Public LFE峰值 As Single
+    Public ReadOnly 声道峰值 As New List(Of Single)()
+
+    Friend Function 复制() As 声航渲染电平
+        Dim 值 As New 声航渲染电平 With {
+            .可用 = 可用, .声道数 = 声道数, .削波计数 = 削波计数,
+            .输入峰值 = 输入峰值, .输出峰值 = 输出峰值, .输出Rms = 输出Rms,
+            .限幅衰减Db = 限幅衰减Db, .LFE峰值 = LFE峰值
+        }
+        值.声道峰值.AddRange(声道峰值)
+        Return 值
+    End Function
 End Class
 
 ''' <summary>窗口拿到的渲染回调集合；测试可注入假的实现，不依赖原生会话。</summary>
@@ -67,14 +143,17 @@ Friend NotInheritable Class 声航渲染接口
     Public 读取配置 As Func(Of 声航渲染配置)
     Public 写入配置 As Func(Of 声航渲染配置, Boolean)
     Public 读取能力 As Func(Of 声航渲染能力)
+    Public 读取电平 As Func(Of 声航渲染电平)
+    Public 重置电平 As Func(Of Boolean)
 End Class
 
-''' <summary>把 FFF3FP_Get/SetSpatialRenderConfig 与能力读取包成托管模型。
+''' <summary>把 FFF3FP_Get/SetSpatialRenderConfig、Capabilities 与 Meter 包成托管模型。
 ''' 旧内核没有这些导出时 可用 = False，窗口整页禁用而不是崩溃。</summary>
 Friend NotInheritable Class 声航渲染读取器
-    Private Const 配置字节数 As Integer = 56
-    Private Const 能力字节数 As Integer = 40
-    Private Const 渲染接口版本 As UInteger = 1UI
+    Private Const 配置字节数 As Integer = 80
+    Private Const 能力字节数 As Integer = 80
+    Private Const 电平字节数 As Integer = 132
+    Private Const 渲染接口版本 As UInteger = 2UI
 
     Private ReadOnly 句柄提供器 As Func(Of 播放器原生句柄)
 
@@ -86,6 +165,12 @@ Friend NotInheritable Class 声航渲染读取器
     Friend ReadOnly Property 可用 As Boolean
         Get
             Return 播放器原生接口.支持空间渲染配置
+        End Get
+    End Property
+
+    Friend ReadOnly Property 电平可用 As Boolean
+        Get
+            Return 播放器原生接口.支持空间渲染电平
         End Get
     End Property
 
@@ -109,6 +194,11 @@ Friend NotInheritable Class 声航渲染读取器
             Dim 原生 = Marshal.PtrToStructure(Of 原生空间渲染配置)(缓冲区)
             Return New 声航渲染配置 With {
                 .主增益Db = 原生.主增益Db,
+                .声床策略 = CType(原生.声床策略, 声航声床策略),
+                .HOA最大阶数 = 原生.HOA最大阶数,
+                .单声道检查 = 原生.单声道检查 <> 0UI,
+                .对象宽度缩放 = 原生.对象宽度缩放,
+                .对象扩散缩放 = 原生.对象扩散缩放,
                 .头宽缩放 = 原生.头宽缩放,
                 .耳高 = 原生.耳高,
                 .双耳时差缩放 = 原生.双耳时差缩放,
@@ -120,7 +210,7 @@ Friend NotInheritable Class 声航渲染读取器
                 .限幅 = 原生.限幅器 <> 0UI,
                 .限幅阈值Db = 原生.限幅阈值Db,
                 .限幅释放Ms = 原生.限幅释放Ms
-            }
+            }.已规范化()
         Catch ex As ObjectDisposedException
             Return Nothing
         Catch ex As Exception
@@ -140,21 +230,27 @@ Friend NotInheritable Class 声航渲染读取器
         Dim 缓冲区 As IntPtr = IntPtr.Zero
         Try
             句柄.DangerousAddRef(已加引用)
+            Dim 规范 = 值.已规范化()
             Dim 原生 As New 原生空间渲染配置 With {
                 .大小 = 配置字节数,
                 .版本 = 渲染接口版本,
-                .主增益Db = 值.主增益Db,
-                .头宽缩放 = 值.头宽缩放,
-                .耳高 = 值.耳高,
-                .双耳时差缩放 = 值.双耳时差缩放,
-                .亮度Db = 值.亮度Db,
-                .交叉馈送 = 值.交叉馈送,
-                .低音管理 = If(值.低音管理, 1UI, 0UI),
-                .低音分频Hz = 值.低音分频Hz,
-                .低音增益Db = 值.低音增益Db,
-                .限幅器 = If(值.限幅, 1UI, 0UI),
-                .限幅阈值Db = 值.限幅阈值Db,
-                .限幅释放Ms = 值.限幅释放Ms
+                .主增益Db = 规范.主增益Db,
+                .声床策略 = CUInt(规范.声床策略),
+                .HOA最大阶数 = 规范.HOA最大阶数,
+                .单声道检查 = If(规范.单声道检查, 1UI, 0UI),
+                .对象宽度缩放 = 规范.对象宽度缩放,
+                .对象扩散缩放 = 规范.对象扩散缩放,
+                .头宽缩放 = 规范.头宽缩放,
+                .耳高 = 规范.耳高,
+                .双耳时差缩放 = 规范.双耳时差缩放,
+                .亮度Db = 规范.亮度Db,
+                .交叉馈送 = 规范.交叉馈送,
+                .低音管理 = If(规范.低音管理, 1UI, 0UI),
+                .低音分频Hz = 规范.低音分频Hz,
+                .低音增益Db = 规范.低音增益Db,
+                .限幅器 = If(规范.限幅, 1UI, 0UI),
+                .限幅阈值Db = 规范.限幅阈值Db,
+                .限幅释放Ms = 规范.限幅释放Ms
             }
             缓冲区 = Marshal.AllocHGlobal(配置字节数)
             Marshal.StructureToPtr(原生, 缓冲区, False)
@@ -196,7 +292,16 @@ Friend NotInheritable Class 声航渲染读取器
                 .HRTF个性化 = 原生.HRTF个性化 <> 0UI,
                 .头部追踪 = 原生.头部追踪 <> 0UI,
                 .房间校正 = 原生.房间校正 <> 0UI,
-                .响度 = 原生.响度 <> 0UI
+                .响度 = 原生.响度 <> 0UI,
+                .声床策略 = 原生.声床策略 <> 0UI,
+                .HOA = 原生.HOA <> 0UI,
+                .对象宽度 = 原生.对象宽度 <> 0UI,
+                .对象扩散 = 原生.对象扩散 <> 0UI,
+                .电平表 = 原生.电平表 <> 0UI,
+                .单声道检查 = 原生.单声道检查 <> 0UI,
+                .输出声道数 = 原生.输出声道数,
+                .渲染声道数 = 原生.渲染声道数,
+                .采样率 = 原生.采样率
             }
         Catch ex As ObjectDisposedException
             Return Nothing
@@ -204,6 +309,67 @@ Friend NotInheritable Class 声航渲染读取器
             Return Nothing
         Finally
             If 缓冲区 <> IntPtr.Zero Then Marshal.FreeHGlobal(缓冲区)
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    Friend Function 读取电平() As 声航渲染电平
+        If Not 电平可用 Then Return Nothing
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return Nothing
+
+        Dim 已加引用 As Boolean = False
+        Dim 缓冲区 As IntPtr = IntPtr.Zero
+        Try
+            句柄.DangerousAddRef(已加引用)
+            缓冲区 = Marshal.AllocHGlobal(电平字节数)
+            Marshal.WriteInt32(缓冲区, 0, 电平字节数)
+            Marshal.WriteInt32(缓冲区, 4, CInt(渲染接口版本))
+            If 播放器原生接口.读取空间渲染电平(句柄.DangerousGetHandle(), 缓冲区) <> 原生播放器结果.成功 Then
+                Return Nothing
+            End If
+            If Marshal.ReadInt32(缓冲区, 0) < 电平字节数 Then Return Nothing
+            Dim 原生 = Marshal.PtrToStructure(Of 原生空间渲染电平)(缓冲区)
+            Dim 值 As New 声航渲染电平 With {
+                .可用 = True,
+                .声道数 = Math.Min(原生.声道数, 24UI),
+                .削波计数 = 原生.削波计数,
+                .输入峰值 = 原生.输入峰值,
+                .输出峰值 = 原生.输出峰值,
+                .输出Rms = 原生.输出Rms,
+                .限幅衰减Db = 原生.限幅衰减Db,
+                .LFE峰值 = 原生.LFE峰值
+            }
+            If 原生.声道峰值 IsNot Nothing Then
+                For 索引 = 0 To Math.Min(CInt(值.声道数), 原生.声道峰值.Length) - 1
+                    值.声道峰值.Add(原生.声道峰值(索引))
+                Next
+            End If
+            Return 值
+        Catch ex As ObjectDisposedException
+            Return Nothing
+        Catch ex As Exception
+            Return Nothing
+        Finally
+            If 缓冲区 <> IntPtr.Zero Then Marshal.FreeHGlobal(缓冲区)
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    Friend Function 重置电平() As Boolean
+        If Not 电平可用 Then Return False
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return False
+        Dim 已加引用 As Boolean = False
+        Try
+            句柄.DangerousAddRef(已加引用)
+            Return 播放器原生接口.重置空间渲染电平(
+                句柄.DangerousGetHandle()) = 原生播放器结果.成功
+        Catch ex As ObjectDisposedException
+            Return False
+        Catch ex As Exception
+            Return False
+        Finally
             If 已加引用 Then 句柄.DangerousRelease()
         End Try
     End Function

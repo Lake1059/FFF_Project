@@ -280,6 +280,109 @@ void TestLimiter() {
 }
 
 
+void TestBedPolicyOverride() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.bedPolicy = BedPolicy::Direct;
+    Check(engine.Configure(config, error), "configure direct bed override");
+
+    // FL, FR, FC, LFE, BL, BR: center only. Direct maps the center to the
+    // nearest speaker on the left; an automatic downmix feeds both sides.
+    BedFixture fixture(LayoutId::Layout5_1, {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, 8);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process direct bed override");
+    Check(output.Plane(0)[0] > 0.9f, "direct center stays on the left");
+    Check(output.Plane(1)[0] < 0.1f, "direct center does not fold to the right");
+}
+
+void TestMonoMonitor() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.monoMonitor = true;
+    Check(engine.Configure(config, error), "configure mono monitor");
+
+    BedFixture fixture(LayoutId::Stereo, {1.0f, 0.0f}, 8);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process mono monitor");
+    Check(Near(output.Plane(0)[0], 0.5f), "mono monitor averages left");
+    Check(Near(output.Plane(1)[0], 0.5f), "mono monitor averages right");
+}
+
+void TestObjectWidthScale() {
+    SpatialEngine engine;
+    std::string error;
+    auto narrow = Config(LayoutId::Layout5_1, 6);
+    narrow.objectWidthScale = 0.0f;
+    Check(engine.Configure(narrow, error), "configure narrow objects");
+
+    std::vector<float> mono(8, 1.0f);
+    const float* planes[1] = {mono.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 8;
+    SpatialElement object;
+    object.id = 9;
+    object.type = ElementType::Object;
+    object.channels = 1;
+    object.frames = 8;
+    object.planar = planes;
+    object.position = {0.0f, 0.0f, 1.0f};
+    object.width = 1.0f;
+    frame.elements.push_back(object);
+
+    SpatialRenderBuffer narrowOutput;
+    Check(engine.Process(frame, narrowOutput, error), "process narrow object");
+    const auto narrowFl = narrowOutput.Plane(0)[0];
+
+    auto wide = Config(LayoutId::Layout5_1, 6);
+    wide.objectWidthScale = 1.0f;
+    Check(engine.Configure(wide, error), "configure wide objects");
+    SpatialRenderBuffer wideOutput;
+    Check(engine.Process(frame, wideOutput, error), "process wide object");
+    Check(wideOutput.Plane(0)[0] > narrowFl, "object width scale widens FL");
+}
+
+void TestMeter() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.limiter = true;
+    config.limiterThresholdDb = -6.0f;
+    Check(engine.Configure(config, error), "configure meter limiter");
+
+    BedFixture fixture(LayoutId::Stereo, {1.0f, 1.0f}, 64);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process metered frame");
+    const auto meter = engine.Meters();
+    Check(Near(meter.inputPeak, 1.0f), "meter reports input peak");
+    Check(meter.outputPeak <= 0.5012f, "meter output peak follows limiter");
+    Check(meter.limiterGainDb > 5.9f, "meter reports limiter gain reduction");
+    Check(meter.channelCount == 2, "meter reports channel count");
+    Check(meter.channelPeak[0] > 0.49f && meter.channelPeak[1] > 0.49f,
+        "meter reports per-channel peaks");
+
+    engine.ResetMeters();
+    const auto reset = engine.Meters();
+    Check(reset.clipCount == 0 && reset.inputPeak == 0.0f, "meter reset clears the snapshot");
+}
+
+void TestClipCounter() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.masterGainDb = 6.0f;
+    Check(engine.Configure(config, error), "configure clip counter");
+
+    BedFixture fixture(LayoutId::Stereo, {1.0f, 1.0f}, 16);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process clipped frame");
+    const auto meter = engine.Meters();
+    Check(meter.clipCount == 32, "clip counter counts over-full samples");
+    Check(meter.outputPeak > 1.9f, "clip counter sees the boosted peak");
+}
+
 void TestInvalidConfig() {
     SpatialEngine engine;
     std::string error;
@@ -302,9 +405,14 @@ int main() {
     TestElementGain();
     TestBassManagement();
     TestLimiter();
+    TestBedPolicyOverride();
+    TestMonoMonitor();
+    TestObjectWidthScale();
+    TestMeter();
+    TestClipCounter();
     TestInvalidConfig();
     if (failures == 0) {
-        std::printf("[spatial-engine-test] PASS: frame + bed + object + HOA + binaural + bass + limiter\n");
+        std::printf("[spatial-engine-test] PASS: frame + bed + object + HOA + binaural + bass + limiter + monitor + meter\n");
         return 0;
     }
     return 1;

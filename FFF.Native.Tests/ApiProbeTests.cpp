@@ -129,7 +129,10 @@ int main() {
             render.masterGainDb != 0.0f || render.bassManagement != 0u ||
             render.bassCrossoverHz != 80.0f || render.limiter != 0u ||
             render.limiterThresholdDb != -1.0f || render.limiterReleaseMs != 120.0f ||
-            render.hrtfHeadWidthScale != 1.0f || render.hrtfItdScale != 1.0f)
+            render.hrtfHeadWidthScale != 1.0f || render.hrtfItdScale != 1.0f ||
+            render.bedPolicy != 0u || render.hoaMaxOrder != 2u ||
+            render.objectWidthScale != 1.0f || render.objectDivergenceScale != 1.0f ||
+            render.monoMonitor != 0u)
             ++failures;
 
         FFF3FPSpatialRenderConfig badRenderVersion = render;
@@ -153,6 +156,11 @@ int main() {
         tuned.hrtfHeadWidthScale = 1.25f;
         tuned.hrtfCrossfeed = 0.2f;
         tuned.masterGainDb = 999.0f;   // clamped to +24
+        tuned.bedPolicy = 2;           // downmix
+        tuned.hoaMaxOrder = 9;         // clamped to 2
+        tuned.objectWidthScale = 3.0f; // clamped to 2
+        tuned.objectDivergenceScale = 1.5f;
+        tuned.monoMonitor = 1;
         const auto renderWrite = FFF3FP_SetSpatialRenderConfig(player, &tuned);
         FFF3FPSpatialRenderConfig echo{};
         echo.size = sizeof(echo);
@@ -165,7 +173,9 @@ int main() {
             echo.bassCrossoverHz != 120.0f || echo.bassGainDb != 3.0f ||
             echo.limiter != 1u || echo.limiterThresholdDb != -3.0f ||
             echo.limiterReleaseMs != 200.0f || echo.hrtfHeadWidthScale != 1.25f ||
-            echo.hrtfCrossfeed != 0.2f)
+            echo.hrtfCrossfeed != 0.2f || echo.bedPolicy != 2u ||
+            echo.hoaMaxOrder != 2u || echo.objectWidthScale != 2.0f ||
+            echo.objectDivergenceScale != 1.5f || echo.monoMonitor != 1u)
             ++failures;
 
         FFF3FPSpatialRenderCapabilities capabilities{};
@@ -180,7 +190,27 @@ int main() {
             capabilities.bassManagement != 1u || capabilities.limiter != 1u ||
             capabilities.hrtf != 1u || capabilities.headphone != 0u ||
             capabilities.headTracking != 0u || capabilities.roomCorrection != 0u ||
-            capabilities.loudness != 0u)
+            capabilities.loudness != 0u || capabilities.bedPolicy != 1u ||
+            capabilities.hoa != 1u || capabilities.objectWidth != 1u ||
+            capabilities.objectDivergence != 1u || capabilities.meter != 1u ||
+            capabilities.monoMonitor != 1u)
+            ++failures;
+
+        FFF3FPSpatialRenderMeter meter{};
+        meter.size = sizeof(meter);
+        const auto meterRead = FFF3FP_GetSpatialRenderMeter(player, &meter);
+        std::printf("renderMeter=%d size=%u channels=%u peak=%.3f clip=%u\n",
+            static_cast<int>(meterRead), meter.size, meter.channelCount,
+            meter.inputPeak, meter.clipCount);
+        if (meterRead != FFFResult::Success ||
+            meter.size != sizeof(meter) ||
+            meter.version != FFF3FP_SPATIAL_RENDER_API_VERSION ||
+            meter.channelCount != 0u || meter.inputPeak != 0.0f ||
+            meter.clipCount != 0u)
+            ++failures;
+        if (FFF3FP_ResetSpatialRenderMeter(player) != FFFResult::Success)
+            ++failures;
+        if (FFF3FP_GetSpatialRenderMeter(player, nullptr) != FFFResult::InvalidArgument)
             ++failures;
 
         if (FFF3FP_SetSpatialRenderConfig(player, nullptr) != FFFResult::InvalidArgument)

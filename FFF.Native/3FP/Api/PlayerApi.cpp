@@ -581,6 +581,15 @@ FFFResult FFF3FP_GetSpatialRenderCapabilities(const FFF3FPHandle player,
     return player ? static_cast<PlayerSession*>(player)->GetSpatialRenderCapabilities(capabilities)
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetSpatialRenderMeter(const FFF3FPHandle player,
+    FFF3FPSpatialRenderMeter* const meter) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialRenderMeter(meter)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_ResetSpatialRenderMeter(const FFF3FPHandle player) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->ResetSpatialRenderMeter()
+                  : FFFResult::InvalidArgument;
+}
 // Neutral frame side-data ring. Additive like the entry points above, so
 // PlayerApiVersion is unchanged and hosts resolve it through GetProcAddress.
 // The side data type is a plain number and the payload is copied untouched:

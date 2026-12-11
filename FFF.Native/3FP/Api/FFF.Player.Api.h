@@ -1134,6 +1134,13 @@ FFF3FP_API FFFResult FFF3FP_SetSpatialRenderConfig(FFF3FPHandle player,
 // room/loudness/head-tracking bits stay zero until their nodes exist.
 FFF3FP_API FFFResult FFF3FP_GetSpatialRenderCapabilities(FFF3FPHandle player,
     FFF3FPSpatialRenderCapabilities* capabilities) noexcept;
+// Last rendered frame's meter snapshot. Updated by the session worker after each
+// spatial Process(), so it is safe to poll from the UI thread. `meter->size` must
+// be zero or at least sizeof(FFF3FPSpatialRenderMeter). Reset zeroes the snapshot
+// and the cumulative clip counter.
+FFF3FP_API FFFResult FFF3FP_GetSpatialRenderMeter(FFF3FPHandle player,
+    FFF3FPSpatialRenderMeter* meter) noexcept;
+FFF3FP_API FFFResult FFF3FP_ResetSpatialRenderMeter(FFF3FPHandle player) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;

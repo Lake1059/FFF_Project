@@ -3976,7 +3976,8 @@ bool SanitizeSpatialRenderConfig(FFF3FPSpatialRenderConfig& config) noexcept {
             config.masterGainDb, config.hrtfHeadWidthScale, config.hrtfEarHeight,
             config.hrtfItdScale, config.hrtfBrightnessDb, config.hrtfCrossfeed,
             config.bassCrossoverHz, config.bassGainDb, config.limiterThresholdDb,
-            config.limiterReleaseMs})) {
+            config.limiterReleaseMs, config.objectWidthScale,
+            config.objectDivergenceScale})) {
         return false;
     }
     config.masterGainDb = std::clamp(config.masterGainDb, -96.0f, 24.0f);
@@ -3991,12 +3992,24 @@ bool SanitizeSpatialRenderConfig(FFF3FPSpatialRenderConfig& config) noexcept {
     config.limiter = config.limiter != 0 ? 1u : 0u;
     config.limiterThresholdDb = std::clamp(config.limiterThresholdDb, -60.0f, 0.0f);
     config.limiterReleaseMs = std::clamp(config.limiterReleaseMs, 1.0f, 1000.0f);
+    if (config.bedPolicy > static_cast<std::uint32_t>(FFFPlayer::Spatial::BedPolicy::Off))
+        return false;
+    config.hoaMaxOrder = std::min(config.hoaMaxOrder, 2u);
+    config.monoMonitor = config.monoMonitor != 0 ? 1u : 0u;
+    config.objectWidthScale = std::clamp(config.objectWidthScale, 0.0f, 2.0f);
+    config.objectDivergenceScale = std::clamp(config.objectDivergenceScale, 0.0f, 2.0f);
+    config.reserved = 0;
     return true;
 }
 
 void CopySpatialRenderTuning(const FFF3FPSpatialRenderConfig& source,
     FFFPlayer::Spatial::SpatialRenderConfig& target) noexcept {
     target.masterGainDb = source.masterGainDb;
+    target.bedPolicy = static_cast<FFFPlayer::Spatial::BedPolicy>(source.bedPolicy);
+    target.hoaMaxOrder = source.hoaMaxOrder;
+    target.monoMonitor = source.monoMonitor != 0;
+    target.objectWidthScale = source.objectWidthScale;
+    target.objectDivergenceScale = source.objectDivergenceScale;
     target.hrtfHeadWidthScale = source.hrtfHeadWidthScale;
     target.hrtfEarHeight = source.hrtfEarHeight;
     target.hrtfItdScale = source.hrtfItdScale;
@@ -4016,6 +4029,11 @@ FFF3FPSpatialRenderConfig MakeSpatialRenderConfigAbi(
     out.size = sizeof(out);
     out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
     out.masterGainDb = tuning.masterGainDb;
+    out.bedPolicy = static_cast<std::uint32_t>(tuning.bedPolicy);
+    out.hoaMaxOrder = tuning.hoaMaxOrder;
+    out.monoMonitor = tuning.monoMonitor ? 1u : 0u;
+    out.objectWidthScale = tuning.objectWidthScale;
+    out.objectDivergenceScale = tuning.objectDivergenceScale;
     out.hrtfHeadWidthScale = tuning.hrtfHeadWidthScale;
     out.hrtfEarHeight = tuning.hrtfEarHeight;
     out.hrtfItdScale = tuning.hrtfItdScale;
@@ -4090,17 +4108,65 @@ FFFResult PlayerSession::GetSpatialRenderCapabilities(
     out.bassManagement = 1;
     out.limiter = 1;
     out.hrtf = 1;
+    out.bedPolicy = 1;
+    out.hoa = 1;
+    out.objectWidth = 1;
+    out.objectDivergence = 1;
+    out.meter = 1;
+    out.monoMonitor = 1;
     {
         std::lock_guard lock(spatialRenderMutex_);
         out.headphone = spatialRenderHeadphone_ ? 1u : 0u;
         out.hrtfPersonalization =
             (spatialRenderEndpointReady_ && spatialRenderHeadphone_) ? 1u : 0u;
+        out.outputChannels = spatialRenderOutputChannels_;
+        out.renderChannels = spatialRenderHeadphone_ ? 12u : spatialRenderOutputChannels_;
+        out.sampleRate = spatialRenderSampleRate_;
     }
     // Reserved until the corresponding nodes exist; the GUI must not draw them.
     out.headTracking = 0;
     out.roomCorrection = 0;
     out.loudness = 0;
+    out.reserved = 0;
     *capabilities = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::GetSpatialRenderMeter(
+    FFF3FPSpatialRenderMeter* const meter) noexcept {
+    if (meter == nullptr) return FFFResult::InvalidArgument;
+    if (meter->size != 0 && meter->size < sizeof(FFF3FPSpatialRenderMeter))
+        return FFFResult::InvalidArgument;
+    FFFPlayer::Spatial::SpatialMeter snapshot;
+    {
+        std::lock_guard lock(spatialMeterMutex_);
+        snapshot = spatialMeter_;
+    }
+    FFF3FPSpatialRenderMeter out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    out.channelCount = std::min(snapshot.channelCount, FFF3FP_SPATIAL_RENDER_MAX_CHANNELS);
+    out.clipCount = snapshot.clipCount;
+    out.inputPeak = snapshot.inputPeak;
+    out.outputPeak = snapshot.outputPeak;
+    out.outputRms = snapshot.outputRms;
+    out.limiterGainDb = snapshot.limiterGainDb;
+    out.lfePeak = snapshot.lfePeak;
+    for (std::uint32_t channel = 0; channel < out.channelCount; ++channel)
+        out.channelPeak[channel] = snapshot.channelPeak[channel];
+    *meter = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::ResetSpatialRenderMeter() noexcept {
+    {
+        std::lock_guard lock(spatialMeterMutex_);
+        spatialMeter_ = {};
+    }
+    const auto queued = Enqueue([this] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->ResetMeters();
+    });
+    (void)queued;
     return FFFResult::Success;
 }
 
@@ -4894,6 +4960,8 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
         std::lock_guard lock(spatialRenderMutex_);
         spatialRenderHeadphone_ = applied.headphone;
         spatialRenderEndpointReady_ = true;
+        spatialRenderSampleRate_ = sampleRate;
+        spatialRenderOutputChannels_ = channels;
     }
     return true;
 }
@@ -4903,10 +4971,23 @@ void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
         std::lock_guard lock(spatialRenderMutex_);
         spatialRenderEndpointReady_ = false;
         spatialRenderHeadphone_ = false;
+        spatialRenderSampleRate_ = 0;
+        spatialRenderOutputChannels_ = 0;
+    }
+    {
+        std::lock_guard lock(spatialMeterMutex_);
+        spatialMeter_ = {};
     }
     if (spatialAudioBridge_ == nullptr) return;
     spatialAudioBridge_->Reset();
     spatialAudioBridge_.reset();
+}
+
+void PlayerSession::PublishSpatialMeter() noexcept {
+    if (spatialAudioBridge_ == nullptr) return;
+    const auto meter = spatialAudioBridge_->Meters();
+    std::lock_guard lock(spatialMeterMutex_);
+    spatialMeter_ = meter;
 }
 
 FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
@@ -4919,6 +5000,7 @@ FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
         std::string spatialError;
         if (EnsureSpatialAudioBridge(spatialError) && spatialAudioBridge_->ShouldProcess(frame)) {
             spatialFrame = spatialAudioBridge_->Process(frame, position, spatialError);
+            PublishSpatialMeter();
             if (spatialFrame != nullptr) frame = spatialFrame;
         }
     }
@@ -10212,6 +10294,7 @@ bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept
                 return true;
             }
             AVFrame* rendered = spatialAudioBridge_->ProcessSpatialFrame(spatialFrame, error);
+            PublishSpatialMeter();
             if (rendered == nullptr) {
                 ++snapshot_.decodeErrors;
                 HandleInternalAudioDecodeFailure(FFFResult::FfmpegFailure,
