@@ -10,6 +10,10 @@ Imports System.Windows.Forms
 
 ''' <summary>声航窗口的离屏冒烟：不接播放器，只验证窗口能构建、舞台能绘制、增益控件按路由禁用。</summary>
 Friend Module 声航界面冒烟
+    <DllImport("user32.dll")>
+    Private Function SetForegroundWindow(hWnd As IntPtr) As Boolean
+    End Function
+
     Friend Function 运行() As Integer
         Dim 失败 As Integer = 0
         ' 与播放器一致：按 PerMonitorV2 建窗，否则 150% 缩放下窗口与截图都会错位。
@@ -279,6 +283,11 @@ Friend Module 声航界面冒烟
                 Application.DoEvents()
                 Thread.Sleep(100)
             Next
+            SetForegroundWindow(渲染窗口.Handle)
+            渲染窗口.Activate()
+            渲染窗口.BringToFront()
+            Application.DoEvents()
+            Thread.Sleep(300)
             Dim 渲染图 As New Bitmap(渲染窗口.ClientSize.Width, 渲染窗口.ClientSize.Height)
             Using g = Graphics.FromImage(渲染图)
                 g.CopyFromScreen(渲染窗口.PointToScreen(Point.Empty), Point.Empty, 渲染窗口.ClientSize)
@@ -295,6 +304,10 @@ Friend Module 声航界面冒烟
                     Application.DoEvents()
                     Thread.Sleep(60)
                 Next
+                SetForegroundWindow(渲染窗口.Handle)
+                渲染窗口.Activate()
+                Application.DoEvents()
+                Thread.Sleep(200)
                 Dim 底部图 As New Bitmap(渲染窗口.ClientSize.Width, 渲染窗口.ClientSize.Height)
                 Using g = Graphics.FromImage(底部图)
                     g.CopyFromScreen(渲染窗口.PointToScreen(Point.Empty), Point.Empty, 渲染窗口.ClientSize)
