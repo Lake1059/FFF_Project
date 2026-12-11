@@ -9,12 +9,12 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 应用增益 As Action(Of UInteger, Single)
     Private ReadOnly 渲染 As 声航渲染接口
     Private ReadOnly 舞台 As New 声航舞台控件()
-    Private ReadOnly 选项卡 As New TabControl()
+    Private ReadOnly 选项卡 As New LakeUI.ModernTabControl()
     Friend ReadOnly 渲染页控件 As New 声航渲染页()
     Private ReadOnly 路由标签 As New Label()
-    Friend ReadOnly 元素列表 As New ListBox()
+    Friend ReadOnly 元素列表 As New LakeUI.ModernListBox()
     Private ReadOnly 增益标签 As New Label()
-    Friend ReadOnly 增益条 As New TrackBar()
+    Friend ReadOnly 增益条 As New LakeUI.ExcellentTrackBar()
     Private ReadOnly 提示标签 As New Label()
     Private ReadOnly 状态标签 As New Label()
     Private ReadOnly 刷新计时器 As New Timer()
@@ -41,6 +41,8 @@ Friend NotInheritable Class Form声航
         BackColor = Color.FromArgb(14, 17, 22)
         ForeColor = Color.White
         StartPosition = FormStartPosition.CenterParent
+        AutoScaleDimensions = New SizeF(96.0F, 96.0F)
+        AutoScaleMode = AutoScaleMode.Dpi
         MinimumSize = New Size(760, 520)
         Size = New Size(980, 640)
         DoubleBuffered = True
@@ -60,27 +62,32 @@ Friend NotInheritable Class Form声航
     Private Sub 构建界面()
         选项卡.Dock = DockStyle.Fill
         选项卡.Margin = New Padding(0)
-        选项卡.Padding = New Point(14, 6)
-        选项卡.DrawMode = TabDrawMode.OwnerDrawFixed
-        选项卡.ItemSize = New Size(96, 30)
-        选项卡.SizeMode = TabSizeMode.Fixed
-        AddHandler 选项卡.DrawItem, AddressOf 绘制选项卡
+        选项卡.TabStripHeight = 36
+        选项卡.TabStripBackColor = Color.FromArgb(14, 17, 22)
+        选项卡.ContentBackColor = Color.FromArgb(14, 17, 22)
+        选项卡.ContentBorderWidth = 0
+        选项卡.TabStripPadding = New Padding(12, 4, 12, 0)
+        选项卡.TabItemMinWidth = 92
+        选项卡.TabItemSpacing = 4
+        选项卡.TabItemBorderRadius = 6
+        选项卡.TabItemForeColor = Color.FromArgb(150, 160, 172)
+        选项卡.TabItemSelectedForeColor = Color.FromArgb(235, 240, 245)
+        选项卡.TabItemSelectedBackColor = Color.FromArgb(40, 220, 220, 220)
+        选项卡.TabItemHoverBackColor = Color.FromArgb(20, 220, 220, 220)
+        选项卡.IndicatorColor = Color.FromArgb(120, 235, 240)
+        选项卡.IndicatorHeight = 2
+        选项卡.IndicatorPadding = 12
         Controls.Add(选项卡)
 
-        Dim 场景页 As New TabPage("场景") With {
+        Dim 场景容器 As New Panel With {
+            .Dock = DockStyle.Fill,
             .BackColor = Color.FromArgb(14, 17, 22),
-            .Padding = New Padding(0)
+            .Margin = New Padding(0)
         }
-        Dim 渲染页 As New TabPage("渲染") With {
-            .BackColor = Color.FromArgb(14, 17, 22),
-            .Padding = New Padding(0)
-        }
-        选项卡.TabPages.Add(场景页)
-        选项卡.TabPages.Add(渲染页)
 
         舞台.Dock = DockStyle.Fill
         舞台.Margin = New Padding(0)
-        场景页.Controls.Add(舞台)
+        场景容器.Controls.Add(舞台)
 
         Dim 侧栏 As New TableLayoutPanel With {
             .Dock = DockStyle.Right,
@@ -98,10 +105,16 @@ Friend NotInheritable Class Form声航
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 28.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 42.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
-        场景页.Controls.Add(侧栏)
+        场景容器.Controls.Add(侧栏)
 
         渲染页控件.Dock = DockStyle.Fill
-        渲染页.Controls.Add(渲染页控件)
+        选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("场景") With {
+            .BoundControl = 场景容器
+        })
+        选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("渲染") With {
+            .BoundControl = 渲染页控件
+        })
+        选项卡.SelectedIndex = 0
 
         状态标签.Dock = DockStyle.Bottom
         状态标签.Height = 30
@@ -139,10 +152,17 @@ Friend NotInheritable Class Form声航
 
         元素列表.Dock = DockStyle.Fill
         元素列表.Margin = New Padding(0)
-        元素列表.BackColor = Color.FromArgb(26, 31, 38)
-        元素列表.ForeColor = Color.White
-        元素列表.BorderStyle = BorderStyle.None
-        元素列表.IntegralHeight = False
+        元素列表.BackColor = Color.Transparent
+        元素列表.BackColor1 = Color.FromArgb(20, 24, 30)
+        元素列表.BorderColor = Color.FromArgb(38, 46, 56)
+        元素列表.BorderSize = 0
+        元素列表.BorderRadius = 8
+        元素列表.ItemHeight = 30
+        元素列表.ItemPaddingLeft = 10
+        元素列表.ItemHoverColor = Color.FromArgb(20, 220, 220, 220)
+        元素列表.ItemSelectedColor = Color.FromArgb(40, 220, 220, 220)
+        元素列表.ForeColor = Color.FromArgb(220, 228, 236)
+        元素列表.Font = New Font("Microsoft YaHei UI", 9.0F)
         AddHandler 元素列表.SelectedIndexChanged, AddressOf 选择变化
         侧栏.Controls.Add(元素列表, 0, 3)
 
@@ -155,15 +175,25 @@ Friend NotInheritable Class Form声航
 
         增益条.Dock = DockStyle.Fill
         增益条.Margin = New Padding(0)
-        增益条.Minimum = -240
-        增益条.Maximum = 120
-        增益条.TickFrequency = 30
-        增益条.SmallChange = 1
-        增益条.LargeChange = 6
-        增益条.Value = 0
+        增益条.Minimum = -24.0R
+        增益条.Maximum = 12.0R
+        增益条.SmallChange = 0.1R
+        增益条.LargeChange = 0.6R
+        增益条.Value = 0.0R
         增益条.Enabled = False
+        增益条.TrackColor = Color.FromArgb(120, 255, 255, 255)
+        增益条.TrackFillColor = Color.Transparent
+        增益条.TrackThickness = 6
+        增益条.TrackRadius = 3
+        增益条.ThumbColor = Color.OliveDrab
+        增益条.ThumbBorderWidth = 0
+        增益条.ThumbWidth = 38
+        增益条.ThumbHeight = 28
+        增益条.ThumbTextMode = LakeUI.ExcellentTrackBar.ThumbTextModeEnum.Value
+        增益条.ThumbTextDecimalPlaces = 1
+        增益条.ThumbTextColor = Color.White
         AddHandler 增益条.MouseDown, Sub() 正在拖动增益 = True
-        AddHandler 增益条.Scroll, AddressOf 增益变化
+        AddHandler 增益条.ValueChanged, AddressOf 增益变化
         AddHandler 增益条.MouseUp, AddressOf 提交增益
         侧栏.Controls.Add(增益条, 0, 5)
 
@@ -173,25 +203,6 @@ Friend NotInheritable Class Form声航
         提示标签.ForeColor = Color.FromArgb(140, 150, 162)
         提示标签.Text = "IAMF 原生内容可调元素增益；授权模块内容由模块自己渲染，这里只读。"
         侧栏.Controls.Add(提示标签, 0, 6)
-    End Sub
-
-    Private Sub 绘制选项卡(sender As Object, e As DrawItemEventArgs)
-        Dim 控件 = DirectCast(sender, TabControl)
-        If e.Index < 0 OrElse e.Index >= 控件.TabPages.Count Then Return
-        Dim 选中 = 控件.SelectedIndex = e.Index
-        Using 刷 As New SolidBrush(If(选中,
-                Color.FromArgb(20, 24, 30), Color.FromArgb(11, 14, 18)))
-            e.Graphics.FillRectangle(刷, e.Bounds)
-        End Using
-        If 选中 Then
-            Using 笔 As New Pen(Color.FromArgb(120, 235, 240), 2.0F)
-                e.Graphics.DrawLine(笔, e.Bounds.Left + 12, e.Bounds.Bottom - 2,
-                    e.Bounds.Right - 12, e.Bounds.Bottom - 2)
-            End Using
-        End If
-        TextRenderer.DrawText(e.Graphics, 控件.TabPages(e.Index).Text, 控件.Font,
-            e.Bounds, If(选中, Color.FromArgb(120, 235, 240), Color.FromArgb(150, 160, 172)),
-            TextFormatFlags.HorizontalCenter Or TextFormatFlags.VerticalCenter)
     End Sub
 
     ''' <summary>渲染页只读回读：读写都走同一套可选导出，旧内核时整页禁用。</summary>
@@ -238,14 +249,14 @@ Friend NotInheritable Class Form声航
         正在刷新 = True
         Try
             Dim 保留 = 元素列表.SelectedIndex
-            元素列表.BeginUpdate()
-            元素列表.Items.Clear()
+            Dim 名称列表 As New List(Of String)
             If 场景 IsNot Nothing Then
                 For Each 源 In 场景.源列表
-                    元素列表.Items.Add(源.简短名称)
+                    名称列表.Add(源.简短名称)
                 Next
             End If
-            元素列表.EndUpdate()
+            元素列表.Items.Clear()
+            元素列表.Items.AddRange(名称列表)
             If 元素列表.Items.Count > 0 Then
                 元素列表.SelectedIndex = Math.Clamp(保留, 0, 元素列表.Items.Count - 1)
             End If
@@ -287,7 +298,7 @@ Friend NotInheritable Class Form声航
         Dim 索引 = 元素列表.SelectedIndex
         If 索引 < 0 OrElse 索引 >= 当前场景.源列表.Count Then Return
         当前元素 = 当前场景.源列表(索引)
-        增益条.Value = Math.Clamp(CInt(Math.Round(当前元素.增益Db * 10.0F)), 增益条.Minimum, 增益条.Maximum)
+        增益条.Value = Math.Clamp(CDbl(当前元素.增益Db), 增益条.Minimum, 增益条.Maximum)
         更新增益控件()
     End Sub
 
@@ -296,7 +307,7 @@ Friend NotInheritable Class Form声航
         增益条.Enabled = 可编辑
         增益标签.Text = If(当前元素 Is Nothing,
             "元素增益 —",
-            $"元素增益 {增益条.Value / 10.0R:0.0} dB")
+            $"元素增益 {增益条.Value:0.0} dB")
         提示标签.Text = If(可编辑,
             "拖动后松开写入内核；范围由 IAMF 元素声明限制，越界会被拒绝。",
             If(当前场景 IsNot Nothing AndAlso 当前场景.路由 = 声航路由.模块授权,
@@ -305,21 +316,38 @@ Friend NotInheritable Class Form声航
     End Sub
 
     Private Sub 增益变化(sender As Object, e As EventArgs)
-        增益标签.Text = $"元素增益 {增益条.Value / 10.0R:0.0} dB"
+        增益标签.Text = $"元素增益 {增益条.Value:0.0} dB"
     End Sub
 
     Friend Sub 提交增益(sender As Object, e As EventArgs)
         正在拖动增益 = False
         If 当前元素 Is Nothing OrElse 当前场景 Is Nothing OrElse Not 当前场景.可编辑IAMF增益 Then Return
-        应用增益(当前元素.标识, 增益条.Value / 10.0F)
+        应用增益(当前元素.标识, CSng(增益条.Value))
     End Sub
 
     Private 已释放计时器 As Boolean
+    Private 已应用DPI缩放 As Boolean
+    Protected Overrides Sub OnLoad(e As EventArgs)
+        MyBase.OnLoad(e)
+        ' 代码建窗不会带设计器里的 96 DPI 基准；补一次，避免 150% 下固定布局被压扁。
+        If Not 已应用DPI缩放 Then
+            已应用DPI缩放 = True
+            AutoScaleDimensions = New SizeF(96.0F, 96.0F)
+            PerformAutoScale()
+        End If
+    End Sub
+
     Protected Overrides Sub Dispose(disposing As Boolean)
         If disposing AndAlso Not 已释放计时器 Then
             已释放计时器 = True
             刷新计时器.Stop()
             刷新计时器.Dispose()
+            ' LakeUI 标签页在窗体隐藏时会重新显示绑定控件，先解绑避免碰到已释放的页。
+            If Not 选项卡.IsDisposed Then
+                For Each 项 In 选项卡.Items
+                    项.BoundControl = Nothing
+                Next
+            End If
         End If
         MyBase.Dispose(disposing)
     End Sub

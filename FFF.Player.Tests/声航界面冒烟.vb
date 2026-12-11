@@ -3,12 +3,30 @@ Imports System.Drawing
 Imports System.Drawing.Imaging
 Imports System.IO
 Imports System.Runtime.InteropServices
+Imports System.Threading
 Imports System.Windows.Forms
 
 ''' <summary>声航窗口的离屏冒烟：不接播放器，只验证窗口能构建、舞台能绘制、增益控件按路由禁用。</summary>
 Friend Module 声航界面冒烟
     Friend Function 运行() As Integer
         Dim 失败 As Integer = 0
+        ' 与播放器一致：按 PerMonitorV2 建窗，否则 150% 缩放下窗口与截图都会错位。
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2)
+        AddHandler Application.ThreadException,
+            Sub(sender, e)
+                Console.WriteLine("THREAD-EX: " & e.Exception.ToString())
+                失败 += 1
+            End Sub
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException)
+        ' 测试进程不跑 Application.Run；手动装同步上下文，LakeUI 的 PrecisionTimer 才会走异步 Join。
+        SynchronizationContext.SetSynchronizationContext(New WindowsFormsSynchronizationContext())
+        ' LakeUI 控件走 GPU 绘制；测试进程没有 MyApplication_Startup，先手动选定后端。
+        Try
+            LakeUI.GlobalOptions.SetRenderBackendAsync(LakeUI.RenderBackend.Direct3D11).
+                GetAwaiter().GetResult()
+        Catch ex As Exception
+            Console.WriteLine($"WARN LakeUI 后端初始化失败：{ex.Message}")
+        End Try
         ' 托管结构与 C 侧 FFF3FPSpatialRenderConfig/Capabilities 必须逐字节一致。
         If Marshal.SizeOf(Of 原生空间渲染配置)() <> 56 Then
             Console.WriteLine($"FAIL 原生空间渲染配置大小 {Marshal.SizeOf(Of 原生空间渲染配置)()} != 56")
@@ -36,15 +54,21 @@ Friend Module 声航界面冒烟
                 已应用增益 = 增益
             End Sub)
             窗口.StartPosition = FormStartPosition.Manual
-            窗口.Location = New Point(-32000, -32000)
+            窗口.Location = New Point(0, 0)
+            窗口.TopMost = True
             窗口.Size = New Size(980, 640)
             窗口.Show()
+            For i = 1 To 40
+                Application.DoEvents()
+                If LakeUI.GlobalOptions.ActiveBackend.HasValue Then Exit For
+                Thread.Sleep(100)
+            Next
             Application.DoEvents()
             窗口.刷新场景()
             Application.DoEvents()
 
-            Dim 选项卡 = 窗口.Controls.OfType(Of TabControl)().FirstOrDefault()
-            If 选项卡 Is Nothing OrElse 选项卡.TabPages.Count <> 2 Then
+            Dim 选项卡 = 窗口.Controls.OfType(Of LakeUI.ModernTabControl)().FirstOrDefault()
+            If 选项卡 Is Nothing OrElse 选项卡.Items.Count <> 2 Then
                 Console.WriteLine("FAIL 声航窗口缺少场景/渲染两页")
                 失败 += 1
             End If
@@ -62,15 +86,17 @@ Friend Module 声航界面冒烟
             End If
 
             窗口.元素列表.SelectedIndex = 0
-            窗口.增益条.Value = 30
+            窗口.增益条.Value = 3.0R
             窗口.提交增益(Nothing, EventArgs.Empty)
             If 已应用标识 <> 1UI OrElse Math.Abs(已应用增益 - 3.0F) > 0.01F Then
                 Console.WriteLine($"FAIL 增益提交 id={已应用标识} gain={已应用增益}")
                 失败 += 1
             End If
 
-            Dim 图 As New Bitmap(980, 640)
-            窗口.DrawToBitmap(图, New Rectangle(0, 0, 980, 640))
+            Dim 图 As New Bitmap(窗口.ClientSize.Width, 窗口.ClientSize.Height)
+            Using g = Graphics.FromImage(图)
+                g.CopyFromScreen(窗口.PointToScreen(Point.Empty), Point.Empty, 窗口.ClientSize)
+            End Using
             Dim 路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-ui.png")
             图.Save(路径, ImageFormat.Png)
             图.Dispose()
@@ -138,7 +164,9 @@ Friend Module 声航界面冒烟
         Using 渲染窗口 As New Form声航(Function() Nothing,
             Sub(标识, 增益) 失败 += 1, 假渲染)
             渲染窗口.StartPosition = FormStartPosition.Manual
-            渲染窗口.Location = New Point(-32000, -32000)
+            渲染窗口.Location = New Point(0, 0)
+            渲染窗口.TopMost = True
+            渲染窗口.Size = New Size(980, 900)
             渲染窗口.Show()
             Application.DoEvents()
             渲染窗口.刷新场景()
@@ -168,12 +196,16 @@ Friend Module 声航界面冒烟
                 失败 += 1
             End If
 
-            Dim 渲染选项卡 = 渲染窗口.Controls.OfType(Of TabControl)().First()
+            Dim 渲染选项卡 = 渲染窗口.Controls.OfType(Of LakeUI.ModernTabControl)().First()
             渲染选项卡.SelectedIndex = 1
-            渲染窗口.Size = New Size(980, 900)
-            Application.DoEvents()
-            Dim 渲染图 As New Bitmap(980, 900)
-            渲染窗口.DrawToBitmap(渲染图, New Rectangle(0, 0, 980, 900))
+            For i = 1 To 20
+                Application.DoEvents()
+                Thread.Sleep(100)
+            Next
+            Dim 渲染图 As New Bitmap(渲染窗口.ClientSize.Width, 渲染窗口.ClientSize.Height)
+            Using g = Graphics.FromImage(渲染图)
+                g.CopyFromScreen(渲染窗口.PointToScreen(Point.Empty), Point.Empty, 渲染窗口.ClientSize)
+            End Using
             Dim 渲染路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-render.png")
             渲染图.Save(渲染路径, ImageFormat.Png)
             渲染图.Dispose()
