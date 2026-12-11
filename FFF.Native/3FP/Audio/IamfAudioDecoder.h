@@ -7,6 +7,11 @@
 #include <vector>
 
 #include "3FP/Api/FFF.Player.Api.h"
+#include "3FP/Spatial/SpatialTypes.h"
+
+#if FFF_WITH_LIBIAMF
+#include "IAMF_decoder.h"
+#endif
 
 struct AVFrame;
 struct AVFormatContext;
@@ -131,6 +136,17 @@ public:
     bool SetElementGain(std::uint32_t elementId, float gainDb) noexcept;
     bool GetElementGain(std::uint32_t elementId, float& gainDb) const noexcept;
 
+    /// Optional per-element spatial sink. When set, every decoded frame also
+    /// produces a SpatialFrame carrying the reconstructed IAMF audio elements
+    /// (bed / HOA / object) before libiamf's renderer and mixer. The PCM
+    /// pointers are valid only for the duration of the callback; copy anything
+    /// that must outlive it. The normal AVFrame output still runs, so callers
+    /// must choose one path rather than mixing both.
+    using SpatialFrameSink =
+        std::function<void(const FFFPlayer::Spatial::SpatialFrame&)>;
+    void SetSpatialFrameSink(SpatialFrameSink sink) { spatialSink_ = std::move(sink); }
+    bool HasSpatialFrameSink() const noexcept { return static_cast<bool>(spatialSink_); }
+
 private:
     /// Wraps `producedSamples` of interleaved S16 PCM from pcm_ into an AVFrame
     /// and hands it to `sink`. Shared by Decode and the flush path.
@@ -147,6 +163,31 @@ private:
     /// IAMF_StreamInfo. Kept as a void* so this header needs no libiamf types.
     void CaptureElementInfo(const void* streamInfo) noexcept;
     void Close() noexcept;
+
+#if FFF_WITH_LIBIAMF
+    static void ElementTapThunk(void* user, const iamf_element_tap_info_t* info) noexcept;
+    void OnElementTap(const iamf_element_tap_info_t& info);
+#endif
+    void BeginTapFrame() noexcept;
+    void EmitSpatialFrame(std::int64_t pts100ns, std::uint32_t frameCount = 0);
+
+    struct TapElementData {
+        std::uint32_t id = 0;
+        std::uint32_t type = 0;
+        std::uint32_t channels = 0;
+        std::uint32_t frames = 0;
+        std::uint32_t layout = 0;
+        std::uint32_t numObjects = 0;
+        float position[3]{};
+        float gainDb = 0.0f;
+        std::vector<float> pcm;
+        std::vector<const float*> planes;
+    };
+    std::vector<TapElementData> tapElements_;
+    std::uint32_t tapFrames_ = 0;
+    std::uint32_t tapSampleRate_ = 0;
+    std::uint32_t tapChannels_ = 0;
+    SpatialFrameSink spatialSink_;
 
     void* handle_ = nullptr;
     // Interleaved output buffer, sized from libiamf's own max_frame_size.

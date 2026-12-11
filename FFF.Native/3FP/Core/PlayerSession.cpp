@@ -9972,9 +9972,30 @@ void PlayerSession::PumpIamfAudio() noexcept {
     // push audio ahead of the clock just as it would for any other codec.
     constexpr int MaxFramesPerPump = 16;
     std::vector<std::pair<AVFrame*, std::int64_t>> frames;
+    // Per-element IAMF output. The reference decoder's tap hands us the
+    // reconstructed Bed/Object/HOA elements before its own renderer, so 3FP can
+    // render them through the same SpatialEngine used by every other input.
+    // The tap is installed only for this pump; if the bridge cannot render a
+    // frame (rate mismatch, object layout), the normal libiamf PCM stays in use.
+    std::vector<std::pair<AVFrame*, std::int64_t>> renderedFrames;
+    std::string renderError;
+    if (EnsureSpatialAudioBridge(renderError)) {
+        iamfDecoder_->SetSpatialFrameSink(
+            [this, &renderedFrames](const FFFPlayer::Spatial::SpatialFrame& frame) {
+                std::string error;
+                AVFrame* output = spatialAudioBridge_->ProcessSpatialFrame(frame, error);
+                if (output == nullptr) return;
+                output->pts = frame.pts;
+                renderedFrames.emplace_back(output, frame.pts);
+            });
+    } else {
+        iamfDecoder_->SetSpatialFrameSink(nullptr);
+    }
     bool atEnd = false;
     std::string error;
     if (!iamfDecoder_->PumpFile(MaxFramesPerPump, frames, atEnd, error)) {
+        iamfDecoder_->SetSpatialFrameSink(nullptr);
+        for (auto& entry : renderedFrames) av_frame_free(&entry.first);
         // Decoding can fail *after* the stream looked openable: libiamf reports
         // some unsupported carriages only once it reaches the audio frames.
         // Falling back keeps the track audible -- without it the file would go
@@ -9983,6 +10004,17 @@ void PlayerSession::PumpIamfAudio() noexcept {
         FallBackFromIamf(error);
         return;
     }
+    iamfDecoder_->SetSpatialFrameSink(nullptr);
+    // One spatial frame is emitted per decoded frame. Only replace the final
+    // libiamf PCM when every frame rendered: a partial replacement would make
+    // the element path and the legacy path interleave and double-render.
+    if (!renderedFrames.empty() && renderedFrames.size() == frames.size()) {
+        for (auto& entry : frames) av_frame_free(&entry.first);
+        frames = std::move(renderedFrames);
+        renderedFrames.clear();
+        PublishSpatialMeter();
+    }
+    for (auto& entry : renderedFrames) av_frame_free(&entry.first);
     // The content layout only becomes known once libiamf has configured, which happens
     // inside this first PumpFile -- so TryOpenIamfAudioDecoder cannot publish it at open
     // time and the snapshot would carry 0 forever. Read it *after* the pump, on the one
@@ -9991,8 +10023,13 @@ void PlayerSession::PumpIamfAudio() noexcept {
     // saw 0, while the configure that follows sets 8 for a 7.1 file.
     if (snapshot_.iamfContentChannels == 0) {
         const auto contentChannels = iamfDecoder_->ContentChannels();
-        if (contentChannels > 0)
+        if (contentChannels > 0) {
             snapshot_.iamfContentChannels = static_cast<std::uint32_t>(contentChannels);
+            // GetSnapshot reads publishedSnapshot_, not snapshot_; without this
+            // the field stayed zero until the next unrelated publish (and a
+            // short file could finish before one happened).
+            PublishSnapshot();
+        }
     }
     // Publish the element table for the API side. The decoder owns the handles;
     // the cache is a plain copy guarded by spatialElementMutex_, so a host can

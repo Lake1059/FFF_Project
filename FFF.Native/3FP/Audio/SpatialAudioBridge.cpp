@@ -12,6 +12,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 
 namespace FFFPlayer::Spatial {
 namespace {
@@ -107,6 +108,24 @@ struct SpatialAudioBridge::Impl {
     std::vector<const float*> planes;
     SpatialFrame frame;
 
+    // Per-element resamplers for the IAMF / module path. A fresh SwrContext per
+    // frame would discard the filter delay at every boundary (audible clicks on
+    // 44.1 kHz content routed to a 48 kHz endpoint), so each element keeps its
+    // own state for as long as its id/channel count stays the same.
+    struct ElementResampler {
+        SwrContext* converter = nullptr;
+        AVChannelLayout layout{};
+        int channels = 0;
+        int inputRate = 0;
+        int outputRate = 0;
+
+        ~ElementResampler() {
+            if (converter != nullptr) swr_free(&converter);
+            av_channel_layout_uninit(&layout);
+        }
+    };
+    std::map<std::uint64_t, ElementResampler> elementResamplers;
+
     ~Impl() {
         if (swr != nullptr) swr_free(&swr);
         av_channel_layout_uninit(&swrInputLayout);
@@ -119,6 +138,7 @@ struct SpatialAudioBridge::Impl {
         swrInputRate = 0;
         converted.clear();
         planes.clear();
+        elementResamplers.clear();
     }
 };
 
@@ -269,9 +289,13 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
         }
         impl_->converted.resize(static_cast<std::size_t>(channels));
         for (auto& plane : impl_->converted) plane.resize(static_cast<std::size_t>(capacity));
-        std::array<std::uint8_t*, AV_NUM_DATA_POINTERS> output{};
+        // IAMF presentations can carry more than AV_NUM_DATA_POINTERS channels
+        // (a 7.1.4 presentation is 12), so the output pointer table must grow
+        // with the source. A fixed std::array here overran the stack on the
+        // final libiamf PCM whenever the element path was not used.
+        std::vector<std::uint8_t*> output(static_cast<std::size_t>(channels));
         for (int channel = 0; channel < channels; ++channel) {
-            output[channel] = reinterpret_cast<std::uint8_t*>(
+            output[static_cast<std::size_t>(channel)] = reinterpret_cast<std::uint8_t*>(
                 impl_->converted[static_cast<std::size_t>(channel)].data());
         }
         const auto produced = swr_convert(impl_->swr, output.data(), capacity,
@@ -340,12 +364,135 @@ AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
         error = "SpatialAudioBridge: not configured";
         return nullptr;
     }
-    if (frame.sampleRate != impl_->config.sampleRate) {
-        error = "SpatialAudioBridge: spatial frame sample rate does not match the endpoint";
-        return nullptr;
+
+    // IAMF and licensed modules can hand us 44.1 kHz content while the endpoint
+    // runs at 48 kHz. Resample each element before the engine so the spatial
+    // path does not silently fall back to libiamf's final bed on that mismatch.
+    SpatialFrame resampled;
+    SpatialFrame emptyFrame;
+    const SpatialFrame* input = &frame;
+    std::vector<std::vector<std::vector<float>>> resampledPlanes;
+    std::vector<std::vector<const float*>> resampledPointers;
+    if (frame.elements.empty()) {
+        // libiamf's final drain can produce one frame after the last access
+        // unit; it has no element records but still occupies time. Render it as
+        // silence at the endpoint rate so the caller can keep a one-to-one
+        // decoded/rendered frame count instead of falling back to final PCM.
+        emptyFrame = frame;
+        emptyFrame.sampleRate = impl_->config.sampleRate;
+        if (frame.sampleRate != 0 && frame.sampleRate != impl_->config.sampleRate) {
+            const auto scaled = static_cast<std::uint64_t>(frame.frames) *
+                impl_->config.sampleRate;
+            emptyFrame.frames = static_cast<std::uint32_t>(
+                (scaled + frame.sampleRate - 1) / frame.sampleRate);
+        }
+        input = &emptyFrame;
+    } else if (frame.sampleRate != impl_->config.sampleRate) {
+        if (frame.sampleRate == 0) {
+            error = "SpatialAudioBridge: spatial frame has no sample rate";
+            return nullptr;
+        }
+        resampled = frame;
+        resampled.sampleRate = impl_->config.sampleRate;
+        resampled.frames = 0;
+        resampledPlanes.resize(frame.elements.size());
+        resampledPointers.resize(frame.elements.size());
+        std::uint32_t commonFrames = 0;
+        for (std::size_t index = 0; index < frame.elements.size(); ++index) {
+            const auto& source = frame.elements[index];
+            if (source.planar == nullptr || source.channels == 0 || source.frames == 0)
+                continue;
+
+            // The key has to distinguish two object elements that share an IAMF
+            // element id after the decoder splits them: index is stable for a
+            // given presentation and the id keeps a reused index from inheriting
+            // another element's filter state.
+            const auto key = (static_cast<std::uint64_t>(source.id) << 32) |
+                static_cast<std::uint64_t>(index & 0xffffffffu);
+            auto& state = impl_->elementResamplers[key];
+            const bool recreate = state.converter == nullptr ||
+                state.channels != static_cast<int>(source.channels) ||
+                state.inputRate != frame.sampleRate ||
+                state.outputRate != static_cast<int>(impl_->config.sampleRate);
+            if (recreate) {
+                if (state.converter != nullptr) swr_free(&state.converter);
+                av_channel_layout_uninit(&state.layout);
+                av_channel_layout_default(&state.layout,
+                    static_cast<int>(source.channels));
+                const auto allocated = swr_alloc_set_opts2(&state.converter,
+                    &state.layout, AV_SAMPLE_FMT_FLTP,
+                    static_cast<int>(impl_->config.sampleRate),
+                    &state.layout, AV_SAMPLE_FMT_FLTP, frame.sampleRate, 0, nullptr);
+                const auto initialized = allocated >= 0 && state.converter != nullptr
+                    ? swr_init(state.converter) : -1;
+                if (allocated < 0 || initialized < 0) {
+                    if (state.converter != nullptr) swr_free(&state.converter);
+                    av_channel_layout_uninit(&state.layout);
+                    impl_->elementResamplers.erase(key);
+                    error = "SpatialAudioBridge: cannot create element resampler";
+                    return nullptr;
+                }
+                state.channels = static_cast<int>(source.channels);
+                state.inputRate = frame.sampleRate;
+                state.outputRate = static_cast<int>(impl_->config.sampleRate);
+            }
+
+            const auto capacity = swr_get_out_samples(state.converter,
+                static_cast<int>(source.frames));
+            if (capacity <= 0) {
+                error = "SpatialAudioBridge: element resampler returned no capacity";
+                return nullptr;
+            }
+            auto& planes = resampledPlanes[index];
+            planes.resize(source.channels);
+            std::vector<const std::uint8_t*> inputPlanes(source.channels);
+            std::vector<std::uint8_t*> outputPlanes(source.channels);
+            for (std::uint32_t channel = 0; channel < source.channels; ++channel) {
+                planes[channel].resize(static_cast<std::size_t>(capacity));
+                inputPlanes[channel] = reinterpret_cast<const std::uint8_t*>(
+                    source.planar[channel]);
+                outputPlanes[channel] = reinterpret_cast<std::uint8_t*>(
+                    planes[channel].data());
+            }
+            const auto produced = swr_convert(state.converter, outputPlanes.data(),
+                capacity, inputPlanes.data(), static_cast<int>(source.frames));
+            if (produced <= 0) {
+                error = "SpatialAudioBridge: element resampler produced no samples";
+                return nullptr;
+            }
+            commonFrames = std::max(commonFrames,
+                static_cast<std::uint32_t>(produced));
+        }
+        if (commonFrames == 0) {
+            error = "SpatialAudioBridge: every spatial element was empty";
+            return nullptr;
+        }
+        // A converter that has just been created has not accumulated the same
+        // filter delay as its older siblings. Pad the tail, not the head, so all
+        // elements still describe the same time span before the engine mixes
+        // them; the alternative is a hard rejection of the whole frame.
+        for (std::size_t index = 0; index < frame.elements.size(); ++index) {
+            auto& planes = resampledPlanes[index];
+            auto& target = resampled.elements[index];
+            target.frames = commonFrames;
+            if (planes.empty()) {
+                target.planar = nullptr;
+                continue;
+            }
+            auto& pointers = resampledPointers[index];
+            pointers.resize(planes.size());
+            for (std::size_t channel = 0; channel < planes.size(); ++channel) {
+                planes[channel].resize(commonFrames, 0.0f);
+                pointers[channel] = planes[channel].data();
+            }
+            target.planar = pointers.data();
+        }
+        resampled.frames = commonFrames;
+        input = &resampled;
     }
+
     SpatialRenderBuffer rendered;
-    if (!impl_->engine.Process(frame, rendered, error)) return nullptr;
+    if (!impl_->engine.Process(*input, rendered, error)) return nullptr;
 
     AVFrame* output = av_frame_alloc();
     if (output == nullptr) {

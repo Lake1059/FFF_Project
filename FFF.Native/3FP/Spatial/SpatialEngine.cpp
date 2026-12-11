@@ -314,6 +314,10 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     }
     output.Resize(config_.outputChannels, frame.frames);
     output.Clear();
+    // An element-less frame is the decoder's end-of-stream timing placeholder.
+    // It must produce silence for A/V sync, but it must not overwrite the last
+    // real scene/meter snapshot with zeros while queued audio is still playing.
+    if (frame.elements.empty()) return true;
     const auto inputPeak = FrameInputPeak(frame);
     if (frame.frames == 0) {
         CaptureMeter(frame, output, inputPeak, 0.0f, 0.0f);

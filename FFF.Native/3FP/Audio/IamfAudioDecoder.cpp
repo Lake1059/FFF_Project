@@ -19,6 +19,8 @@ extern "C" {
 #include "IAMF_decoder.h"
 #endif
 
+using namespace FFFPlayer;
+
 namespace {
 // libiamf consumes the bitstream in fixed-size blocks and expects the caller to
 // slide unconsumed bytes forward; this matches its own reference tool
@@ -157,6 +159,52 @@ void ReorderFromIamfToChannelLayout(std::uint8_t* const interleaved,
 // stereo up front would throw the spatial content away irrecoverably.
 constexpr int DefaultSoundSystemIndex = 5;   // F (3+7+0) = 12 channels = 7.1.4
 
+#if FFF_WITH_LIBIAMF
+Spatial::ElementType ToSpatialElementType(const std::uint32_t type) noexcept {
+    switch (type) {
+        case AUDIO_ELEMENT_SCENE_BASED: return Spatial::ElementType::Hoa;
+        case AUDIO_ELEMENT_OBJECT_BASED: return Spatial::ElementType::Object;
+        case AUDIO_ELEMENT_CHANNEL_BASED:
+        default: return Spatial::ElementType::Bed;
+    }
+}
+
+Spatial::LayoutId LayoutIdFromChannels(const std::uint32_t channels) noexcept {
+    switch (channels) {
+        case 1: return Spatial::LayoutId::Mono;
+        case 2: return Spatial::LayoutId::Stereo;
+        case 6: return Spatial::LayoutId::Layout5_1;
+        case 8: return Spatial::LayoutId::Layout7_1;
+        case 10: return Spatial::LayoutId::Layout5_1_4;
+        case 12: return Spatial::LayoutId::Layout7_1_4;
+        default: return Spatial::LayoutId::Custom;
+    }
+}
+
+Spatial::LayoutId ToSpatialLayout(const std::uint32_t layout,
+    const std::uint32_t channels) noexcept {
+    switch (layout) {
+        case IA_CHANNEL_LAYOUT_MONO: return Spatial::LayoutId::Mono;
+        case IA_CHANNEL_LAYOUT_STEREO: return Spatial::LayoutId::Stereo;
+        case IA_CHANNEL_LAYOUT_510: return Spatial::LayoutId::Layout5_1;
+        case IA_CHANNEL_LAYOUT_512: return Spatial::LayoutId::Layout5_1_2;
+        case IA_CHANNEL_LAYOUT_514: return Spatial::LayoutId::Layout5_1_4;
+        case IA_CHANNEL_LAYOUT_710: return Spatial::LayoutId::Layout7_1;
+        case IA_CHANNEL_LAYOUT_712: return Spatial::LayoutId::Layout7_1_2;
+        case IA_CHANNEL_LAYOUT_714: return Spatial::LayoutId::Layout7_1_4;
+        case IA_CHANNEL_LAYOUT_312: return Spatial::LayoutId::Custom;
+        case IA_CHANNEL_LAYOUT_BINAURAL: return Spatial::LayoutId::Custom;
+        default: return LayoutIdFromChannels(channels);
+    }
+}
+
+std::uint32_t HoaOrderFromChannels(const std::uint32_t channels) noexcept {
+    std::uint32_t order = 0;
+    while ((order + 1) * (order + 1) < channels) ++order;
+    return order;
+}
+#endif
+
 } // namespace
 
 #if FFF_WITH_LIBIAMF
@@ -192,10 +240,16 @@ int IamfAudioDecoder::ContentChannelsFromElements(
 #if FFF_WITH_LIBIAMF
     if (elements == nullptr || count == 0) return 0;
     const auto* list = static_cast<const iamf_audio_element_info_t*>(elements);
+    // Every element in a presentation contributes its own channels to the
+    // reconstructed content. Taking the maximum here under-reported a two-bed
+    // presentation (2.0 + mono) as two channels and made the scene snapshot
+    // claim the file had no multichannel content.
     int channels = 0;
     for (std::uint32_t index = 0; index < count; ++index) {
-        if (list[index].num_channels > static_cast<std::uint32_t>(channels))
-            channels = static_cast<int>(list[index].num_channels);
+        const auto elementChannels = static_cast<int>(list[index].num_channels);
+        if (elementChannels <= 0) continue;
+        if (channels > 64 - elementChannels) return 64;
+        channels += elementChannels;
     }
     return channels;
 #else
@@ -245,6 +299,132 @@ bool IamfAudioDecoder::GetElementInfo(const std::uint32_t index, IamfElementInfo
     if (index >= elements_.size()) return false;
     out = elements_[index];
     return true;
+}
+
+#if FFF_WITH_LIBIAMF
+void IamfAudioDecoder::ElementTapThunk(void* user, const iamf_element_tap_info_t* info) noexcept {
+    if (user == nullptr || info == nullptr) return;
+    static_cast<IamfAudioDecoder*>(user)->OnElementTap(*info);
+}
+#endif
+
+void IamfAudioDecoder::BeginTapFrame() noexcept {
+    tapElements_.clear();
+    tapFrames_ = 0;
+    tapSampleRate_ = 0;
+    tapChannels_ = 0;
+}
+
+#if FFF_WITH_LIBIAMF
+void IamfAudioDecoder::OnElementTap(const iamf_element_tap_info_t& info) {
+    if (info.planar == nullptr || info.num_channels == 0 ||
+        info.num_samples_per_channel == 0) {
+        return;
+    }
+    const auto skip = (std::min)(info.second_skip, info.num_samples_per_channel);
+    const auto remaining = info.num_samples_per_channel - skip;
+    const auto padding = (std::min)(info.second_padding, remaining);
+    const auto frames = remaining - padding;
+    if (frames == 0) return;
+    // Stream info reports num_channels=0 for some IPCM configurations even
+    // though the reconstructed element has real PCM. The tap is the reliable
+    // source for the content channel count in that case.
+    if (tapChannels_ <= 64 - info.num_channels) tapChannels_ += info.num_channels;
+    else tapChannels_ = 64;
+
+    // An IAMF object element carries one channel per object. 3FP's object
+    // renderer consumes a mono element with its own position, so a two-object
+    // element must become two SpatialElements; collapsing them onto
+    // object_position[0] would put both objects at the same place.
+    const bool objectBased = info.element_type == AUDIO_ELEMENT_OBJECT_BASED;
+    const auto declaredObjects = info.num_objects == 0
+        ? info.num_channels
+        : info.num_objects;
+    const auto objectCount = objectBased
+        ? (std::min)({declaredObjects, info.num_channels,
+              static_cast<std::uint32_t>(IAMF_ELEMENT_TAP_MAX_OBJECTS)})
+        : 1u;
+    for (std::uint32_t object = 0; object < objectCount; ++object) {
+        TapElementData element;
+        element.id = info.element_id;
+        element.type = static_cast<std::uint32_t>(info.element_type);
+        element.channels = objectBased ? 1u : info.num_channels;
+        element.frames = frames;
+        element.layout = static_cast<std::uint32_t>(info.channel_layout);
+        element.numObjects = objectBased ? 1u : 0u;
+        element.gainDb = info.gain_db;
+        const auto positionIndex = objectBased ? object : 0u;
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+            element.position[axis] = info.object_position[positionIndex][axis];
+
+        element.pcm.resize(static_cast<std::size_t>(element.channels) * frames);
+        for (std::uint32_t channel = 0; channel < element.channels; ++channel) {
+            const auto sourceChannel = objectBased ? object : channel;
+            std::memcpy(
+                element.pcm.data() + static_cast<std::size_t>(channel) * frames,
+                info.planar + static_cast<std::size_t>(sourceChannel) *
+                                  info.planar_stride + skip,
+                static_cast<std::size_t>(frames) * sizeof(float));
+        }
+        element.planes.resize(element.channels);
+        for (std::uint32_t channel = 0; channel < element.channels; ++channel)
+            element.planes[channel] =
+                element.pcm.data() + static_cast<std::size_t>(channel) * frames;
+
+        if (tapFrames_ == 0) tapFrames_ = frames;
+        if (tapSampleRate_ == 0) tapSampleRate_ = info.sampling_rate;
+        tapElements_.push_back(std::move(element));
+    }
+}
+#endif
+
+void IamfAudioDecoder::EmitSpatialFrame(const std::int64_t pts100ns,
+    const std::uint32_t frameCount) {
+#if FFF_WITH_LIBIAMF
+    if (!spatialSink_) return;
+    // A normal access unit has one tap record per element. libiamf's final drain
+    // can return one extra frame after the last access unit; that frame has no
+    // element record but still consumes time. Emit an empty spatial frame for it
+    // so the caller sees decoded and rendered frames one-to-one instead of
+    // falling back to the library's final PCM for the whole pump.
+    const auto frames = tapFrames_ != 0 ? tapFrames_ : frameCount;
+    if (frames == 0) return;
+    if (contentChannels_ <= 0 && tapChannels_ > 0)
+        contentChannels_ = static_cast<int>(tapChannels_);
+
+    Spatial::SpatialFrame frame;
+    frame.pts = pts100ns;
+    frame.sampleRate = tapSampleRate_ != 0 ? tapSampleRate_
+                                           : static_cast<std::uint32_t>(sampleRate_);
+    frame.frames = frames;
+    frame.elements.reserve(tapElements_.size());
+
+    for (const auto& source : tapElements_) {
+        Spatial::SpatialElement element;
+        element.id = source.id;
+        element.type = ToSpatialElementType(source.type);
+        element.channels = source.channels;
+        element.frames = source.frames;
+        element.planar = source.planes.data();
+        element.layout = element.type == Spatial::ElementType::Bed
+                             ? ToSpatialLayout(source.layout, source.channels)
+                             : Spatial::LayoutId::Unknown;
+        element.position = {source.position[0], source.position[1], source.position[2]};
+        element.width = 0.0f;
+        element.divergence = 0.0f;
+        element.gainDb = source.gainDb;
+        element.editableGain = true;
+        element.editablePosition = element.type == Spatial::ElementType::Object;
+        element.hoaOrder = element.type == Spatial::ElementType::Hoa
+                               ? HoaOrderFromChannels(source.channels)
+                               : 0;
+        frame.elements.push_back(std::move(element));
+    }
+
+    spatialSink_(frame);
+#else
+    (void)pts100ns;
+#endif
 }
 
 bool IamfAudioDecoder::SetElementGain(const std::uint32_t elementId, const float gainDb) noexcept {
@@ -303,6 +483,9 @@ void IamfAudioDecoder::Close() noexcept {
     endOfStream_ = false;
     configured_ = false;
     elements_.clear();
+    tapElements_.clear();
+    tapFrames_ = 0;
+    tapSampleRate_ = 0;
 }
 
 bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
@@ -323,6 +506,8 @@ bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
         return false;
     }
     auto* decoder = static_cast<IAMF_DecoderHandle>(handle_);
+    IAMF_decoder_set_element_tap_callback(
+        decoder, &IamfAudioDecoder::ElementTapThunk, this);
 
     // Output layout is the *rendering target*, and libiamf renders nothing until
     // one is chosen -- without this it fails with "Failed to activate renderer".
@@ -434,6 +619,7 @@ bool IamfAudioDecoder::Receive(const bool draining,
     // A null payload drains the delay line: libiamf synthesises its tail frames
     // that way, so this is the flush path.
     std::uint32_t consumed = 0;
+    BeginTapFrame();
     const auto produced = IAMF_decoder_decode(static_cast<IAMF_DecoderHandle>(handle_),
         nullptr, 0, &consumed, pcm_.data());
     if (produced < 0) {
@@ -441,6 +627,8 @@ bool IamfAudioDecoder::Receive(const bool draining,
         return false;
     }
     (void)draining;
+    EmitSpatialFrame(AV_NOPTS_VALUE,
+        produced > 0 ? static_cast<std::uint32_t>(produced) : 0u);
     return Deliver(produced, AV_NOPTS_VALUE, sink, error);
 #endif
 }
@@ -490,12 +678,15 @@ bool IamfAudioDecoder::Decode(const std::uint8_t* data, const std::size_t size,
         return false;
     }
     std::uint32_t consumed = 0;
+    BeginTapFrame();
     const auto produced = IAMF_decoder_decode(static_cast<IAMF_DecoderHandle>(handle_),
         data, static_cast<std::int32_t>(size), &consumed, pcm_.data());
     if (produced < 0) {
         error = "libiamf failed to decode an IAMF access unit.";
         return false;
     }
+    EmitSpatialFrame(position100ns,
+        produced > 0 ? static_cast<std::uint32_t>(produced) : 0u);
     return Deliver(produced, position100ns, sink, error);
 #endif
 }
@@ -555,6 +746,9 @@ bool IamfAudioDecoder::RestartFile(std::string& error) {
         error = "libiamf could not create a decoder.";
         return false;
     }
+    IAMF_decoder_set_element_tap_callback(
+        static_cast<IAMF_DecoderHandle>(handle_),
+        &IamfAudioDecoder::ElementTapThunk, this);
     const auto requested = soundSystem_ >= 0 ? soundSystem_ : DefaultSoundSystemIndex;
     if (IAMF_decoder_output_layout_set_sound_system(
             static_cast<IAMF_DecoderHandle>(handle_), ToSoundSystem(requested)) != IAMF_OK) {
@@ -640,9 +834,12 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         if (fileEnd_ && available == 0) {
             while (out.size() < maxFrames) {
                 std::uint32_t drainConsumed = 0;
+                BeginTapFrame();
                 const auto tail = IAMF_decoder_decode(decoder, nullptr, 0,
                     &drainConsumed, pcm_.data());
                 if (tail <= 0) { endOfStream_ = true; break; }
+                EmitSpatialFrame(nextPosition100ns_,
+                    tail > 0 ? static_cast<std::uint32_t>(tail) : 0u);
                 if (!AppendFrame(tail, nextPosition100ns_, out, error)) return false;
                 if (sampleRate_ > 0)
                     nextPosition100ns_ += av_rescale(tail, 10'000'000, sampleRate_);
@@ -690,6 +887,7 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
 
         // 解码阶段：一次调用会吃掉若干个完整访问单元
         std::uint32_t consumed = 0;
+        BeginTapFrame();
         const auto produced = IAMF_decoder_decode(decoder,
             available > 0 ? block_.data() + used_ : nullptr,
             available > 0 ? static_cast<std::int32_t>(available) : 0,
@@ -709,6 +907,8 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
             stalledRounds_ = 0;
         }
         if (produced > 0) {
+            EmitSpatialFrame(nextPosition100ns_,
+                produced > 0 ? static_cast<std::uint32_t>(produced) : 0u);
             if (!AppendFrame(produced, nextPosition100ns_, out, error)) return false;
             if (sampleRate_ > 0)
                 nextPosition100ns_ += av_rescale(produced, 10'000'000, sampleRate_);

@@ -42,6 +42,10 @@ param(
 
     [string]$BuildDirectory = "",
 
+    # 3FP's element tap + FLAC read fix. Applied after checkout so a fresh clone
+    # reproduces the same iamf.lib the kernel links against.
+    [string]$PatchPath = "",
+
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
 
@@ -66,6 +70,9 @@ Write-Host "Git: $GitExe"
 Write-Host "CMake: $CmakeExe"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($PatchPath)) {
+    $PatchPath = Join-Path $PSScriptRoot "libiamf-3fp.patch"
+}
 $StageRoot = Join-Path $ProjectRoot "third_party\libiamf"
 $WorkRoot = Join-Path $env:TEMP "libiamf-prepare"
 $BuildDir = if ([string]::IsNullOrWhiteSpace($BuildDirectory)) {
@@ -101,6 +108,22 @@ try {
     }
     & $GitExe submodule update --init --recursive
     if ($LASTEXITCODE -ne 0) { throw "初始化 libiamf 子模块失败（rc=$LASTEXITCODE）" }
+
+    if (Test-Path -LiteralPath $PatchPath) {
+        $patchFull = (Resolve-Path -LiteralPath $PatchPath).ProviderPath
+        & $GitExe apply --reverse --check $patchFull 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "3FP libiamf patch already applied: $patchFull"
+        } else {
+            & $GitExe apply --check $patchFull
+            if ($LASTEXITCODE -ne 0) { throw "libiamf 补丁无法应用：$patchFull" }
+            & $GitExe apply $patchFull
+            if ($LASTEXITCODE -ne 0) { throw "应用 libiamf 补丁失败：$patchFull" }
+            Write-Host "Applied 3FP libiamf patch: $patchFull"
+        }
+    } elseif ($PatchPath) {
+        throw "libiamf 补丁不存在：$PatchPath"
+    }
 } finally { Pop-Location }
 
 # 动态 CRT 是硬要求：Release /MD、Debug /MDd，与 FFF.Native 配置一致。用 /MT 会报
