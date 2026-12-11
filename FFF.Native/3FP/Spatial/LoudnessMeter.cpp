@@ -116,7 +116,6 @@ void LoudnessMeter::Reset() noexcept {
     energyRing_.fill(0.0);
     energyWrite_ = 0;
     energyCount_ = 0;
-    blockSequence_ = 0;
     momentaryRing_.fill(0.0);
     momentaryWrite_ = 0;
     momentaryCount_ = 0;
@@ -134,7 +133,6 @@ void LoudnessMeter::PushBlock(const double energy) noexcept {
     energyWrite_ = (energyWrite_ + 1) % energyRing_.size();
     energyCount_ = std::min<std::uint32_t>(energyCount_ + 1,
         static_cast<std::uint32_t>(energyRing_.size()));
-    ++blockSequence_;
 
     momentaryRing_[momentaryWrite_] = energy;
     momentaryWrite_ = (momentaryWrite_ + 1) % momentaryRing_.size();
@@ -158,8 +156,9 @@ void LoudnessMeter::PushBlock(const double energy) noexcept {
         }
     }
 
-    // A new 400 ms integrated block every four 100 ms blocks.
-    if (momentaryCount_ == momentaryRing_.size() && blockSequence_ % 4u == 0u) {
+    // BS.1770 integrated gating uses a sliding 400 ms window stepped every
+    // 100 ms (75% overlap), not disjoint 400 ms blocks.
+    if (momentaryCount_ == momentaryRing_.size()) {
         double sum = 0.0;
         for (const auto value : momentaryRing_) sum += value;
         const auto lufs = EnergyToLufs(sum / static_cast<double>(momentaryRing_.size()));

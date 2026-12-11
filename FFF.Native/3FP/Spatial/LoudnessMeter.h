@@ -79,7 +79,6 @@ private:
     std::array<double, 30> energyRing_{}; // 100 ms blocks
     std::uint32_t energyWrite_ = 0;
     std::uint32_t energyCount_ = 0;
-    std::uint32_t blockSequence_ = 0;
 
     std::array<double, 4> momentaryRing_{}; // last four 100 ms blocks
     std::uint32_t momentaryWrite_ = 0;
