@@ -4151,7 +4151,7 @@ FFFResult PlayerSession::GetSpatialRenderCapabilities(
     // Reserved until the corresponding nodes exist; the GUI must not draw them.
     out.headTracking = 0;
     out.roomCorrection = 0;
-    out.loudness = 0;
+    out.loudness = 1;
     out.reserved = 0;
     *capabilities = out;
     return FFFResult::Success;
@@ -4215,6 +4215,123 @@ FFFResult PlayerSession::SetSpatialElementGain(const std::uint32_t elementId,
         }
     });
     return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+
+FFFResult PlayerSession::GetSpatialElementMeterCount(std::uint32_t* const count) noexcept {
+    if (count == nullptr) return FFFResult::InvalidArgument;
+    std::lock_guard lock(spatialElementMeterMutex_);
+    *count = static_cast<std::uint32_t>(spatialElementMetersCache_.size());
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::GetSpatialElementMeter(const std::uint32_t index,
+    FFF3FPSpatialElementMeter* const meter) noexcept {
+    if (meter == nullptr) return FFFResult::InvalidArgument;
+    if (meter->size != 0 && meter->size < sizeof(FFF3FPSpatialElementMeter))
+        return FFFResult::InvalidArgument;
+    std::lock_guard lock(spatialElementMeterMutex_);
+    if (index >= spatialElementMetersCache_.size()) return FFFResult::NotFound;
+    const auto& source = spatialElementMetersCache_[index];
+    FFF3FPSpatialElementMeter out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    out.id = source.id;
+    out.type = static_cast<std::uint32_t>(source.type);
+    out.channels = source.channels;
+    out.mute = source.mute ? 1u : 0u;
+    out.solo = source.solo ? 1u : 0u;
+    out.gainDb = source.gainDb;
+    out.peak = source.peak;
+    out.rms = source.rms;
+    *meter = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::SetSpatialElementMute(const std::uint32_t elementId,
+    const bool mute) noexcept {
+    const auto state = state_.load();
+    if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
+        state != FFF3FPState::Paused) return FFFResult::InvalidState;
+    const auto queued = Enqueue([this, elementId, mute] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->SetElementMute(elementId, mute);
+        std::lock_guard lock(spatialElementMeterMutex_);
+        for (auto& meter : spatialElementMetersCache_) {
+            if (meter.id == elementId) {
+                meter.mute = mute;
+                break;
+            }
+        }
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+
+FFFResult PlayerSession::SetSpatialElementSolo(const std::uint32_t elementId,
+    const bool solo) noexcept {
+    const auto state = state_.load();
+    if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
+        state != FFF3FPState::Paused) return FFFResult::InvalidState;
+    const auto queued = Enqueue([this, elementId, solo] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->SetElementSolo(elementId, solo);
+        std::lock_guard lock(spatialElementMeterMutex_);
+        for (auto& meter : spatialElementMetersCache_) {
+            if (meter.id == elementId) {
+                meter.solo = solo;
+                break;
+            }
+        }
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+
+FFFResult PlayerSession::ClearSpatialElementSolo() noexcept {
+    const auto state = state_.load();
+    if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
+        state != FFF3FPState::Paused) return FFFResult::InvalidState;
+    const auto queued = Enqueue([this] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->ClearElementSolo();
+        std::lock_guard lock(spatialElementMeterMutex_);
+        for (auto& meter : spatialElementMetersCache_) meter.solo = false;
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+
+FFFResult PlayerSession::GetSpatialLoudnessMeter(
+    FFF3FPSpatialLoudnessMeter* const meter) noexcept {
+    if (meter == nullptr) return FFFResult::InvalidArgument;
+    if (meter->size != 0 && meter->size < sizeof(FFF3FPSpatialLoudnessMeter))
+        return FFFResult::InvalidArgument;
+    FFFPlayer::Spatial::LoudnessSnapshot snapshot;
+    {
+        std::lock_guard lock(spatialLoudnessMutex_);
+        snapshot = spatialLoudness_;
+    }
+    FFF3FPSpatialLoudnessMeter out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    out.valid = snapshot.valid ? 1u : 0u;
+    out.channelCount = snapshot.channelCount;
+    out.blockCount = snapshot.blockCount;
+    out.momentaryLufs = snapshot.momentaryLufs;
+    out.shortTermLufs = snapshot.shortTermLufs;
+    out.integratedLufs = snapshot.integratedLufs;
+    out.loudnessRangeLu = snapshot.loudnessRangeLu;
+    out.truePeakDbtp = snapshot.truePeakDbtp;
+    out.maxTruePeakDbtp = snapshot.maxTruePeakDbtp;
+    out.samplePeakDbfs = snapshot.samplePeakDbfs;
+    *meter = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::ResetSpatialLoudnessMeter() noexcept {
+    {
+        std::lock_guard lock(spatialLoudnessMutex_);
+        spatialLoudness_ = {};
+    }
+    const auto queued = Enqueue([this] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->ResetLoudness();
+    });
+    (void)queued;
+    return FFFResult::Success;
 }
 FFFResult PlayerSession::SetPresentConfig(const bool enableTearing) noexcept {
     // Pacing preference: safe in any state; the renderer applies it on the next
@@ -5020,6 +5137,14 @@ void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
         std::lock_guard lock(spatialMeterMutex_);
         spatialMeter_ = {};
     }
+    {
+        std::lock_guard lock(spatialElementMeterMutex_);
+        spatialElementMetersCache_.clear();
+    }
+    {
+        std::lock_guard lock(spatialLoudnessMutex_);
+        spatialLoudness_ = {};
+    }
     if (spatialAudioBridge_ == nullptr) return;
     spatialAudioBridge_->Reset();
     spatialAudioBridge_.reset();
@@ -5028,8 +5153,20 @@ void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
 void PlayerSession::PublishSpatialMeter() noexcept {
     if (spatialAudioBridge_ == nullptr) return;
     const auto meter = spatialAudioBridge_->Meters();
-    std::lock_guard lock(spatialMeterMutex_);
-    spatialMeter_ = meter;
+    const auto elements = spatialAudioBridge_->ElementMeters();
+    const auto loudness = spatialAudioBridge_->LoudnessMeters();
+    {
+        std::lock_guard lock(spatialMeterMutex_);
+        spatialMeter_ = meter;
+    }
+    {
+        std::lock_guard lock(spatialElementMeterMutex_);
+        spatialElementMetersCache_ = elements;
+    }
+    {
+        std::lock_guard lock(spatialLoudnessMutex_);
+        spatialLoudness_ = loudness;
+    }
 }
 
 FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,

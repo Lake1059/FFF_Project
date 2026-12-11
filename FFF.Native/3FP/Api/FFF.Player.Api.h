@@ -1152,6 +1152,22 @@ FFF3FP_API FFFResult FFF3FP_GetSpatialRenderCapabilities(FFF3FPHandle player,
 FFF3FP_API FFFResult FFF3FP_GetSpatialRenderMeter(FFF3FPHandle player,
     FFF3FPSpatialRenderMeter* meter) noexcept;
 FFF3FP_API FFFResult FFF3FP_ResetSpatialRenderMeter(FFF3FPHandle player) noexcept;
+// Per-element monitor surface. Count/Info are safe to poll from the UI thread;
+// Mute/Solo are queued to the decoder worker. Solo is additive: while any
+// element is soloed, only soloed elements reach the bus; mute always wins.
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementMeterCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementMeter(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialElementMeter* meter) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialElementMute(FFF3FPHandle player,
+    std::uint32_t elementId, std::uint32_t mute) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialElementSolo(FFF3FPHandle player,
+    std::uint32_t elementId, std::uint32_t solo) noexcept;
+FFF3FP_API FFFResult FFF3FP_ClearSpatialElementSolo(FFF3FPHandle player) noexcept;
+// BS.1770 programme loudness + true peak from the final monitor output.
+FFF3FP_API FFFResult FFF3FP_GetSpatialLoudnessMeter(FFF3FPHandle player,
+    FFF3FPSpatialLoudnessMeter* meter) noexcept;
+FFF3FP_API FFFResult FFF3FP_ResetSpatialLoudnessMeter(FFF3FPHandle player) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;

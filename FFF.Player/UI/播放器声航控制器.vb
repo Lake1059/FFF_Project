@@ -34,7 +34,13 @@ Friend NotInheritable Class 播放器声航控制器
                     .写入配置 = Function(配置) 渲染读取器.写入配置(配置),
                     .读取能力 = Function() 渲染读取器.读取能力(),
                     .读取Iamf = Function() 渲染读取器.读取Iamf(),
-                    .设置Iamf归一化 = Function(目标) 渲染读取器.设置Iamf归一化(目标)
+                    .设置Iamf归一化 = Function(目标) 渲染读取器.设置Iamf归一化(目标),
+                    .读取元素电平 = Function() 渲染读取器.读取元素电平(),
+                    .读取响度 = Function() 渲染读取器.读取响度(),
+                    .重置响度 = Function() 渲染读取器.重置响度(),
+                    .设置元素静音 = Function(标识, 静音) 读取器.设置静音(标识, 静音),
+                    .设置元素独奏 = Function(标识, 独奏) 读取器.设置独奏(标识, 独奏),
+                    .清除元素独奏 = Function() 读取器.清除独奏()
                 })
             AddHandler 窗口.FormClosed, Sub() 窗口 = Nothing
         End If

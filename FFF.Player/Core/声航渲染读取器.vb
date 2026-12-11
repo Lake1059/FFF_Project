@@ -155,6 +155,33 @@ Friend NotInheritable Class 声航Iamf信息
     Public 归一化增量Db As Single
 End Class
 
+''' <summary>逐元素监听事实：推子后、求和前的真实峰值/RMS 与 M/S 状态。</summary>
+Friend NotInheritable Class 声航元素电平
+    Public 标识 As UInteger
+    Public 类型 As UInteger
+    Public 声道数 As UInteger
+    Public 静音 As Boolean
+    Public 独奏 As Boolean
+    Public 增量Db As Single
+    Public 峰值 As Single
+    Public Rms As Single
+End Class
+
+''' <summary>BS.1770 节目响度与真峰值；有效 = False 时界面只能显示“—”。</summary>
+Friend NotInheritable Class 声航响度电平
+    Public 可用 As Boolean
+    Public 有效 As Boolean
+    Public 声道数 As UInteger
+    Public 块数 As UInteger
+    Public 瞬时Lufs As Single
+    Public 短时Lufs As Single
+    Public 综合Lufs As Single
+    Public 响度范围Lu As Single
+    Public 真峰值Dbtp As Single
+    Public 最大真峰值Dbtp As Single
+    Public 样本峰值Dbfs As Single
+End Class
+
 ''' <summary>窗口拿到的渲染回调集合；测试可注入假的实现，不依赖原生会话。</summary>
 Friend NotInheritable Class 声航渲染接口
     Public 读取配置 As Func(Of 声航渲染配置)
@@ -164,6 +191,12 @@ Friend NotInheritable Class 声航渲染接口
     Public 重置电平 As Func(Of Boolean)
     Public 读取Iamf As Func(Of 声航Iamf信息)
     Public 设置Iamf归一化 As Func(Of Single, Boolean)
+    Public 读取元素电平 As Func(Of IReadOnlyList(Of 声航元素电平))
+    Public 读取响度 As Func(Of 声航响度电平)
+    Public 重置响度 As Func(Of Boolean)
+    Public 设置元素静音 As Func(Of UInteger, Boolean, Boolean)
+    Public 设置元素独奏 As Func(Of UInteger, Boolean, Boolean)
+    Public 清除元素独奏 As Func(Of Boolean)
 End Class
 
 ''' <summary>把 FFF3FP_Get/SetSpatialRenderConfig、Capabilities 与 Meter 包成托管模型。
@@ -173,6 +206,8 @@ Friend NotInheritable Class 声航渲染读取器
     Private Const 能力字节数 As Integer = 80
     Private Const 电平字节数 As Integer = 132
     Private Const Iamf字节数 As Integer = 56
+    Private Const 元素电平字节数 As Integer = 44
+    Private Const 响度电平字节数 As Integer = 52
     Private Const 渲染接口版本 As UInteger = 2UI
 
     Private ReadOnly 句柄提供器 As Func(Of 播放器原生句柄)
@@ -197,6 +232,18 @@ Friend NotInheritable Class 声航渲染读取器
     Friend ReadOnly Property Iamf可用 As Boolean
         Get
             Return 播放器原生接口.支持空间Iamf信息
+        End Get
+    End Property
+
+    Friend ReadOnly Property 元素电平可用 As Boolean
+        Get
+            Return 播放器原生接口.支持空间元素监听
+        End Get
+    End Property
+
+    Friend ReadOnly Property 响度可用 As Boolean
+        Get
+            Return 播放器原生接口.支持空间响度电平
         End Get
     End Property
 
@@ -439,6 +486,112 @@ Friend NotInheritable Class 声航渲染读取器
             Return Nothing
         Finally
             If 缓冲区 <> IntPtr.Zero Then Marshal.FreeHGlobal(缓冲区)
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    Friend Function 读取元素电平() As IReadOnlyList(Of 声航元素电平)
+        If Not 元素电平可用 Then Return Nothing
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return Nothing
+
+        Dim 已加引用 As Boolean = False
+        Dim 列表 As New List(Of 声航元素电平)()
+        Try
+            句柄.DangerousAddRef(已加引用)
+            Dim 数量 As UInteger = 0
+            If 播放器原生接口.读取空间元素电平数量(句柄.DangerousGetHandle(), 数量) <> 原生播放器结果.成功 Then
+                Return Nothing
+            End If
+            数量 = Math.Min(数量, 64UI)
+            If 数量 = 0UI Then Return 列表
+            For 索引 = 0UI To 数量 - 1UI
+                Dim 缓冲区 = Marshal.AllocHGlobal(元素电平字节数)
+                Try
+                    Marshal.WriteInt32(缓冲区, 0, 元素电平字节数)
+                    Marshal.WriteInt32(缓冲区, 4, CInt(渲染接口版本))
+                    If 播放器原生接口.读取空间元素电平(
+                        句柄.DangerousGetHandle(), 索引, 缓冲区) <> 原生播放器结果.成功 Then Continue For
+                    If Marshal.ReadInt32(缓冲区, 0) < 元素电平字节数 Then Continue For
+                    Dim 原生 = Marshal.PtrToStructure(Of 原生空间元素电平)(缓冲区)
+                    列表.Add(New 声航元素电平 With {
+                        .标识 = 原生.标识,
+                        .类型 = 原生.类型,
+                        .声道数 = 原生.声道数,
+                        .静音 = 原生.静音 <> 0UI,
+                        .独奏 = 原生.独奏 <> 0UI,
+                        .增量Db = 原生.增量Db,
+                        .峰值 = 原生.峰值,
+                        .Rms = 原生.Rms
+                    })
+                Finally
+                    Marshal.FreeHGlobal(缓冲区)
+                End Try
+            Next
+            Return 列表
+        Catch ex As ObjectDisposedException
+            Return Nothing
+        Catch ex As Exception
+            Return Nothing
+        Finally
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    Friend Function 读取响度() As 声航响度电平
+        If Not 响度可用 Then Return Nothing
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return Nothing
+
+        Dim 已加引用 As Boolean = False
+        Dim 缓冲区 As IntPtr = IntPtr.Zero
+        Try
+            句柄.DangerousAddRef(已加引用)
+            缓冲区 = Marshal.AllocHGlobal(响度电平字节数)
+            Marshal.WriteInt32(缓冲区, 0, 响度电平字节数)
+            Marshal.WriteInt32(缓冲区, 4, CInt(渲染接口版本))
+            If 播放器原生接口.读取空间响度电平(句柄.DangerousGetHandle(), 缓冲区) <> 原生播放器结果.成功 Then
+                Return Nothing
+            End If
+            If Marshal.ReadInt32(缓冲区, 0) < 响度电平字节数 Then Return Nothing
+            Dim 原生 = Marshal.PtrToStructure(Of 原生空间响度电平)(缓冲区)
+            Return New 声航响度电平 With {
+                .可用 = True,
+                .有效 = 原生.有效 <> 0UI,
+                .声道数 = 原生.声道数,
+                .块数 = 原生.块数,
+                .瞬时Lufs = 原生.瞬时Lufs,
+                .短时Lufs = 原生.短时Lufs,
+                .综合Lufs = 原生.综合Lufs,
+                .响度范围Lu = 原生.响度范围Lu,
+                .真峰值Dbtp = 原生.真峰值Dbtp,
+                .最大真峰值Dbtp = 原生.最大真峰值Dbtp,
+                .样本峰值Dbfs = 原生.样本峰值Dbfs
+            }
+        Catch ex As ObjectDisposedException
+            Return Nothing
+        Catch ex As Exception
+            Return Nothing
+        Finally
+            If 缓冲区 <> IntPtr.Zero Then Marshal.FreeHGlobal(缓冲区)
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    Friend Function 重置响度() As Boolean
+        If Not 响度可用 Then Return False
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return False
+        Dim 已加引用 As Boolean = False
+        Try
+            句柄.DangerousAddRef(已加引用)
+            Return 播放器原生接口.重置空间响度电平(
+                句柄.DangerousGetHandle()) = 原生播放器结果.成功
+        Catch ex As ObjectDisposedException
+            Return False
+        Catch ex As Exception
+            Return False
+        Finally
             If 已加引用 Then 句柄.DangerousRelease()
         End Try
     End Function

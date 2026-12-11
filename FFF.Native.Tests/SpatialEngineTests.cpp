@@ -52,6 +52,28 @@ struct BedFixture {
         bed.bedPolicy = BedPolicy::Auto;
         frame.elements.push_back(bed);
     }
+
+    BedFixture(const LayoutId layout, const std::vector<std::vector<float>>& perChannel,
+        const int frames) {
+        const auto channels = static_cast<int>(perChannel.size());
+        data = perChannel;
+        pointers.resize(static_cast<std::size_t>(channels));
+        for (int channel = 0; channel < channels; ++channel) {
+            data[static_cast<std::size_t>(channel)].resize(static_cast<std::size_t>(frames));
+            pointers[static_cast<std::size_t>(channel)] = data[static_cast<std::size_t>(channel)].data();
+        }
+        frame.sampleRate = 48000;
+        frame.frames = static_cast<std::uint32_t>(frames);
+        SpatialElement bed;
+        bed.id = 1;
+        bed.type = ElementType::Bed;
+        bed.channels = static_cast<std::uint32_t>(channels);
+        bed.frames = static_cast<std::uint32_t>(frames);
+        bed.planar = pointers.data();
+        bed.layout = layout;
+        bed.bedPolicy = BedPolicy::Auto;
+        frame.elements.push_back(bed);
+    }
 };
 
 SpatialRenderConfig Config(const LayoutId layout, const std::uint32_t channels) {
@@ -245,6 +267,120 @@ void TestElementGain() {
     Check(Near(engine.Snapshot().elements[0].gainDb, -6.0f), "scene reports the trim");
 }
 
+void TestElementMonitor() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error), "configure element monitor");
+
+    std::vector<float> first(8, 0.5f);
+    std::vector<float> second(8, 0.25f);
+    const float* firstPlanes[1] = {first.data()};
+    const float* secondPlanes[1] = {second.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 8;
+    SpatialElement a;
+    a.id = 101;
+    a.type = ElementType::Object;
+    a.channels = 1;
+    a.frames = 8;
+    a.planar = firstPlanes;
+    a.position = {0.0f, 0.0f, 1.0f};
+    SpatialElement b = a;
+    b.id = 102;
+    b.planar = secondPlanes;
+    frame.elements.push_back(a);
+    frame.elements.push_back(b);
+
+    SpatialRenderBuffer output;
+    Check(engine.Process(frame, output, error), "process both objects");
+    const auto both = output.Plane(2)[0];
+
+    engine.SetElementSolo(101, true);
+    Check(engine.Process(frame, output, error), "process solo first");
+    const auto soloFirst = output.Plane(2)[0];
+    engine.ClearElementSolo();
+    engine.SetElementSolo(102, true);
+    Check(engine.Process(frame, output, error), "process solo second");
+    const auto soloSecond = output.Plane(2)[0];
+    Check(soloFirst > soloSecond * 1.5f, "solo isolates the louder object");
+    Check(Near(soloFirst + soloSecond, both, 1.0e-3f), "solo sum preserves the unsoloed mix");
+
+    engine.ClearElementSolo();
+    engine.SetElementMute(102, true);
+    Check(engine.Process(frame, output, error), "process muted second");
+    Check(Near(output.Plane(2)[0], soloFirst, 1.0e-3f), "mute removes only the muted object");
+    const auto meters = engine.ElementMeters();
+    Check(meters.size() == 2, "element meter table has both objects");
+    bool mutedMeterMoves = false;
+    for (const auto& meter : meters) {
+        if (meter.id == 102) mutedMeterMoves = meter.peak > 0.01f && meter.mute;
+    }
+    Check(mutedMeterMoves, "muted element still reports pre-mute activity");
+}
+
+void TestLoudnessMeter() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure loudness meter");
+
+    constexpr int frames = 48000;
+    std::vector<float> sine(static_cast<std::size_t>(frames));
+    for (int index = 0; index < frames; ++index) {
+        sine[static_cast<std::size_t>(index)] = 0.1f * std::sin(
+            2.0f * 3.14159265358979323846f * 1000.0f * static_cast<float>(index) / 48000.0f);
+    }
+    BedFixture fixture(LayoutId::Stereo, std::vector<std::vector<float>>{sine, sine}, frames);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process 1 kHz loudness frame");
+
+    const auto loudness = engine.LoudnessMeters();
+    std::printf("[loudness] valid=%d blockCount=%u momentary=%.3f shortTerm=%.3f integrated=%.3f lra=%.2f tp=%.3f maxTp=%.3f sample=%.3f\n",
+        loudness.valid ? 1 : 0, loudness.blockCount,
+        static_cast<double>(loudness.momentaryLufs), static_cast<double>(loudness.shortTermLufs),
+        static_cast<double>(loudness.integratedLufs), static_cast<double>(loudness.loudnessRangeLu),
+        static_cast<double>(loudness.truePeakDbtp), static_cast<double>(loudness.maxTruePeakDbtp),
+        static_cast<double>(loudness.samplePeakDbfs));
+    Check(loudness.valid, "loudness meter becomes valid after 400 ms");
+    // Dual-mono -20 dBFS peak 1 kHz sine: each channel is -23.0 dBFS RMS,
+    // the two channels sum to -20.0 LUFS before the +0.65 dB K-weighting and
+    // the -0.691 offset, so the meter settles around -20.0 LUFS.
+    Check(loudness.integratedLufs > -21.0f && loudness.integratedLufs < -19.0f,
+        "integrated loudness matches a 1 kHz reference");
+    Check(loudness.momentaryLufs > -21.0f && loudness.momentaryLufs < -19.0f,
+        "momentary loudness matches the same reference");
+    Check(engine.Snapshot().capabilities.loudness, "loudness capability is exposed");
+}
+
+void TestTruePeakMeter() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure true-peak meter");
+
+    constexpr int frames = 2000;
+    std::vector<float> signal(static_cast<std::size_t>(frames));
+    for (int index = 0; index < frames; ++index) {
+        signal[static_cast<std::size_t>(index)] = std::sin(
+            3.14159265358979323846f * 0.5f * static_cast<float>(index) +
+            3.14159265358979323846f * 0.25f);
+    }
+    BedFixture fixture(LayoutId::Stereo, {signal, signal}, frames);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process inter-sample peak frame");
+    const auto loudness = engine.LoudnessMeters();
+    std::printf("[true-peak] sample=%.3f true=%.3f maxTrue=%.3f\n",
+        static_cast<double>(loudness.samplePeakDbfs),
+        static_cast<double>(loudness.truePeakDbtp),
+        static_cast<double>(loudness.maxTruePeakDbtp));
+    Check(loudness.samplePeakDbfs < -2.0f, "sample peak is about -3 dBFS");
+    Check(loudness.maxTruePeakDbtp > loudness.samplePeakDbfs + 1.5f,
+        "true peak finds the inter-sample peak");
+
+    engine.ResetMeters();
+    const auto reset = engine.LoudnessMeters();
+    Check(!reset.valid && reset.integratedLufs <= -119.0f, "loudness reset clears the integration");
+}
+
 void TestBassManagement() {
     SpatialEngine engine;
     std::string error;
@@ -403,6 +539,9 @@ int main() {
     TestHoaDecode();
     TestBinauralHeadphone();
     TestElementGain();
+    TestElementMonitor();
+    TestLoudnessMeter();
+    TestTruePeakMeter();
     TestBassManagement();
     TestLimiter();
     TestBedPolicyOverride();

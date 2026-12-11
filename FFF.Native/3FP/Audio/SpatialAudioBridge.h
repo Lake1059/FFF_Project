@@ -42,8 +42,14 @@ public:
     // the bridge.
     SpatialRenderConfig Config() const;
     SpatialMeter Meters() const;
+    std::vector<SpatialElementMeter> ElementMeters() const;
+    LoudnessSnapshot LoudnessMeters() const;
     void ResetMeters() noexcept;
+    void ResetLoudness() noexcept;
     void SetElementGain(std::uint32_t id, float gainDb) noexcept;
+    void SetElementMute(std::uint32_t id, bool mute) noexcept;
+    void SetElementSolo(std::uint32_t id, bool solo) noexcept;
+    void ClearElementSolo() noexcept;
     // Loudness-normalisation trim applied inside the engine (see SpatialEngine).
     void SetNormalizationGainDb(float gainDb) noexcept;
 

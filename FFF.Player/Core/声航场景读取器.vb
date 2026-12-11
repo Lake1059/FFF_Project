@@ -149,6 +149,37 @@ Friend NotInheritable Class 声航场景读取器
         End Try
     End Function
 
+    Friend Function 设置静音(元素标识 As UInteger, 静音 As Boolean) As Boolean
+        If Not 播放器原生接口.支持空间元素监听 Then Return False
+        Return 执行监听操作(Function(句柄) 播放器原生接口.设置空间元素静音(句柄, 元素标识, 静音))
+    End Function
+
+    Friend Function 设置独奏(元素标识 As UInteger, 独奏 As Boolean) As Boolean
+        If Not 播放器原生接口.支持空间元素监听 Then Return False
+        Return 执行监听操作(Function(句柄) 播放器原生接口.设置空间元素独奏(句柄, 元素标识, 独奏))
+    End Function
+
+    Friend Function 清除独奏() As Boolean
+        If Not 播放器原生接口.支持空间元素监听 Then Return False
+        Return 执行监听操作(Function(句柄) 播放器原生接口.清除空间元素独奏(句柄))
+    End Function
+
+    Private Function 执行监听操作(操作 As Func(Of IntPtr, 原生播放器结果)) As Boolean
+        Dim 句柄 = 句柄提供器()
+        If 句柄 Is Nothing OrElse 句柄.IsInvalid OrElse 句柄.IsClosed Then Return False
+        Dim 已加引用 As Boolean = False
+        Try
+            句柄.DangerousAddRef(已加引用)
+            Return 操作(句柄.DangerousGetHandle()) = 原生播放器结果.成功
+        Catch ex As ObjectDisposedException
+            Return False
+        Catch ex As Exception
+            Return False
+        Finally
+            If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
     Private Shared Function 解析(缓冲区 As IntPtr) As 声航场景
         Dim 场景 As New 声航场景 With {
             .路由 = CType(CUInt(Marshal.ReadInt32(缓冲区, 8)), 声航路由)

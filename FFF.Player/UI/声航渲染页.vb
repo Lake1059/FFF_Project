@@ -11,6 +11,8 @@ Friend NotInheritable Class 声航渲染页
 
     Friend Event 配置提交(配置 As 声航渲染配置)
     Friend Event 电平重置请求()
+    ''' <summary>清零 BS.1770 积分、LRA 与真峰值保持。</summary>
+    Friend Event 响度重置请求()
     ''' <summary>切换 IAMF 声明响度归一化目标；0 表示关闭。</summary>
     Friend Event Iamf归一化请求(目标Lkfs As Single)
 
@@ -112,6 +114,16 @@ Friend NotInheritable Class 声航渲染页
     Private ReadOnly Iamf状态标签 As New LakeUI.HtmlColorLabel()
     Private ReadOnly Iamf响度标签 As New LakeUI.HtmlColorLabel()
     Private ReadOnly Iamf峰值标签 As New LakeUI.HtmlColorLabel()
+    Friend ReadOnly 瞬时响度 As New LakeUI.ExcellentProgressBar()
+    Friend ReadOnly 短时响度 As New LakeUI.ExcellentProgressBar()
+    Friend ReadOnly 综合响度 As New LakeUI.ExcellentProgressBar()
+    Friend ReadOnly 范围响度 As New LakeUI.ExcellentProgressBar()
+    Friend ReadOnly 瞬时响度值 As New LakeUI.HtmlColorLabel()
+    Private ReadOnly 短时响度值 As New LakeUI.HtmlColorLabel()
+    Private ReadOnly 综合响度值 As New LakeUI.HtmlColorLabel()
+    Private ReadOnly 范围响度值 As New LakeUI.HtmlColorLabel()
+    Private ReadOnly 真峰值标签 As New LakeUI.HtmlColorLabel()
+    Friend ReadOnly 重置响度 As New LakeUI.ModernButton()
 
     Friend ReadOnly 预设 As New LakeUI.ModernComboBox()
     Friend ReadOnly 槽A按钮 As New LakeUI.ModernButton()
@@ -163,7 +175,7 @@ Friend NotInheritable Class 声航渲染页
         页说明.Font = 说明字体
         页说明.ForeColor = Color.FromArgb(140, 150, 162)
         页说明.Text = "统一空间引擎的监听控制台：声床路由、HOA 阶数、对象宽度、低音管理、" &
-            "峰值限幅、双耳 HRTF，以及最后一帧的真实电平。"
+            "峰值限幅、双耳 HRTF、BS.1770 节目响度与真峰值，以及最后一帧的真实电平。"
         Controls.Add(页说明)
 
         端点标签.AutoSize = True
@@ -186,6 +198,7 @@ Friend NotInheritable Class 声航渲染页
         构建双耳卡()
         构建电平卡()
         构建Iamf卡()
+        构建响度卡()
 
         样式工具按钮(恢复默认, "恢复默认", 96)
         AddHandler 恢复默认.Click, Sub()
@@ -237,7 +250,7 @@ Friend NotInheritable Class 声航渲染页
         提示标签.Font = 说明字体
         提示标签.ForeColor = Color.FromArgb(110, 120, 132)
         提示标签.Text = "房间校正与头动需要测量 IR 与传感器，当前能力位为 false，本页不提供假控件；" &
-            "EBU R128 实时测量尚未接入，IAMF 归一化只使用流内声明的响度元数据。"
+            "节目响度是限幅后最终输出的 BS.1770 实时测量，IAMF 归一化仍只使用流内声明元数据。"
         Controls.Add(提示标签)
 
         AddHandler ClientSizeChanged, Sub() 重新布局()
@@ -340,6 +353,76 @@ Friend NotInheritable Class 声航渲染页
                                                        RaiseEvent Iamf归一化请求(目标)
                                                    End Sub
     End Sub
+
+    Private Sub 构建响度卡()
+        Dim 卡 = 新建卡片("节目响度（BS.1770）",
+            "限幅后最终监听输出的实时测量：Momentary 400 ms，Short-term 3 s，Integrated 带 -70 LUFS 绝对门与相对 -10 LU 门，LRA 取 10–95 分位，True Peak 为 4× 过采样。", Nothing)
+        配置电平条(瞬时响度, Color.FromArgb(120, 210, 170))
+        配置电平条(短时响度, Color.FromArgb(120, 235, 240))
+        配置电平条(综合响度, Color.FromArgb(150, 190, 255))
+        配置电平条(范围响度, Color.FromArgb(200, 150, 230))
+        添加电平(卡, "Momentary", 瞬时响度, 瞬时响度值)
+        添加电平(卡, "Short-term", 短时响度, 短时响度值)
+        添加电平(卡, "Integrated", 综合响度, 综合响度值)
+        添加电平(卡, "LRA", 范围响度, 范围响度值)
+        真峰值标签.AutoSize = False
+        真峰值标签.BackColor = Color.Transparent
+        真峰值标签.Font = 说明字体
+        真峰值标签.ForeColor = Color.FromArgb(150, 160, 172)
+        真峰值标签.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft
+        真峰值标签.Text = "True Peak — · 样本峰值 —"
+        卡.面板.Controls.Add(真峰值标签)
+        卡.项.Add(New 卡片项(Nothing, 真峰值标签, 项类型.文本, 26))
+        样式工具按钮(重置响度, "重置积分", 92)
+        AddHandler 重置响度.Click, Sub()
+                                       清零响度()
+                                       RaiseEvent 响度重置请求()
+                                   End Sub
+        卡.面板.Controls.Add(重置响度)
+        卡.项.Add(New 卡片项(Nothing, 重置响度, 项类型.按钮, 38, True))
+    End Sub
+
+    ''' <summary>BS.1770 实时读数；未收到 400 ms 数据时只写“测量中”，不画假值。</summary>
+    Friend Sub 同步响度(电平 As 声航响度电平)
+        If 电平 Is Nothing OrElse Not 电平.可用 OrElse Not 电平.有效 Then
+            瞬时响度.Value = 0
+            短时响度.Value = 0
+            综合响度.Value = 0
+            范围响度.Value = 0
+            瞬时响度值.Text = "—"
+            短时响度值.Text = "—"
+            综合响度值.Text = "—"
+            范围响度值.Text = "—"
+            真峰值标签.Text = "True Peak — · 样本峰值 —"
+            Return
+        End If
+        瞬时响度.Value = Db到刻度(电平.瞬时Lufs)
+        短时响度.Value = Db到刻度(电平.短时Lufs)
+        综合响度.Value = Db到刻度(电平.综合Lufs)
+        范围响度.Value = CInt(Math.Clamp(电平.响度范围Lu / 30.0F * 1000.0F, 0.0F, 1000.0F))
+        瞬时响度值.Text = 格式化响度(电平.瞬时Lufs)
+        短时响度值.Text = 格式化响度(电平.短时Lufs)
+        综合响度值.Text = 格式化响度(电平.综合Lufs)
+        范围响度值.Text = $"{电平.响度范围Lu:0.0} LU"
+        真峰值标签.Text = $"True Peak {电平.最大真峰值Dbtp:0.0} dBTP · 样本峰值 {电平.样本峰值Dbfs:0.0} dBFS · {电平.块数} 块"
+    End Sub
+
+    Private Sub 清零响度()
+        瞬时响度.Value = 0
+        短时响度.Value = 0
+        综合响度.Value = 0
+        范围响度.Value = 0
+        瞬时响度值.Text = "—"
+        短时响度值.Text = "—"
+        综合响度值.Text = "—"
+        范围响度值.Text = "—"
+        真峰值标签.Text = "True Peak — · 样本峰值 —"
+    End Sub
+
+    Private Shared Function 格式化响度(Lufs As Single) As String
+        If Lufs <= -100.0F Then Return "—"
+        Return $"{Lufs:0.0} LUFS"
+    End Function
 
     Private Function 新建卡片(标题 As String, 说明 As String,
                                开关 As LakeUI.ModernCheckBox) As 渲染卡
@@ -886,6 +969,7 @@ Friend NotInheritable Class 声航渲染页
        If 当前能力.限幅 Then 部分.Add("峰值限幅")
        If 当前能力.HRTF Then 部分.Add("参数化 HRTF")
        If 当前能力.电平表 Then 部分.Add("真实电平")
+       If 当前能力.响度 Then 部分.Add("节目响度")
        If 当前能力.声床策略 Then 部分.Add("声床策略")
        If 当前能力.HOA Then 部分.Add("HOA")
        If 当前能力.对象宽度 Then 部分.Add("对象宽度")
@@ -916,6 +1000,11 @@ Friend NotInheritable Class 声航渲染页
        限幅电平.Enabled = 当前能力.电平表
        LFE电平.Enabled = 当前能力.电平表
        重置电平.Enabled = 当前能力.电平表
+       瞬时响度.Enabled = 当前能力.响度
+       短时响度.Enabled = 当前能力.响度
+       综合响度.Enabled = 当前能力.响度
+       范围响度.Enabled = 当前能力.响度
+       重置响度.Enabled = 当前能力.响度
    End Sub
 
    Private Sub SetControlsEnabled(启用 As Boolean)
@@ -940,6 +1029,11 @@ Friend NotInheritable Class 声航渲染页
        限幅电平.Enabled = 启用
        LFE电平.Enabled = 启用
        重置电平.Enabled = 启用
+       瞬时响度.Enabled = 启用
+       短时响度.Enabled = 启用
+       综合响度.Enabled = 启用
+       范围响度.Enabled = 启用
+       重置响度.Enabled = 启用
    End Sub
    ''' <summary>卡片、行与文本都按当前宽度重新摆放；滚动由 ModernPanel 自己处理。</summary>
    Private Sub 重新布局()

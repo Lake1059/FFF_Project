@@ -535,12 +535,36 @@ SpatialMeter SpatialAudioBridge::Meters() const {
     return impl_->engine.Meters();
 }
 
+std::vector<SpatialElementMeter> SpatialAudioBridge::ElementMeters() const {
+    return impl_->engine.ElementMeters();
+}
+
+LoudnessSnapshot SpatialAudioBridge::LoudnessMeters() const {
+    return impl_->engine.LoudnessMeters();
+}
+
 void SpatialAudioBridge::ResetMeters() noexcept {
     impl_->engine.ResetMeters();
 }
 
+void SpatialAudioBridge::ResetLoudness() noexcept {
+    impl_->engine.ResetLoudness();
+}
+
 void SpatialAudioBridge::SetElementGain(const std::uint32_t id, const float gainDb) noexcept {
     impl_->engine.SetElementGain(id, gainDb);
+}
+
+void SpatialAudioBridge::SetElementMute(const std::uint32_t id, const bool mute) noexcept {
+    impl_->engine.SetElementMute(id, mute);
+}
+
+void SpatialAudioBridge::SetElementSolo(const std::uint32_t id, const bool solo) noexcept {
+    impl_->engine.SetElementSolo(id, solo);
+}
+
+void SpatialAudioBridge::ClearElementSolo() noexcept {
+    impl_->engine.ClearElementSolo();
 }
 
 void SpatialAudioBridge::SetNormalizationGainDb(const float gainDb) noexcept {

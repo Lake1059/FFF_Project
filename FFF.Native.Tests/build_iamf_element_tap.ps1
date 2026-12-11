@@ -45,6 +45,7 @@ $lines = @(
         '"' + $kernel + '\FFF.Native\3FP\Audio\SpatialAudioBridge.cpp" ' +
         '"' + $kernel + '\FFF.Native\3FP\Spatial\SpatialEngine.cpp" ' +
         '"' + $kernel + '\FFF.Native\3FP\Spatial\SpatialTypes.cpp" ' +
+        '"' + $kernel + '\FFF.Native\3FP\Spatial\LoudnessMeter.cpp" ' +
         '"' + $tests + '\IamfElementTapTests.cpp" ' +
         '/Fe:"' + $out + '\IamfElementTapTests.exe" ' +
         '/link /DEBUG /LIBPATH:"' + $libs + '" ' + $libArgs)

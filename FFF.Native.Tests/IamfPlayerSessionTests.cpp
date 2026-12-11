@@ -141,6 +141,45 @@ int main(int argc, char** argv) {
         static_cast<int>(result), snapshot.iamfActive, snapshot.iamfChannels,
         snapshot.iamfContentChannels);
 
+    std::uint32_t elementMeterCount = 0;
+    const auto elementCountResult = FFF3FP_GetSpatialElementMeterCount(player, &elementMeterCount);
+    FFF3FPSpatialElementMeter elementMeter{};
+    elementMeter.size = sizeof(elementMeter);
+    const auto elementResult = elementMeterCount > 0
+        ? FFF3FP_GetSpatialElementMeter(player, 0, &elementMeter) : FFFResult::NotFound;
+    std::printf("element-meter count=%u countResult=%d info=%d id=%u channels=%u peak=%.6f rms=%.6f mute=%u solo=%u\n",
+        elementMeterCount, static_cast<int>(elementCountResult), static_cast<int>(elementResult),
+        elementMeter.id, elementMeter.channels,
+        static_cast<double>(elementMeter.peak), static_cast<double>(elementMeter.rms),
+        elementMeter.mute, elementMeter.solo);
+
+    FFF3FPSpatialLoudnessMeter loudnessMeter{};
+    loudnessMeter.size = sizeof(loudnessMeter);
+    const auto loudnessResult = FFF3FP_GetSpatialLoudnessMeter(player, &loudnessMeter);
+    std::printf("loudness-meter result=%d valid=%u channels=%u blocks=%u momentary=%.1f short=%.1f integrated=%.1f lra=%.1f tp=%.1f maxTp=%.1f\n",
+        static_cast<int>(loudnessResult), loudnessMeter.valid, loudnessMeter.channelCount,
+        loudnessMeter.blockCount, static_cast<double>(loudnessMeter.momentaryLufs),
+        static_cast<double>(loudnessMeter.shortTermLufs),
+        static_cast<double>(loudnessMeter.integratedLufs),
+        static_cast<double>(loudnessMeter.loudnessRangeLu),
+        static_cast<double>(loudnessMeter.truePeakDbtp),
+        static_cast<double>(loudnessMeter.maxTruePeakDbtp));
+    const auto resetLoudness = FFF3FP_ResetSpatialLoudnessMeter(player);
+    FFF3FPSpatialLoudnessMeter resetReadback{};
+    resetReadback.size = sizeof(resetReadback);
+    const auto resetRead = FFF3FP_GetSpatialLoudnessMeter(player, &resetReadback);
+    std::printf("loudness-reset=%d read=%d valid=%u integrated=%.1f\n",
+        static_cast<int>(resetLoudness), static_cast<int>(resetRead),
+        resetReadback.valid, static_cast<double>(resetReadback.integratedLufs));
+
+    const bool elementMeterOk = elementCountResult == FFFResult::Success &&
+        elementMeterCount > 0 && elementResult == FFFResult::Success &&
+        elementMeter.channels > 0 && elementMeter.peak > 0.0f;
+    const bool loudnessMeterOk = loudnessResult == FFFResult::Success &&
+        loudnessMeter.channelCount > 0 && resetLoudness == FFFResult::Success &&
+        resetRead == FFFResult::Success && resetReadback.valid == 0 &&
+        resetReadback.integratedLufs <= -119.0f;
+
     FFF3FP_Stop(player);
     FFF3FP_Close(player);
     FFF3FP_Destroy(player);
@@ -149,11 +188,11 @@ int main(int argc, char** argv) {
     const bool sceneOk = scene.sourceCount > 0;
     const bool meterOk = meter.channelCount > 0 && meter.outputPeak > 0.0f;
     const bool iamfOk = snapshot.iamfActive != 0 && snapshot.iamfContentChannels > 2;
-    if (!sceneOk || !meterOk || !iamfOk || !loudnessOk) {
+    if (!sceneOk || !meterOk || !iamfOk || !loudnessOk || !elementMeterOk || !loudnessMeterOk) {
         std::fprintf(stderr,
-            "[iamf-session] FAIL: scene=%d meter=%d iamf=%d loudness=%d (content=%u, firstCh=%u, peak=%.6f)\n",
+            "[iamf-session] FAIL: scene=%d meter=%d iamf=%d loudness=%d elementMeter=%d loudnessMeter=%d (content=%u, firstCh=%u, peak=%.6f)\n",
             sceneOk ? 1 : 0, meterOk ? 1 : 0, iamfOk ? 1 : 0,
-            loudnessOk ? 1 : 0,
+            loudnessOk ? 1 : 0, elementMeterOk ? 1 : 0, loudnessMeterOk ? 1 : 0,
             snapshot.iamfContentChannels,
             scene.sourceCount > 0 ? scene.sources[0].channelCount : 0u,
             static_cast<double>(meter.outputPeak));

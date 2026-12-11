@@ -46,6 +46,14 @@ Friend Module 声航界面冒烟
             Console.WriteLine($"FAIL 原生空间渲染电平大小 {Marshal.SizeOf(Of 原生空间渲染电平)()} != 132")
             失败 += 1
         End If
+        If Marshal.SizeOf(Of 原生空间元素电平)() <> 44 Then
+            Console.WriteLine($"FAIL 原生空间元素电平大小 {Marshal.SizeOf(Of 原生空间元素电平)()} != 44")
+            失败 += 1
+        End If
+        If Marshal.SizeOf(Of 原生空间响度电平)() <> 52 Then
+            Console.WriteLine($"FAIL 原生空间响度电平大小 {Marshal.SizeOf(Of 原生空间响度电平)()} != 52")
+            失败 += 1
+        End If
         Dim 场景 As New 声航场景 With {.路由 = 声航路由.内核原生}
         场景.源列表.Add(New 声航源 With {
             .标识 = 1UI, .类型 = 声航源类型.对象, .声道数 = 1UI,
@@ -179,6 +187,7 @@ Friend Module 声航界面冒烟
             .限幅 = True, .HRTF = True, .HRTF个性化 = True,
             .声床策略 = True, .HOA = True, .对象宽度 = True,
             .对象扩散 = True, .电平表 = True, .单声道检查 = True,
+            .响度 = True,
             .输出声道数 = 2UI, .渲染声道数 = 12UI, .采样率 = 48000UI
         }
         Dim 假电平 As New 声航渲染电平 With {
@@ -188,16 +197,91 @@ Friend Module 声航界面冒烟
         }
         假电平.声道峰值.Add(0.5F)
         假电平.声道峰值.Add(0.4F)
+        Dim 假元素 As New 声航元素电平 With {
+            .标识 = 1UI, .类型 = 1UI, .声道数 = 1UI,
+            .静音 = False, .独奏 = False, .增量Db = 0.0F,
+            .峰值 = 0.5F, .Rms = 0.25F
+        }
+        Dim 假元素列表 As New List(Of 声航元素电平) From {假元素}
+        Dim 假响度 As New 声航响度电平 With {
+            .可用 = True, .有效 = True, .声道数 = 2UI, .块数 = 8UI,
+            .瞬时Lufs = -20.0F, .短时Lufs = -21.0F, .综合Lufs = -22.0F,
+            .响度范围Lu = 4.5F, .真峰值Dbtp = -1.0F,
+            .最大真峰值Dbtp = -0.5F, .样本峰值Dbfs = -1.2F
+        }
+        Dim 监听标识 As UInteger = 0UI
+        Dim 监听静音 As Boolean = False
+        Dim 监听独奏 As Boolean = False
         Dim 假渲染 As New 声航渲染接口 With {
             .读取配置 = Function() 假配置.复制(),
             .读取能力 = Function() 假能力,
             .读取电平 = Function() 假电平.复制(),
             .重置电平 = Function() True,
+            .读取元素电平 = Function() 假元素列表,
+            .读取响度 = Function() 假响度,
+            .重置响度 = Function() True,
+            .设置元素静音 = Function(标识, 静音)
+                                 监听标识 = 标识
+                                 监听静音 = 静音
+                                 假元素.静音 = 静音
+                                 Return True
+                             End Function,
+            .设置元素独奏 = Function(标识, 独奏)
+                                 监听标识 = 标识
+                                 监听独奏 = 独奏
+                                 假元素.独奏 = 独奏
+                                 Return True
+                             End Function,
+            .清除元素独奏 = Function() True,
             .写入配置 = Function(值)
                             写回 = 值.复制()
                             Return True
                         End Function
         }
+        Using 监听窗口 As New Form声航(Function() 场景, Sub(标识, 增益) 失败 += 1, 假渲染)
+            监听窗口.StartPosition = FormStartPosition.Manual
+            监听窗口.Location = New Point(0, 0)
+            监听窗口.TopMost = True
+            监听窗口.Size = New Size(980, 640)
+            监听窗口.Show()
+            Application.DoEvents()
+            监听窗口.刷新场景()
+            监听窗口.元素列表.SelectedIndex = 0
+            Application.DoEvents()
+            If Not 监听窗口.独奏开关.Enabled OrElse Not 监听窗口.静音开关.Enabled Then
+                Console.WriteLine("FAIL 场景页：元素监听能力没有落到 Solo/Mute")
+                失败 += 1
+            End If
+            监听窗口.独奏开关.Checked = True
+            Application.DoEvents()
+            If 监听标识 <> 1UI OrElse Not 监听独奏 Then
+                Console.WriteLine($"FAIL 场景页：Solo 没有提交 id={监听标识} solo={监听独奏}")
+                失败 += 1
+            End If
+            监听窗口.静音开关.Checked = True
+            Application.DoEvents()
+            If 监听标识 <> 1UI OrElse Not 监听静音 Then
+                Console.WriteLine($"FAIL 场景页：Mute 没有提交 id={监听标识} mute={监听静音}")
+                失败 += 1
+            End If
+            If Not 监听窗口.元素电平标签.Text.Contains("dBFS") Then
+                Console.WriteLine($"FAIL 场景页：元素电平没有显示 dBFS：{监听窗口.元素电平标签.Text}")
+                失败 += 1
+            End If
+            SetForegroundWindow(监听窗口.Handle)
+            监听窗口.Activate()
+            Application.DoEvents()
+            Thread.Sleep(200)
+            Dim 监听图 As New Bitmap(监听窗口.ClientSize.Width, 监听窗口.ClientSize.Height)
+            Using g = Graphics.FromImage(监听图)
+                g.CopyFromScreen(监听窗口.PointToScreen(Point.Empty), Point.Empty, 监听窗口.ClientSize)
+            End Using
+            Dim 监听路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-monitor.png")
+            监听图.Save(监听路径, ImageFormat.Png)
+            监听图.Dispose()
+            Console.WriteLine($"场景监听截图：{监听路径}")
+        End Using
+
         Using 渲染窗口 As New Form声航(Function() Nothing,
             Sub(标识, 增益) 失败 += 1, 假渲染)
             渲染窗口.StartPosition = FormStartPosition.Manual
@@ -230,6 +314,15 @@ Friend Module 声航界面冒烟
             If Not 渲染窗口.渲染页控件.输出电平.Enabled OrElse
                 Not 渲染窗口.渲染页控件.重置电平.Enabled Then
                 Console.WriteLine("FAIL 渲染页：真实电平能力位没有落到控件")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.瞬时响度.Enabled OrElse
+                Not 渲染窗口.渲染页控件.重置响度.Enabled Then
+                Console.WriteLine("FAIL 渲染页：响度能力位没有落到控件")
+                失败 += 1
+            End If
+            If Not 渲染窗口.渲染页控件.瞬时响度值.Text.Contains("LUFS") Then
+                Console.WriteLine($"FAIL 渲染页：响度没有显示 LUFS：{渲染窗口.渲染页控件.瞬时响度值.Text}")
                 失败 += 1
             End If
             If Not 渲染窗口.渲染页控件.端点标签.Text.Contains("48000") Then

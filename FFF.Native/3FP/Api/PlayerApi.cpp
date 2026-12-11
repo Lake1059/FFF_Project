@@ -600,6 +600,39 @@ FFFResult FFF3FP_ResetSpatialRenderMeter(const FFF3FPHandle player) noexcept {
     return player ? static_cast<PlayerSession*>(player)->ResetSpatialRenderMeter()
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetSpatialElementMeterCount(const FFF3FPHandle player,
+    std::uint32_t* const count) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialElementMeterCount(count)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialElementMeter(const FFF3FPHandle player,
+    const std::uint32_t index, FFF3FPSpatialElementMeter* const meter) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialElementMeter(index, meter)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialElementMute(const FFF3FPHandle player,
+    const std::uint32_t elementId, const std::uint32_t mute) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialElementMute(
+                        elementId, mute != 0) : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialElementSolo(const FFF3FPHandle player,
+    const std::uint32_t elementId, const std::uint32_t solo) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialElementSolo(
+                        elementId, solo != 0) : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_ClearSpatialElementSolo(const FFF3FPHandle player) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->ClearSpatialElementSolo()
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialLoudnessMeter(const FFF3FPHandle player,
+    FFF3FPSpatialLoudnessMeter* const meter) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialLoudnessMeter(meter)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_ResetSpatialLoudnessMeter(const FFF3FPHandle player) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->ResetSpatialLoudnessMeter()
+                  : FFFResult::InvalidArgument;
+}
 // Neutral frame side-data ring. Additive like the entry points above, so
 // PlayerApiVersion is unchanged and hosts resolve it through GetProcAddress.
 // The side data type is a plain number and the payload is copied untouched:

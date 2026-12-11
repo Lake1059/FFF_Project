@@ -190,7 +190,7 @@ int main() {
             capabilities.bassManagement != 1u || capabilities.limiter != 1u ||
             capabilities.hrtf != 1u || capabilities.headphone != 0u ||
             capabilities.headTracking != 0u || capabilities.roomCorrection != 0u ||
-            capabilities.loudness != 0u || capabilities.bedPolicy != 1u ||
+            capabilities.loudness != 1u || capabilities.bedPolicy != 1u ||
             capabilities.hoa != 1u || capabilities.objectWidth != 1u ||
             capabilities.objectDivergence != 1u || capabilities.meter != 1u ||
             capabilities.monoMonitor != 1u)

@@ -103,6 +103,43 @@ void AddChannel(SpatialRenderBuffer& output, const std::uint32_t target,
     }
 }
 
+void AddBuffer(SpatialRenderBuffer& output, const SpatialRenderBuffer& source) noexcept {
+    const auto channels = std::min(output.Channels(), source.Channels());
+    const auto frames = std::min(output.Frames(), source.Frames());
+    for (std::uint32_t channel = 0; channel < channels; ++channel) {
+        const auto* input = source.Plane(channel);
+        auto* destination = output.Plane(channel);
+        if (input == nullptr || destination == nullptr) continue;
+        for (std::uint32_t frame = 0; frame < frames; ++frame) destination[frame] += input[frame];
+    }
+}
+
+std::vector<float> LoudnessWeights(const LayoutId layout, const std::uint32_t channels,
+    const bool headphone) {
+    std::vector<float> weights(channels, 1.0f);
+    if (headphone || layout == LayoutId::Unknown || channels == 0) return weights;
+    const auto definition = GetLayout(layout);
+    for (std::uint32_t channel = 0; channel < channels && channel < definition.channels; ++channel) {
+        switch (definition.speakers[channel]) {
+            case SpeakerId::LowFrequency:
+            case SpeakerId::LowFrequency2:
+                weights[channel] = 0.0f;
+                break;
+            case SpeakerId::SideLeft:
+            case SpeakerId::SideRight:
+            case SpeakerId::BackLeft:
+            case SpeakerId::BackRight:
+            case SpeakerId::BackCenter:
+                weights[channel] = 1.41f;
+                break;
+            default:
+                weights[channel] = 1.0f;
+                break;
+        }
+    }
+    return weights;
+}
+
 void AddToSpeaker(SpatialRenderBuffer& output, const LayoutDefinition& target,
     const SpeakerId speaker, const float* source, const std::uint32_t frames,
     const float gain) noexcept {
@@ -299,6 +336,8 @@ bool SpatialEngine::Configure(const SpatialRenderConfig& config, std::string& er
     }
     config_ = config;
     config_.outputLayout = layout;
+    loudness_.Configure(config_.sampleRate,
+        LoudnessWeights(layout, config_.outputChannels, config_.headphone));
     return true;
 }
 
@@ -330,6 +369,7 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
         ApplyMasterGain(output);
         ApplyMonoMonitor(output);
         const auto limiterGain = config_.limiter ? ApplyLimiter(output) : 0.0f;
+        CaptureLoudness(output);
         CaptureMeter(frame, output, inputPeak, 0.0f, limiterGain);
         PublishScene(frame, Route::ModulePreSpatialized);
         return true;
@@ -343,9 +383,16 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     }
     bus_.Resize(renderChannels, frame.frames);
     bus_.Clear();
+    elementBus_.Resize(renderChannels, frame.frames);
+    std::vector<SpatialElementMeter> elementMeters;
+    elementMeters.reserve(frame.elements.size());
     for (const auto& element : frame.elements) {
-        if (!RenderElement(element, bus_, error)) return false;
+        elementBus_.Clear();
+        if (!RenderElement(element, elementBus_, error)) return false;
+        CaptureElementMeter(element, elementBus_, elementMeters);
+        if (IsElementAudible(element.id)) AddBuffer(bus_, elementBus_);
     }
+    PublishElementMeters(std::move(elementMeters));
     if (config_.bassManagement) ApplyBassManagement(bus_);
 
     float lfePeak = 0.0f;
@@ -373,6 +420,7 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     ApplyMasterGain(output);
     ApplyMonoMonitor(output);
     const auto limiterGain = config_.limiter ? ApplyLimiter(output) : 0.0f;
+    CaptureLoudness(output);
     CaptureMeter(frame, output, inputPeak, lfePeak, limiterGain);
     PublishScene(frame, Route::Native);
     return true;
@@ -380,9 +428,24 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
 
 void SpatialEngine::Reset() noexcept {
     bus_ = {};
+    elementBus_ = {};
     bassLowState_.clear();
     limiterEnvelope_ = 0.0f;
     ClearElementGains();
+    {
+        std::lock_guard lock(monitorMutex_);
+        monitorState_.clear();
+        soloCount_ = 0;
+    }
+    {
+        std::lock_guard lock(elementMeterMutex_);
+        elementMeters_.clear();
+    }
+    loudness_.Reset();
+    {
+        std::lock_guard lock(loudnessMutex_);
+        loudnessSnapshot_ = {};
+    }
     if (binaural_ != nullptr) binaural_->Reset(0, 0);
     {
         std::lock_guard lock(meterMutex_);
@@ -418,8 +481,19 @@ SpatialMeter SpatialEngine::Meters() const {
 }
 
 void SpatialEngine::ResetMeters() noexcept {
-    std::lock_guard lock(meterMutex_);
-    meter_ = {};
+    {
+        std::lock_guard lock(meterMutex_);
+        meter_ = {};
+    }
+    loudness_.Reset();
+    {
+        std::lock_guard lock(loudnessMutex_);
+        loudnessSnapshot_ = {};
+    }
+    {
+        std::lock_guard lock(elementMeterMutex_);
+        elementMeters_.clear();
+    }
 }
 
 void SpatialEngine::SetElementGain(const std::uint32_t id, const float gainDb) noexcept {
@@ -430,6 +504,59 @@ void SpatialEngine::SetElementGain(const std::uint32_t id, const float gainDb) n
 void SpatialEngine::ClearElementGains() noexcept {
     std::lock_guard lock(gainMutex_);
     gainOverrides_.clear();
+}
+
+void SpatialEngine::SetElementMute(const std::uint32_t id, const bool mute) noexcept {
+    std::lock_guard lock(monitorMutex_);
+    monitorState_[id].mute = mute;
+}
+
+void SpatialEngine::SetElementSolo(const std::uint32_t id, const bool solo) noexcept {
+    std::lock_guard lock(monitorMutex_);
+    monitorState_[id].solo = solo;
+    soloCount_ = 0;
+    for (const auto& entry : monitorState_) {
+        if (entry.second.solo) ++soloCount_;
+    }
+}
+
+void SpatialEngine::ClearElementSolo() noexcept {
+    std::lock_guard lock(monitorMutex_);
+    for (auto& entry : monitorState_) entry.second.solo = false;
+    soloCount_ = 0;
+}
+
+std::vector<SpatialElementMeter> SpatialEngine::ElementMeters() const {
+    std::lock_guard lock(elementMeterMutex_);
+    return elementMeters_;
+}
+
+LoudnessSnapshot SpatialEngine::LoudnessMeters() const {
+    std::lock_guard lock(loudnessMutex_);
+    return loudnessSnapshot_;
+}
+
+void SpatialEngine::ResetLoudness() noexcept {
+    loudness_.Reset();
+    std::lock_guard lock(loudnessMutex_);
+    loudnessSnapshot_ = {};
+}
+
+bool SpatialEngine::AnySolo() const noexcept {
+    std::lock_guard lock(monitorMutex_);
+    return soloCount_ > 0;
+}
+
+bool SpatialEngine::IsElementAudible(const std::uint32_t id) const noexcept {
+    std::lock_guard lock(monitorMutex_);
+    const auto found = monitorState_.find(id);
+    if (found != monitorState_.end()) {
+        if (found->second.mute) return false;
+        if (soloCount_ > 0 && !found->second.solo) return false;
+    } else if (soloCount_ > 0) {
+        return false;
+    }
+    return true;
 }
 
 void SpatialEngine::SetNormalizationGainDb(const float gainDb) noexcept {
@@ -893,6 +1020,55 @@ void SpatialEngine::CaptureMeter(const SpatialFrame& frame, const SpatialRenderB
     (void)frame;
 }
 
+void SpatialEngine::CaptureElementMeter(const SpatialElement& element,
+    const SpatialRenderBuffer& buffer, std::vector<SpatialElementMeter>& meters) noexcept {
+    SpatialElementMeter meter;
+    meter.id = element.id;
+    meter.type = element.type;
+    meter.channels = element.channels;
+    meter.peak = 0.0f;
+    double sumSquares = 0.0;
+    std::uint32_t samples = 0;
+    for (std::uint32_t channel = 0; channel < buffer.Channels(); ++channel) {
+        const auto* plane = buffer.Plane(channel);
+        if (plane == nullptr) continue;
+        for (std::uint32_t frame = 0; frame < buffer.Frames(); ++frame) {
+            const auto value = plane[frame];
+            meter.peak = std::max(meter.peak, std::fabs(value));
+            sumSquares += static_cast<double>(value) * value;
+            ++samples;
+        }
+    }
+    meter.rms = samples > 0
+        ? static_cast<float>(std::sqrt(sumSquares / static_cast<double>(samples))) : 0.0f;
+    {
+        std::lock_guard lock(gainMutex_);
+        const auto found = gainOverrides_.find(element.id);
+        meter.gainDb = found != gainOverrides_.end() ? found->second : element.gainDb;
+    }
+    {
+        std::lock_guard lock(monitorMutex_);
+        const auto found = monitorState_.find(element.id);
+        if (found != monitorState_.end()) {
+            meter.mute = found->second.mute;
+            meter.solo = found->second.solo;
+        }
+    }
+    meters.push_back(meter);
+}
+
+void SpatialEngine::PublishElementMeters(std::vector<SpatialElementMeter> meters) noexcept {
+    std::lock_guard lock(elementMeterMutex_);
+    elementMeters_ = std::move(meters);
+}
+
+void SpatialEngine::CaptureLoudness(const SpatialRenderBuffer& output) noexcept {
+    loudness_.Process(output);
+    const auto snapshot = loudness_.Snapshot();
+    std::lock_guard lock(loudnessMutex_);
+    loudnessSnapshot_ = snapshot;
+}
+
 void SpatialEngine::ApplyMasterGain(SpatialRenderBuffer& output) const noexcept {
     const auto gainDb = config_.masterGainDb + normalizationGainDb_.load();
     if (gainDb == 0.0f) return;
@@ -957,6 +1133,7 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
     scene.capabilities.hrtfPersonalization = config_.headphone;
     scene.capabilities.bedUpmix = true;
     scene.capabilities.bassManagement = true;
+    scene.capabilities.loudness = true;
     scene.capabilities.limiter = true;
     scene.capabilities.preSpatialized = scene.preSpatialized;
     // Room, loudness and head tracking are deliberately false until their

@@ -15,13 +15,20 @@ Friend NotInheritable Class Form声航
     Friend ReadOnly 元素列表 As New LakeUI.ModernListBox()
     Private ReadOnly 增益标签 As New Label()
     Friend ReadOnly 增益条 As New LakeUI.ExcellentTrackBar()
+    Friend ReadOnly 独奏开关 As New LakeUI.ModernCheckBox()
+    Friend ReadOnly 静音开关 As New LakeUI.ModernCheckBox()
+    Friend ReadOnly 元素电平标签 As New Label()
+    Friend ReadOnly 元素电平条 As New LakeUI.ExcellentProgressBar()
     Private ReadOnly 提示标签 As New Label()
     Private ReadOnly 状态标签 As New Label()
     Private ReadOnly 刷新计时器 As New Timer()
     Private 正在刷新 As Boolean
     Private 正在拖动增益 As Boolean
+    Private 正在刷新监听 As Boolean
     Private 当前场景 As 声航场景
     Private 当前元素 As 声航源
+    Private 当前元素电平 As 声航元素电平
+    Private 当前元素电平列表 As IReadOnlyList(Of 声航元素电平)
 
     Friend Sub New(读取场景值 As Func(Of 声航场景),
                    应用增益值 As Action(Of UInteger, Single))
@@ -51,6 +58,7 @@ Friend NotInheritable Class Form声航
         构建界面()
         AddHandler 渲染页控件.配置提交, AddressOf 提交渲染配置
         AddHandler 渲染页控件.电平重置请求, AddressOf 重置渲染电平
+        AddHandler 渲染页控件.响度重置请求, AddressOf 重置渲染响度
         AddHandler 渲染页控件.Iamf归一化请求, AddressOf 提交Iamf归一化
         刷新计时器.Interval = 300
         AddHandler 刷新计时器.Tick, Sub() 刷新场景()
@@ -97,15 +105,18 @@ Friend NotInheritable Class Form声航
             .Padding = New Padding(18, 18, 18, 18),
             .BackColor = Color.FromArgb(20, 24, 30),
             .ColumnCount = 1,
-            .RowCount = 7
+            .RowCount = 10
         }
         侧栏.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 40.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 28.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 210.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 28.0F))
+        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 130.0F))
+        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 34.0F))
+        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 42.0F))
+        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 22.0F))
+        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
         场景容器.Controls.Add(侧栏)
 
@@ -168,12 +179,26 @@ Friend NotInheritable Class Form声航
         AddHandler 元素列表.SelectedIndexChanged, AddressOf 选择变化
         侧栏.Controls.Add(元素列表, 0, 3)
 
+        Dim 监听条 As New FlowLayoutPanel With {
+            .Dock = DockStyle.Fill,
+            .Margin = New Padding(0),
+            .Padding = New Padding(0, 2, 0, 0),
+            .BackColor = Color.Transparent,
+            .FlowDirection = FlowDirection.LeftToRight,
+            .WrapContents = False
+        }
+        配置监听开关(独奏开关, "S 独奏")
+        配置监听开关(静音开关, "M 静音")
+        监听条.Controls.Add(独奏开关)
+        监听条.Controls.Add(静音开关)
+        侧栏.Controls.Add(监听条, 0, 4)
+
         增益标签.Dock = DockStyle.Fill
         增益标签.Margin = New Padding(0)
         增益标签.TextAlign = ContentAlignment.MiddleLeft
         增益标签.Text = "元素增益 0.0 dB"
         增益标签.ForeColor = Color.FromArgb(200, 210, 220)
-        侧栏.Controls.Add(增益标签, 0, 4)
+        侧栏.Controls.Add(增益标签, 0, 5)
 
         增益条.Dock = DockStyle.Fill
         增益条.Margin = New Padding(0)
@@ -197,14 +222,55 @@ Friend NotInheritable Class Form声航
         AddHandler 增益条.MouseDown, Sub() 正在拖动增益 = True
         AddHandler 增益条.ValueChanged, AddressOf 增益变化
         AddHandler 增益条.MouseUp, AddressOf 提交增益
-        侧栏.Controls.Add(增益条, 0, 5)
+        侧栏.Controls.Add(增益条, 0, 6)
+
+        元素电平标签.Dock = DockStyle.Fill
+        元素电平标签.Margin = New Padding(0)
+        元素电平标签.TextAlign = ContentAlignment.MiddleLeft
+        元素电平标签.Text = "元素电平 —"
+        元素电平标签.ForeColor = Color.FromArgb(190, 200, 212)
+        侧栏.Controls.Add(元素电平标签, 0, 7)
+
+        元素电平条.Dock = DockStyle.Fill
+        元素电平条.Margin = New Padding(0)
+        元素电平条.Minimum = 0
+        元素电平条.Maximum = 1000
+        元素电平条.Value = 0
+        元素电平条.BackColor = Color.Transparent
+        元素电平条.BackColor1 = Color.FromArgb(26, 30, 36)
+        元素电平条.TrackColor = Color.FromArgb(32, 38, 46)
+        元素电平条.FillColor = Color.FromArgb(120, 235, 240)
+        元素电平条.BorderColor = Color.FromArgb(44, 52, 62)
+        元素电平条.BorderSize = 1
+        元素电平条.BorderRadius = 5
+        元素电平条.AnimationDuration = 80
+        侧栏.Controls.Add(元素电平条, 0, 8)
 
         提示标签.Dock = DockStyle.Fill
         提示标签.Margin = New Padding(0)
         提示标签.Padding = New Padding(0, 14, 0, 0)
         提示标签.ForeColor = Color.FromArgb(140, 150, 162)
-        提示标签.Text = "IAMF 原生内容可调元素增益；授权模块内容由模块自己渲染，这里只读。"
-        侧栏.Controls.Add(提示标签, 0, 6)
+        提示标签.Text = "IAMF 原生内容可调元素增益与 Solo/Mute；授权模块内容由模块自己渲染，这里只读。"
+        侧栏.Controls.Add(提示标签, 0, 9)
+    End Sub
+
+    Private Sub 配置监听开关(开关 As LakeUI.ModernCheckBox, 文本 As String)
+        开关.AutoSize = True
+        开关.BackColor = Color.Transparent
+        开关.BoxBorderRadius = 5
+        开关.BoxBorderSize = 0
+        开关.BoxCheckedBackColor = Color.OliveDrab
+        开关.BoxUncheckedBackColor = Color.FromArgb(60, 220, 220, 220)
+        开关.BoxInnerPadding = 4
+        开关.BoxSize = 20
+        开关.BoxTextSpacing = 8
+        开关.ClickAnywhere = True
+        开关.ForeColor = Color.FromArgb(210, 220, 230)
+        开关.Font = New Font("Microsoft YaHei UI", 9.0F)
+        开关.Text = 文本
+        开关.Margin = New Padding(0, 2, 18, 0)
+        开关.Enabled = False
+        AddHandler 开关.CheckedChanged, AddressOf 监听变化
     End Sub
 
     ''' <summary>渲染页只读回读：读写都走同一套可选导出，旧内核时整页禁用。</summary>
@@ -229,6 +295,9 @@ Friend NotInheritable Class Form声航
         Dim Iamf As 声航Iamf信息 = Nothing
         If 渲染.读取Iamf IsNot Nothing Then Iamf = 渲染.读取Iamf()
         渲染页控件.同步Iamf(Iamf)
+        Dim 响度 As 声航响度电平 = Nothing
+        If 渲染.读取响度 IsNot Nothing Then 响度 = 渲染.读取响度()
+        渲染页控件.同步响度(响度)
     End Sub
 
     Private Sub 提交Iamf归一化(目标Lkfs As Single)
@@ -251,6 +320,14 @@ Friend NotInheritable Class Form声航
         刷新渲染()
     End Sub
 
+    Private Sub 重置渲染响度()
+        If 渲染 Is Nothing OrElse 渲染.重置响度 Is Nothing Then Return
+        If Not 渲染.重置响度() Then
+            状态标签.Text = "响度积分清零失败：当前会话拒绝或内核不支持。"
+        End If
+        刷新渲染()
+    End Sub
+
     Friend Sub 显示(owner As Form)
         If owner IsNot Nothing Then Owner = owner
         If Not Visible Then Show() Else Activate()
@@ -265,6 +342,10 @@ Friend NotInheritable Class Form声航
         If 正在拖动增益 Then Return
         Dim 场景 = 读取场景()
         当前场景 = 场景
+        当前元素电平列表 = Nothing
+        If 渲染 IsNot Nothing AndAlso 渲染.读取元素电平 IsNot Nothing Then
+            当前元素电平列表 = 渲染.读取元素电平()
+        End If
         渲染页控件.同步场景(场景)
         舞台.场景 = 场景
         舞台.Invalidate()
@@ -274,7 +355,13 @@ Friend NotInheritable Class Form声航
             Dim 名称列表 As New List(Of String)
             If 场景 IsNot Nothing Then
                 For Each 源 In 场景.源列表
-                    名称列表.Add(源.简短名称)
+                    Dim 电平 = 查找元素电平(源.标识)
+                    Dim 标记 = String.Empty
+                    If 电平 IsNot Nothing Then
+                        If 电平.独奏 Then 标记 &= " · S"
+                        If 电平.静音 Then 标记 &= " · M"
+                    End If
+                    名称列表.Add(源.简短名称 & 标记)
                 Next
             End If
             元素列表.Items.Clear()
@@ -289,7 +376,9 @@ Friend NotInheritable Class Form声航
             选择变化(Nothing, EventArgs.Empty)
         Else
             当前元素 = Nothing
+            当前元素电平 = Nothing
         End If
+        同步监听状态()
 
         If 场景 Is Nothing Then
             路由标签.Text = "场景不可用"
@@ -316,26 +405,96 @@ Friend NotInheritable Class Form声航
     Private Sub 选择变化(sender As Object, e As EventArgs)
         If 正在刷新 Then Return
         当前元素 = Nothing
+        当前元素电平 = Nothing
         If 当前场景 Is Nothing Then Return
         Dim 索引 = 元素列表.SelectedIndex
         If 索引 < 0 OrElse 索引 >= 当前场景.源列表.Count Then Return
         当前元素 = 当前场景.源列表(索引)
+        当前元素电平 = 查找元素电平(当前元素.标识)
         增益条.Value = Math.Clamp(CDbl(当前元素.增益Db), 增益条.Minimum, 增益条.Maximum)
         更新增益控件()
+        同步监听状态()
     End Sub
 
     Private Sub 更新增益控件()
         Dim 可编辑 = 当前场景 IsNot Nothing AndAlso 当前场景.可编辑IAMF增益 AndAlso 当前元素 IsNot Nothing
+        Dim 可监听 = 可编辑 AndAlso 渲染 IsNot Nothing AndAlso
+            渲染.设置元素静音 IsNot Nothing AndAlso 渲染.设置元素独奏 IsNot Nothing
         增益条.Enabled = 可编辑
+        独奏开关.Enabled = 可监听
+        静音开关.Enabled = 可监听
         增益标签.Text = If(当前元素 Is Nothing,
             "元素增益 —",
             $"元素增益 {增益条.Value:0.0} dB")
         提示标签.Text = If(可编辑,
-            "拖动后松开写入内核；范围由 IAMF 元素声明限制，越界会被拒绝。",
+            "Solo 后只有独奏元素进总线；Mute 始终优先。电平在推子后、求和前测量。",
             If(当前场景 IsNot Nothing AndAlso 当前场景.路由 = 声航路由.模块授权,
                "模块自己渲染和定位；宿主不二次空间化，也不伪造对象坐标。",
                "当前内容没有可调 IAMF 元素；舞台只显示内核/模块报告的事实。"))
     End Sub
+
+    Private Sub 监听变化(sender As Object, e As EventArgs)
+        If 正在刷新监听 OrElse 当前元素 Is Nothing OrElse 当前场景 Is Nothing Then Return
+        If Not 当前场景.可编辑IAMF增益 OrElse 渲染 Is Nothing Then Return
+        Dim 成功 = True
+        If 渲染.设置元素静音 IsNot Nothing Then
+            成功 = 渲染.设置元素静音(当前元素.标识, 静音开关.Checked) AndAlso 成功
+        End If
+        If 渲染.设置元素独奏 IsNot Nothing Then
+            成功 = 渲染.设置元素独奏(当前元素.标识, 独奏开关.Checked) AndAlso 成功
+        End If
+        If Not 成功 Then
+            状态标签.Text = "元素监听写入失败：当前会话拒绝或内核不支持。"
+        Else
+            状态标签.Text = $"元素 {当前元素.标识}：{(If(静音开关.Checked, "Mute", "Mute 关"))} / {(If(独奏开关.Checked, "Solo", "Solo 关"))}"
+        End If
+    End Sub
+
+    Private Sub 同步监听状态()
+        If 当前元素 Is Nothing Then
+            正在刷新监听 = True
+            Try
+                独奏开关.Checked = False
+                静音开关.Checked = False
+            Finally
+                正在刷新监听 = False
+            End Try
+            元素电平标签.Text = "元素电平 —"
+            元素电平条.Value = 0
+            Return
+        End If
+        当前元素电平 = 查找元素电平(当前元素.标识)
+        Dim 有状态 = 当前元素电平 IsNot Nothing
+        正在刷新监听 = True
+        Try
+            独奏开关.Checked = 有状态 AndAlso 当前元素电平.独奏
+            静音开关.Checked = 有状态 AndAlso 当前元素电平.静音
+        Finally
+            正在刷新监听 = False
+        End Try
+        If 当前元素电平 Is Nothing Then
+            元素电平标签.Text = "元素电平 —（等待下一帧）"
+            元素电平条.Value = 0
+            Return
+        End If
+        Dim 峰值Db = 线性转Db(当前元素电平.峰值)
+        Dim RmsDb = 线性转Db(当前元素电平.Rms)
+        元素电平标签.Text = $"峰值 {峰值Db:0.0} dBFS · RMS {RmsDb:0.0} dBFS"
+        元素电平条.Value = Math.Clamp(CInt((峰值Db + 60.0F) / 60.0F * 1000.0F), 0, 1000)
+    End Sub
+
+    Private Function 查找元素电平(标识 As UInteger) As 声航元素电平
+        If 当前元素电平列表 Is Nothing Then Return Nothing
+        For Each 电平 In 当前元素电平列表
+            If 电平.标识 = 标识 Then Return 电平
+        Next
+        Return Nothing
+    End Function
+
+    Private Shared Function 线性转Db(值 As Single) As Single
+        If 值 <= 0.00001F Then Return -120.0F
+        Return CSng(20.0 * Math.Log10(值))
+    End Function
 
     Private Sub 增益变化(sender As Object, e As EventArgs)
         增益标签.Text = $"元素增益 {增益条.Value:0.0} dB"

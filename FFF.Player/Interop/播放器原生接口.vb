@@ -759,6 +759,40 @@ Friend Module 播放器原生接口
         Public 归一化增量Db As Single
     End Structure
 
+    ''' <summary>单个元素的监听状态与上一帧电平；峰值/RMS 在推子后、求和前测量。</summary>
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生空间元素电平
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 标识 As UInteger
+        Public 类型 As UInteger
+        Public 声道数 As UInteger
+        Public 静音 As UInteger
+        Public 独奏 As UInteger
+        Public 增量Db As Single
+        Public 峰值 As Single
+        Public Rms As Single
+        Public 保留 As UInteger
+    End Structure
+
+    ''' <summary>BS.1770 节目响度与真峰值；valid 在首个 400 ms 块后置 1。</summary>
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生空间响度电平
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 有效 As UInteger
+        Public 声道数 As UInteger
+        Public 块数 As UInteger
+        Public 瞬时Lufs As Single
+        Public 短时Lufs As Single
+        Public 综合Lufs As Single
+        Public 响度范围Lu As Single
+        Public 真峰值Dbtp As Single
+        Public 最大真峰值Dbtp As Single
+        Public 样本峰值Dbfs As Single
+        Public 保留 As UInteger
+    End Structure
+
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 取空间渲染配置原型(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
 
@@ -790,6 +824,48 @@ Friend Module 播放器原生接口
         解析可选导出(Of 重置空间渲染电平原型)("FFF3FP_ResetSpatialRenderMeter")
 
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间元素电平数量原型(播放器 As IntPtr, ByRef 数量 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 取空间元素电平数量函数 As 取空间元素电平数量原型 =
+        解析可选导出(Of 取空间元素电平数量原型)("FFF3FP_GetSpatialElementMeterCount")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间元素电平原型(播放器 As IntPtr, 索引 As UInteger, 电平 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间元素电平函数 As 取空间元素电平原型 =
+        解析可选导出(Of 取空间元素电平原型)("FFF3FP_GetSpatialElementMeter")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设空间元素静音原型(播放器 As IntPtr, 标识 As UInteger, 静音 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 设空间元素静音函数 As 设空间元素静音原型 =
+        解析可选导出(Of 设空间元素静音原型)("FFF3FP_SetSpatialElementMute")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设空间元素独奏原型(播放器 As IntPtr, 标识 As UInteger, 独奏 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 设空间元素独奏函数 As 设空间元素独奏原型 =
+        解析可选导出(Of 设空间元素独奏原型)("FFF3FP_SetSpatialElementSolo")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 清除空间元素独奏原型(播放器 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 清除空间元素独奏函数 As 清除空间元素独奏原型 =
+        解析可选导出(Of 清除空间元素独奏原型)("FFF3FP_ClearSpatialElementSolo")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间响度电平原型(播放器 As IntPtr, 电平 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间响度电平函数 As 取空间响度电平原型 =
+        解析可选导出(Of 取空间响度电平原型)("FFF3FP_GetSpatialLoudnessMeter")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 重置空间响度电平原型(播放器 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 重置空间响度电平函数 As 重置空间响度电平原型 =
+        解析可选导出(Of 重置空间响度电平原型)("FFF3FP_ResetSpatialLoudnessMeter")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 取空间Iamf信息原型(播放器 As IntPtr, 信息 As IntPtr) As 原生播放器结果
 
     Private ReadOnly 取空间Iamf信息函数 As 取空间Iamf信息原型 =
@@ -816,6 +892,20 @@ Friend Module 播放器原生接口
     Friend ReadOnly Property 支持空间Iamf信息 As Boolean
         Get
             Return 取空间Iamf信息函数 IsNot Nothing AndAlso 设空间Iamf归一化函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend ReadOnly Property 支持空间元素监听 As Boolean
+        Get
+            Return 取空间元素电平数量函数 IsNot Nothing AndAlso 取空间元素电平函数 IsNot Nothing AndAlso
+                设空间元素静音函数 IsNot Nothing AndAlso 设空间元素独奏函数 IsNot Nothing AndAlso
+                清除空间元素独奏函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend ReadOnly Property 支持空间响度电平 As Boolean
+        Get
+            Return 取空间响度电平函数 IsNot Nothing AndAlso 重置空间响度电平函数 IsNot Nothing
         End Get
     End Property
 
@@ -857,6 +947,48 @@ Friend Module 播放器原生接口
 
     Friend Function 重置空间渲染电平(播放器 As IntPtr) As 原生播放器结果
         Dim 函数 = 重置空间渲染电平函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器)
+    End Function
+
+    Friend Function 读取空间元素电平数量(播放器 As IntPtr, ByRef 数量 As UInteger) As 原生播放器结果
+        Dim 函数 = 取空间元素电平数量函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 数量)
+    End Function
+
+    Friend Function 读取空间元素电平(播放器 As IntPtr, 索引 As UInteger, 电平 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间元素电平函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 索引, 电平)
+    End Function
+
+    Friend Function 设置空间元素静音(播放器 As IntPtr, 标识 As UInteger, 静音 As Boolean) As 原生播放器结果
+        Dim 函数 = 设空间元素静音函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 标识, If(静音, 1UI, 0UI))
+    End Function
+
+    Friend Function 设置空间元素独奏(播放器 As IntPtr, 标识 As UInteger, 独奏 As Boolean) As 原生播放器结果
+        Dim 函数 = 设空间元素独奏函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 标识, If(独奏, 1UI, 0UI))
+    End Function
+
+    Friend Function 清除空间元素独奏(播放器 As IntPtr) As 原生播放器结果
+        Dim 函数 = 清除空间元素独奏函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器)
+    End Function
+
+    Friend Function 读取空间响度电平(播放器 As IntPtr, 电平 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间响度电平函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 电平)
+    End Function
+
+    Friend Function 重置空间响度电平(播放器 As IntPtr) As 原生播放器结果
+        Dim 函数 = 重置空间响度电平函数
         If 函数 Is Nothing Then Return 原生播放器结果.不支持
         Return 函数(播放器)
     End Function

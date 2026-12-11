@@ -1,12 +1,14 @@
 #pragma once
 
 #include "3FP/Spatial/SpatialTypes.h"
+#include "3FP/Spatial/LoudnessMeter.h"
 
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace FFFPlayer::Spatial {
 
@@ -30,6 +32,14 @@ public:
     void ResetMeters() noexcept;
     void SetElementGain(std::uint32_t id, float gainDb) noexcept;
     void ClearElementGains() noexcept;
+    // Monitor solo/mute. Mute always wins; while any solo is active, only
+    // soloed elements reach the bus. Both are keyed by SpatialElement::id.
+    void SetElementMute(std::uint32_t id, bool mute) noexcept;
+    void SetElementSolo(std::uint32_t id, bool solo) noexcept;
+    void ClearElementSolo() noexcept;
+    std::vector<SpatialElementMeter> ElementMeters() const;
+    LoudnessSnapshot LoudnessMeters() const;
+    void ResetLoudness() noexcept;
     // Loudness-normalisation trim derived from IAMF's declared loudness
     // metadata. Applied with the master gain, before mono/limiter/metering, so
     // the limiter and the meters see what actually leaves the engine. Zero when
@@ -57,15 +67,34 @@ private:
     void ApplyMonoMonitor(SpatialRenderBuffer& output) noexcept;
     void CaptureMeter(const SpatialFrame& frame, const SpatialRenderBuffer& output,
         float inputPeak, float lfePeak, float limiterGainDb) noexcept;
+    void CaptureElementMeter(const SpatialElement& element, const SpatialRenderBuffer& buffer,
+        std::vector<SpatialElementMeter>& meters) noexcept;
+    void PublishElementMeters(std::vector<SpatialElementMeter> meters) noexcept;
+    void CaptureLoudness(const SpatialRenderBuffer& output) noexcept;
+    bool IsElementAudible(std::uint32_t id) const noexcept;
+    bool AnySolo() const noexcept;
     void PublishScene(const SpatialFrame& frame, Route route) noexcept;
 
     SpatialRenderConfig config_{};
     SpatialRenderBuffer bus_;
+    SpatialRenderBuffer elementBus_;
     std::vector<float> bassLowState_;
     float limiterEnvelope_ = 0.0f;
     std::atomic<float> normalizationGainDb_{0.0f};
     mutable std::mutex gainMutex_;
     std::unordered_map<std::uint32_t, float> gainOverrides_;
+    struct ElementMonitorState {
+        bool mute = false;
+        bool solo = false;
+    };
+    mutable std::mutex monitorMutex_;
+    std::unordered_map<std::uint32_t, ElementMonitorState> monitorState_;
+    std::uint32_t soloCount_ = 0;
+    mutable std::mutex elementMeterMutex_;
+    std::vector<SpatialElementMeter> elementMeters_;
+    LoudnessMeter loudness_;
+    mutable std::mutex loudnessMutex_;
+    LoudnessSnapshot loudnessSnapshot_{};
     struct BinauralState;
     std::unique_ptr<BinauralState> binaural_;
     mutable std::mutex sceneMutex_;

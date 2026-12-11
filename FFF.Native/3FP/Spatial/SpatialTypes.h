@@ -172,6 +172,20 @@ struct SpatialElementInfo {
     bool editableGain = false;
 };
 
+// Per-element monitoring state and the last rendered frame's level. Peak/RMS
+// are measured after the element trim and spatial placement, before the sum;
+// a muted element still reports its activity so the operator can see it.
+struct SpatialElementMeter {
+    std::uint32_t id = 0;
+    ElementType type = ElementType::Bed;
+    std::uint32_t channels = 0;
+    bool mute = false;
+    bool solo = false;
+    float gainDb = 0.0f;
+    float peak = 0.0f;
+    float rms = 0.0f;
+};
+
 struct CapabilitySet {
     bool objectPosition = false;
     bool objectWidth = false;

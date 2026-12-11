@@ -134,6 +134,17 @@ public:
     FFFResult GetSpatialElementInfo(std::uint32_t index,
         FFF3FPSpatialElementInfo* info) noexcept;
     FFFResult SetSpatialElementGain(std::uint32_t elementId, float gainDb) noexcept;
+    /// Per-element monitor state and last-frame level. Index-based like the
+    /// element info table so a host can poll without marshalling arrays.
+    FFFResult GetSpatialElementMeterCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialElementMeter(std::uint32_t index,
+        FFF3FPSpatialElementMeter* meter) noexcept;
+    FFFResult SetSpatialElementMute(std::uint32_t elementId, bool mute) noexcept;
+    FFFResult SetSpatialElementSolo(std::uint32_t elementId, bool solo) noexcept;
+    FFFResult ClearSpatialElementSolo() noexcept;
+    /// BS.1770 programme loudness + true peak from the final monitor output.
+    FFFResult GetSpatialLoudnessMeter(FFF3FPSpatialLoudnessMeter* meter) noexcept;
+    FFFResult ResetSpatialLoudnessMeter() noexcept;
     /// Read-only scene feed for the host's spatial UI. It never places or
     /// renders anything: IAMF answers from the kernel element cache, a licensed
     /// track answers from the module's own get_scene_info snapshot.
@@ -876,6 +887,11 @@ private:
     bool licensedSceneValid_ = false;
     mutable std::mutex spatialElementMutex_;
     std::vector<IamfElementInfo> spatialElementsCache_;
+    // Published by the worker after each spatial Process(); polled by the UI.
+    mutable std::mutex spatialElementMeterMutex_;
+    std::vector<FFFPlayer::Spatial::SpatialElementMeter> spatialElementMetersCache_;
+    mutable std::mutex spatialLoudnessMutex_;
+    FFFPlayer::Spatial::LoudnessSnapshot spatialLoudness_{};
     // IAMF presentation facts for the host. Guarded because the worker
     // recomputes it after configure/pump while the UI thread polls it.
     mutable std::mutex spatialIamfMutex_;

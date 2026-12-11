@@ -30,6 +30,7 @@
 
 #define FFF3FP_SPATIAL_RENDER_API_VERSION 2u
 #define FFF3FP_SPATIAL_RENDER_MAX_CHANNELS 24u
+#define FFF3FP_SPATIAL_MAX_ELEMENT_METERS 64u
 
 struct FFF3FPSpatialRenderConfig {
     std::uint32_t size;
@@ -108,3 +109,43 @@ static_assert(sizeof(FFF3FPSpatialRenderCapabilities) == 80,
     "spatial render capabilities ABI size changed");
 static_assert(sizeof(FFF3FPSpatialRenderMeter) == 132,
     "spatial render meter ABI size changed");
+
+// One element's monitor state and its last rendered level. Peak/RMS are
+// measured after the element trim and spatial placement, before the sum; a
+// muted element still reports its activity so the operator can see it move.
+struct FFF3FPSpatialElementMeter {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t id;
+    std::uint32_t type;          // FFF3FPSpatialSourceType as uint32
+    std::uint32_t channels;
+    std::uint32_t mute;
+    std::uint32_t solo;
+    float gainDb;
+    float peak;
+    float rms;
+    std::uint32_t reserved;
+};
+
+// BS.1770 programme loudness and true peak measured after the limiter on the
+// real monitor output. `valid` becomes 1 after the first 400 ms block.
+struct FFF3FPSpatialLoudnessMeter {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t valid;
+    std::uint32_t channelCount;
+    std::uint32_t blockCount;    // 400 ms blocks in the integrated gate
+    float momentaryLufs;         // 400 ms
+    float shortTermLufs;         // 3 s
+    float integratedLufs;
+    float loudnessRangeLu;
+    float truePeakDbtp;          // last frame
+    float maxTruePeakDbtp;
+    float samplePeakDbfs;        // max since reset
+    std::uint32_t reserved;
+};
+
+static_assert(sizeof(FFF3FPSpatialElementMeter) == 44,
+    "spatial element meter ABI size changed");
+static_assert(sizeof(FFF3FPSpatialLoudnessMeter) == 52,
+    "spatial loudness meter ABI size changed");
