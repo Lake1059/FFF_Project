@@ -266,26 +266,32 @@ void IamfAudioDecoder::CaptureElementInfo(const void* streamInfo) noexcept {
     const auto* info = static_cast<const IAMF_StreamInfo*>(streamInfo);
     const auto& stream = info->iamf_stream_info;
     if (stream.audio_elements == nullptr || stream.audio_element_count == 0) return;
+    const iamf_mix_presentation_info_t* activeMix = nullptr;
+    if (stream.mix_presentations != nullptr && stream.mix_presentation_count > 0) {
+        activeMix = &stream.mix_presentations[0];
+        for (std::uint32_t index = 0; index < stream.mix_presentation_count; ++index) {
+            if (stream.mix_presentations[index].id == activePresentationId_) {
+                activeMix = &stream.mix_presentations[index];
+                break;
+            }
+        }
+    }
     for (std::uint32_t index = 0; index < stream.audio_element_count; ++index) {
         const auto& source = stream.audio_elements[index];
         IamfElementInfo element{};
         element.id = source.element_id;
         element.type = static_cast<std::uint32_t>(source.element_type);
         element.channels = source.num_channels;
-        // The gain range lives on the mix presentation's element entry, not on
-        // the element descriptor. The first presentation is the reference one;
-        // a stream with several presentations would need a presentation picker,
-        // which is a separate authoring decision.
-        if (stream.mix_presentations != nullptr && stream.mix_presentation_count > 0) {
-            const auto& mix = stream.mix_presentations[0];
-            if (mix.elements != nullptr) {
-                for (std::uint32_t presentation = 0; presentation < mix.num_audio_elements; ++presentation) {
-                    const auto& item = mix.elements[presentation];
-                    if (item.eid != element.id || item.gain_offset_range == nullptr) continue;
-                    element.minGainDb = item.gain_offset_range->min;
-                    element.maxGainDb = item.gain_offset_range->max;
-                    break;
-                }
+        // The gain range lives on the selected mix presentation's element entry,
+        // not on the element descriptor. A stream with several presentations can
+        // therefore expose a different range after a selection.
+        if (activeMix != nullptr && activeMix->elements != nullptr) {
+            for (std::uint32_t presentation = 0; presentation < activeMix->num_audio_elements; ++presentation) {
+                const auto& item = activeMix->elements[presentation];
+                if (item.eid != element.id || item.gain_offset_range == nullptr) continue;
+                element.minGainDb = item.gain_offset_range->min;
+                element.maxGainDb = item.gain_offset_range->max;
+                break;
             }
         }
         elements_.push_back(element);
@@ -293,6 +299,89 @@ void IamfAudioDecoder::CaptureElementInfo(const void* streamInfo) noexcept {
 #else
     (void)streamInfo;
 #endif
+}
+
+void IamfAudioDecoder::CapturePresentations(const void* streamInfo) noexcept {
+    presentations_.clear();
+#if FFF_WITH_LIBIAMF
+    if (streamInfo == nullptr) return;
+    const auto* info = static_cast<const IAMF_StreamInfo*>(streamInfo);
+    const auto& stream = info->iamf_stream_info;
+    if (stream.mix_presentations == nullptr || stream.mix_presentation_count == 0) return;
+    for (std::uint32_t index = 0; index < stream.mix_presentation_count; ++index) {
+        IamfPresentationInfo presentation;
+        presentation.id = stream.mix_presentations[index].id;
+        presentation.elementCount = stream.mix_presentations[index].num_audio_elements;
+        presentations_.push_back(presentation);
+    }
+    // A pending selection is authoritative; otherwise keep what libiamf reports
+    // and fall back to the first presentation for the UI's "active" marker.
+    if (pendingPresentationId_ != 0) {
+        if (ApplyPresentation(pendingPresentationId_)) {
+            pendingPresentationId_ = 0;
+        } else {
+            pendingPresentationId_ = 0;
+        }
+    }
+    if (activePresentationId_ == 0) {
+        const auto current = IAMF_decoder_get_mix_presentation_id(
+            static_cast<IAMF_DecoderHandle>(handle_));
+        activePresentationId_ = current >= 0
+            ? static_cast<std::uint32_t>(current) : presentations_.front().id;
+    }
+    for (auto& presentation : presentations_)
+        presentation.active = presentation.id == activePresentationId_;
+#else
+    (void)streamInfo;
+#endif
+}
+
+bool IamfAudioDecoder::ApplyPresentation(const std::uint32_t id) noexcept {
+#if FFF_WITH_LIBIAMF
+    if (handle_ == nullptr || !configured_) {
+        pendingPresentationId_ = id;
+        return true;
+    }
+    const auto found = std::find_if(presentations_.begin(), presentations_.end(),
+        [id](const IamfPresentationInfo& item) { return item.id == id; });
+    if (found == presentations_.end()) return false;
+    if (IAMF_decoder_set_mix_presentation_id(
+            static_cast<IAMF_DecoderHandle>(handle_), id) != IAMF_OK) return false;
+    activePresentationId_ = id;
+    for (auto& presentation : presentations_) presentation.active = presentation.id == id;
+    if (auto* info = IAMF_decoder_get_stream_info(
+            static_cast<IAMF_DecoderHandle>(handle_)); info != nullptr) {
+        CaptureElementInfo(info);
+        IAMF_decoder_free_stream_info(info);
+    }
+    CaptureLoudness();
+    return true;
+#else
+    (void)id;
+    return false;
+#endif
+}
+
+bool IamfAudioDecoder::ApplyPendingPresentation(std::string& error) noexcept {
+    if (pendingPresentationId_ == 0) return true;
+    if (!ApplyPresentation(pendingPresentationId_)) {
+        error = "libiamf rejected the requested mix presentation.";
+        pendingPresentationId_ = 0;
+        return false;
+    }
+    pendingPresentationId_ = 0;
+    return true;
+}
+
+bool IamfAudioDecoder::GetPresentationInfo(const std::uint32_t index,
+    IamfPresentationInfo& out) const noexcept {
+    if (index >= presentations_.size()) return false;
+    out = presentations_[index];
+    return true;
+}
+
+bool IamfAudioDecoder::SetPresentation(const std::uint32_t id) noexcept {
+    return ApplyPresentation(id);
 }
 
 void IamfAudioDecoder::CaptureLoudness() noexcept {
@@ -502,6 +591,8 @@ void IamfAudioDecoder::Close() noexcept {
     endOfStream_ = false;
     configured_ = false;
     elements_.clear();
+    presentations_.clear();
+    activePresentationId_ = 0;
     loudness_ = {};
     tapElements_.clear();
     tapFrames_ = 0;
@@ -600,8 +691,21 @@ bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
         // audio_elements carries the per-element truth; see ContentChannelsFromStreamInfo.
         contentChannels_ = ContentChannelsFromElements(info->iamf_stream_info.audio_elements,
             info->iamf_stream_info.audio_element_count);
+        CapturePresentations(info);
         CaptureElementInfo(info);
         CaptureLoudness();
+        if (!ApplyPendingPresentation(error)) {
+            // A stale presentation preference must not make a valid stream
+            // unplayable; fall back to the stream default and continue.
+            pendingPresentationId_ = 0;
+            if (presentations_.empty()) {
+                Close();
+                return false;
+            }
+            activePresentationId_ = presentations_.front().id;
+            CaptureElementInfo(info);
+            CaptureLoudness();
+        }
         if (channels_ <= 0 || sampleRate_ <= 0 || maxFrame == 0) {
             error = "libiamf reported an unusable output geometry.";
             Close();
@@ -886,8 +990,19 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
                     // here, so the field stayed 0 for every real file. Read it on both.
                     contentChannels_ = ContentChannelsFromElements(cfgInfo->iamf_stream_info.audio_elements,
                         cfgInfo->iamf_stream_info.audio_element_count);
+                    CapturePresentations(cfgInfo);
                     CaptureElementInfo(cfgInfo);
                     CaptureLoudness();
+                    if (!ApplyPendingPresentation(error)) {
+                        pendingPresentationId_ = 0;
+                        if (presentations_.empty()) {
+                            error = "libiamf reported no mix presentations.";
+                            return false;
+                        }
+                        activePresentationId_ = presentations_.front().id;
+                        CaptureElementInfo(cfgInfo);
+                        CaptureLoudness();
+                    }
                 }
                 if (pcm_.empty()) {
                     error = "libiamf reported an unusable output geometry.";

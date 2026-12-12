@@ -4333,6 +4333,204 @@ FFFResult PlayerSession::ResetSpatialLoudnessMeter() noexcept {
     (void)queued;
     return FFFResult::Success;
 }
+
+FFFResult PlayerSession::GetSpatialElementLoudness(const std::uint32_t elementId,
+    FFF3FPSpatialElementLoudness* const loudness) noexcept {
+    if (loudness == nullptr) return FFFResult::InvalidArgument;
+    if (loudness->size != 0 && loudness->size < sizeof(FFF3FPSpatialElementLoudness))
+        return FFFResult::InvalidArgument;
+    FFFPlayer::Spatial::SpatialElementLoudness source;
+    bool found = false;
+    {
+        std::lock_guard lock(spatialElementLoudnessMutex_);
+        for (const auto& item : spatialElementLoudnessCache_) {
+            if (item.id != elementId) continue;
+            source = item;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return FFFResult::NotFound;
+    FFF3FPSpatialElementLoudness out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    out.id = source.id;
+    out.channels = source.channels;
+    out.valid = source.valid ? 1u : 0u;
+    out.momentaryLufs = source.momentaryLufs;
+    out.integratedLufs = source.integratedLufs;
+    out.truePeakDbtp = source.truePeakDbtp;
+    out.blockCount = source.blockCount;
+    *loudness = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::GetSpatialIamfPresentationCount(std::uint32_t* const count) noexcept {
+    if (count == nullptr) return FFFResult::InvalidArgument;
+    std::lock_guard lock(spatialIamfPresentationMutex_);
+    *count = static_cast<std::uint32_t>(spatialIamfPresentations_.size());
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::GetSpatialIamfPresentation(const std::uint32_t index,
+    FFF3FPSpatialIamfPresentation* const presentation) noexcept {
+    if (presentation == nullptr) return FFFResult::InvalidArgument;
+    if (presentation->size != 0 &&
+        presentation->size < sizeof(FFF3FPSpatialIamfPresentation))
+        return FFFResult::InvalidArgument;
+    FFF3FPSpatialIamfPresentation out{};
+    {
+        std::lock_guard lock(spatialIamfPresentationMutex_);
+        if (index >= spatialIamfPresentations_.size()) return FFFResult::NotFound;
+        out = spatialIamfPresentations_[index];
+    }
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    *presentation = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::SetSpatialIamfPresentation(const std::uint32_t presentationId) noexcept {
+    {
+        std::lock_guard lock(spatialIamfPresentationMutex_);
+        spatialIamfDesiredPresentation_ = presentationId;
+        if (!spatialIamfPresentations_.empty()) {
+            const auto found = std::find_if(spatialIamfPresentations_.begin(),
+                spatialIamfPresentations_.end(), [presentationId](const auto& item) {
+                    return item.id == presentationId;
+                });
+            if (found == spatialIamfPresentations_.end()) return FFFResult::NotFound;
+        }
+    }
+    if (iamfDecoder_ == nullptr) return FFFResult::Success;
+    const auto queued = Enqueue([this, presentationId] {
+        if (iamfDecoder_ != nullptr) {
+            if (!iamfDecoder_->SetPresentation(presentationId)) return;
+            RefreshSpatialIamfPresentations();
+            UpdateSpatialIamfInfo();
+        }
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+FFFResult PlayerSession::GetSpatialSpeakerCalibrationCount(std::uint32_t* const count) noexcept {
+    if (count == nullptr) return FFFResult::InvalidArgument;
+    std::uint32_t channels = 0;
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        channels = spatialRenderOutputChannels_;
+    }
+    const auto layout = FFFPlayer::Spatial::LayoutForChannels(channels);
+    *count = layout == FFFPlayer::Spatial::LayoutId::Unknown
+        ? 0U : FFFPlayer::Spatial::GetLayout(layout).channels;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::GetSpatialSpeakerCalibration(const std::uint32_t index,
+    FFF3FPSpatialSpeakerCalibration* const calibration) noexcept {
+    if (calibration == nullptr) return FFFResult::InvalidArgument;
+    if (calibration->size != 0 &&
+        calibration->size < sizeof(FFF3FPSpatialSpeakerCalibration))
+        return FFFResult::InvalidArgument;
+    std::uint32_t channels = 0;
+    {
+        std::lock_guard lock(spatialRenderMutex_);
+        channels = spatialRenderOutputChannels_;
+    }
+    const auto layout = FFFPlayer::Spatial::LayoutForChannels(channels);
+    if (layout == FFFPlayer::Spatial::LayoutId::Unknown) return FFFResult::InvalidState;
+    const auto& definition = FFFPlayer::Spatial::GetLayout(layout);
+    if (index >= definition.channels) return FFFResult::NotFound;
+    const auto speaker = definition.speakers[index];
+    FFFPlayer::Spatial::SpeakerCalibration source;
+    source.id = speaker;
+    {
+        std::lock_guard lock(spatialSpeakerCalibrationMutex_);
+        for (const auto& item : spatialSpeakerCalibration_) {
+            if (item.id != speaker) continue;
+            source = item;
+            break;
+        }
+    }
+    FFF3FPSpatialSpeakerCalibration out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+    out.speaker = static_cast<std::uint32_t>(source.id);
+    out.enabled = source.enabled ? 1U : 0U;
+    out.trimDb = source.trimDb;
+    out.delayMs = source.delayMs;
+    out.bassSend = source.bassSend ? 1U : 0U;
+    out.bassSendDb = source.bassSendDb;
+    *calibration = out;
+    return FFFResult::Success;
+}
+
+FFFResult PlayerSession::SetSpatialSpeakerCalibration(
+    const FFF3FPSpatialSpeakerCalibration* const calibration) noexcept {
+    if (calibration == nullptr) return FFFResult::InvalidArgument;
+    if (calibration->size < sizeof(FFF3FPSpatialSpeakerCalibration) ||
+        calibration->version != FFF3FP_SPATIAL_RENDER_API_VERSION)
+        return FFFResult::InvalidArgument;
+    const auto id = static_cast<FFFPlayer::Spatial::SpeakerId>(calibration->speaker);
+    if (id <= FFFPlayer::Spatial::SpeakerId::Unknown ||
+        id > FFFPlayer::Spatial::SpeakerId::LowFrequency2)
+        return FFFResult::InvalidArgument;
+    FFFPlayer::Spatial::SpeakerCalibration source;
+    source.id = id;
+    source.enabled = calibration->enabled != 0;
+    source.trimDb = std::isfinite(calibration->trimDb) ? calibration->trimDb : 0.0f;
+    source.delayMs = std::isfinite(calibration->delayMs) ? calibration->delayMs : 0.0f;
+    source.bassSend = calibration->bassSend != 0;
+    source.bassSendDb = std::isfinite(calibration->bassSendDb) ? calibration->bassSendDb : 0.0f;
+    {
+        std::lock_guard lock(spatialSpeakerCalibrationMutex_);
+        const auto found = std::find_if(spatialSpeakerCalibration_.begin(),
+            spatialSpeakerCalibration_.end(), [id](const auto& item) {
+                return item.id == id;
+            });
+        if (found == spatialSpeakerCalibration_.end())
+            spatialSpeakerCalibration_.push_back(source);
+        else
+            *found = source;
+    }
+    const auto queued = Enqueue([this, source] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->SetSpeakerCalibration(source);
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+
+FFFResult PlayerSession::ResetSpatialSpeakerCalibration() noexcept {
+    {
+        std::lock_guard lock(spatialSpeakerCalibrationMutex_);
+        spatialSpeakerCalibration_.clear();
+    }
+    const auto queued = Enqueue([this] {
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->ClearSpeakerCalibration();
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+
+FFFResult PlayerSession::SetSpatialTestSignal(const std::uint32_t speaker,
+    const std::uint32_t mode, const float levelDb, const bool enabled) noexcept {
+    const auto id = static_cast<FFFPlayer::Spatial::SpeakerId>(speaker);
+    if (id <= FFFPlayer::Spatial::SpeakerId::Unknown ||
+        id > FFFPlayer::Spatial::SpeakerId::LowFrequency2)
+        return FFFResult::InvalidArgument;
+    if (mode < 1 || mode > 2 || !std::isfinite(levelDb))
+        return FFFResult::InvalidArgument;
+    {
+        std::lock_guard lock(spatialTestSignalMutex_);
+        spatialTestSignal_.speaker = speaker;
+        spatialTestSignal_.mode = mode;
+        spatialTestSignal_.levelDb = levelDb;
+        spatialTestSignal_.enabled = enabled;
+    }
+    const auto queued = Enqueue([this, id, mode, levelDb, enabled] {
+        if (spatialAudioBridge_ != nullptr)
+            spatialAudioBridge_->SetTestSignal(id, mode, levelDb, enabled);
+    });
+    return queued ? FFFResult::Success : FFFResult::InvalidState;
+}
+
 FFFResult PlayerSession::SetPresentConfig(const bool enableTearing) noexcept {
     // Pacing preference: safe in any state; the renderer applies it on the next
     // present and remembers the request across device/chain re-creation.
@@ -5107,6 +5305,19 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
     }
     if (!spatialAudioBridge_->ApplyTuning(tuning, error)) return false;
     {
+        std::lock_guard lock(spatialSpeakerCalibrationMutex_);
+        for (const auto& calibration : spatialSpeakerCalibration_)
+            spatialAudioBridge_->SetSpeakerCalibration(calibration);
+    }
+    {
+        std::lock_guard lock(spatialTestSignalMutex_);
+        if (spatialTestSignal_.enabled) {
+            spatialAudioBridge_->SetTestSignal(
+                static_cast<FFFPlayer::Spatial::SpeakerId>(spatialTestSignal_.speaker),
+                spatialTestSignal_.mode, spatialTestSignal_.levelDb, true);
+        }
+    }
+    {
         float gainDb = 0.0f;
         {
             std::lock_guard lock(spatialIamfMutex_);
@@ -5142,6 +5353,10 @@ void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
         spatialElementMetersCache_.clear();
     }
     {
+        std::lock_guard lock(spatialElementLoudnessMutex_);
+        spatialElementLoudnessCache_.clear();
+    }
+    {
         std::lock_guard lock(spatialLoudnessMutex_);
         spatialLoudness_ = {};
     }
@@ -5154,6 +5369,7 @@ void PlayerSession::PublishSpatialMeter() noexcept {
     if (spatialAudioBridge_ == nullptr) return;
     const auto meter = spatialAudioBridge_->Meters();
     const auto elements = spatialAudioBridge_->ElementMeters();
+    const auto elementLoudness = spatialAudioBridge_->ElementLoudness();
     const auto loudness = spatialAudioBridge_->LoudnessMeters();
     {
         std::lock_guard lock(spatialMeterMutex_);
@@ -5162,6 +5378,10 @@ void PlayerSession::PublishSpatialMeter() noexcept {
     {
         std::lock_guard lock(spatialElementMeterMutex_);
         spatialElementMetersCache_ = elements;
+    }
+    {
+        std::lock_guard lock(spatialElementLoudnessMutex_);
+        spatialElementLoudnessCache_ = elementLoudness;
     }
     {
         std::lock_guard lock(spatialLoudnessMutex_);
@@ -10143,8 +10363,45 @@ bool PlayerSession::TryOpenIamfAudioDecoder() noexcept {
     snapshot_.iamfContentChannels = static_cast<std::uint32_t>(
         std::max(0, iamfDecoder_->ContentChannels()));
     snapshot_.iamfSoundSystem = iamfDecoder_->SoundSystem();
+    RefreshSpatialIamfPresentations();
     UpdateSpatialIamfInfo();
     return true;
+}
+
+void PlayerSession::RefreshSpatialIamfPresentations() noexcept {
+    std::vector<FFF3FPSpatialIamfPresentation> presentations;
+    std::uint32_t desired = 0;
+    {
+        std::lock_guard lock(spatialIamfPresentationMutex_);
+        desired = spatialIamfDesiredPresentation_;
+    }
+    if (iamfDecoder_ != nullptr) {
+        if (desired != 0 && desired != iamfDecoder_->ActivePresentationId()) {
+            (void)iamfDecoder_->SetPresentation(desired);
+        }
+        const auto count = iamfDecoder_->PresentationCount();
+        presentations.reserve(count);
+        for (std::uint32_t index = 0; index < count; ++index) {
+            IamfPresentationInfo source;
+            if (!iamfDecoder_->GetPresentationInfo(index, source)) continue;
+            FFF3FPSpatialIamfPresentation item{};
+            item.size = sizeof(item);
+            item.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
+            item.id = source.id;
+            item.elementCount = source.elementCount;
+            item.active = source.active ? 1u : 0u;
+            presentations.push_back(item);
+        }
+    }
+    std::lock_guard lock(spatialIamfPresentationMutex_);
+    spatialIamfPresentations_ = std::move(presentations);
+    if (spatialIamfDesiredPresentation_ != 0 && !spatialIamfPresentations_.empty()) {
+        const auto found = std::find_if(spatialIamfPresentations_.begin(),
+            spatialIamfPresentations_.end(), [this](const auto& item) {
+                return item.id == spatialIamfDesiredPresentation_;
+            });
+        if (found == spatialIamfPresentations_.end()) spatialIamfDesiredPresentation_ = 0;
+    }
 }
 
 void PlayerSession::UpdateSpatialIamfInfo() noexcept {
@@ -10199,6 +10456,10 @@ void PlayerSession::ClearSpatialIamfInfo() noexcept {
         spatialIamfInfo_.version = 1;
         spatialIamfInfo_.normalizationTargetLkfs = target;
     }
+    {
+        std::lock_guard lock(spatialIamfPresentationMutex_);
+        spatialIamfPresentations_.clear();
+    }
     if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->SetNormalizationGainDb(0.0f);
 }
 
@@ -10247,6 +10508,7 @@ void PlayerSession::PumpIamfAudio() noexcept {
     iamfDecoder_->SetSpatialFrameSink(nullptr);
     // Presentation loudness only exists after the first configure inside the
     // pump, so refresh it here -- the open path could only see zeros.
+    RefreshSpatialIamfPresentations();
     UpdateSpatialIamfInfo();
     // One spatial frame is emitted per decoded frame. Only replace the final
     // libiamf PCM when every frame rendered: a partial replacement would make

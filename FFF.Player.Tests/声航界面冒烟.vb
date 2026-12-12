@@ -54,6 +54,18 @@ Friend Module 声航界面冒烟
             Console.WriteLine($"FAIL 原生空间响度电平大小 {Marshal.SizeOf(Of 原生空间响度电平)()} != 52")
             失败 += 1
         End If
+        If Marshal.SizeOf(Of 原生空间元素响度)() <> 40 Then
+            Console.WriteLine($"FAIL 原生空间元素响度大小 {Marshal.SizeOf(Of 原生空间元素响度)()} != 40")
+            失败 += 1
+        End If
+        If Marshal.SizeOf(Of 原生Iamf呈现)() <> 32 Then
+            Console.WriteLine($"FAIL 原生Iamf呈现大小 {Marshal.SizeOf(Of 原生Iamf呈现)()} != 32")
+            失败 += 1
+        End If
+        If Marshal.SizeOf(Of 原生扬声器校准)() <> 36 Then
+            Console.WriteLine($"FAIL 原生扬声器校准大小 {Marshal.SizeOf(Of 原生扬声器校准)()} != 36")
+            失败 += 1
+        End If
         Dim 场景 As New 声航场景 With {.路由 = 声航路由.内核原生}
         场景.源列表.Add(New 声航源 With {
             .标识 = 1UI, .类型 = 声航源类型.对象, .声道数 = 1UI,
@@ -203,6 +215,18 @@ Friend Module 声航界面冒烟
             .峰值 = 0.5F, .Rms = 0.25F
         }
         Dim 假元素列表 As New List(Of 声航元素电平) From {假元素}
+        Dim 假元素响度 As New 声航元素响度 With {
+            .可用 = True, .有效 = True, .声道数 = 1UI, .块数 = 8UI,
+            .瞬时Lufs = -20.0F, .综合Lufs = -22.0F, .真峰值Dbtp = -1.0F
+        }
+        Dim 假呈现列表 As New List(Of 声航Iamf呈现) From {
+            New 声航Iamf呈现 With {.标识 = 10UI, .元素数 = 2UI, .当前 = True},
+            New 声航Iamf呈现 With {.标识 = 20UI, .元素数 = 1UI, .当前 = False}
+        }
+        Dim 假校准列表 As New List(Of 声航扬声器校准) From {
+            New 声航扬声器校准 With {.标识 = 1UI, .启用 = True, .微调Db = -3.0F, .延迟Ms = 2.0F, .低音送出 = True},
+            New 声航扬声器校准 With {.标识 = 2UI, .启用 = True, .微调Db = -4.0F, .延迟Ms = 2.2F, .低音送出 = True}
+        }
         Dim 假响度 As New 声航响度电平 With {
             .可用 = True, .有效 = True, .声道数 = 2UI, .块数 = 8UI,
             .瞬时Lufs = -20.0F, .短时Lufs = -21.0F, .综合Lufs = -22.0F,
@@ -218,6 +242,13 @@ Friend Module 声航界面冒烟
             .读取电平 = Function() 假电平.复制(),
             .重置电平 = Function() True,
             .读取元素电平 = Function() 假元素列表,
+            .读取元素响度 = Function(标识) If(标识 = 1UI, 假元素响度, Nothing),
+            .读取Iamf呈现 = Function() 假呈现列表,
+            .选择Iamf呈现 = Function(标识) True,
+            .读取扬声器校准 = Function() 假校准列表,
+            .写入扬声器校准 = Function(值) True,
+            .重置扬声器校准 = Function() True,
+            .扬声器测试 = Function(标识, 模式, 电平, 启用) True,
             .读取响度 = Function() 假响度,
             .重置响度 = Function() True,
             .设置元素静音 = Function(标识, 静音)
@@ -264,8 +295,9 @@ Friend Module 声航界面冒烟
                 Console.WriteLine($"FAIL 场景页：Mute 没有提交 id={监听标识} mute={监听静音}")
                 失败 += 1
             End If
-            If Not 监听窗口.元素电平标签.Text.Contains("dBFS") Then
-                Console.WriteLine($"FAIL 场景页：元素电平没有显示 dBFS：{监听窗口.元素电平标签.Text}")
+            If Not 监听窗口.元素电平标签.Text.Contains("dBFS") OrElse
+               Not 监听窗口.元素电平标签.Text.Contains("LUFS") Then
+                Console.WriteLine($"FAIL 场景页：元素电平/响度没有显示：{监听窗口.元素电平标签.Text}")
                 失败 += 1
             End If
             SetForegroundWindow(监听窗口.Handle)
@@ -303,6 +335,10 @@ Friend Module 声航界面冒烟
             End If
             If Not 渲染窗口.渲染页控件.主增益.Enabled Then
                 Console.WriteLine("FAIL 渲染页：主增益应可用")
+                失败 += 1
+            End If
+            If 渲染窗口.渲染页控件.扬声器选择.Items.Count <> 2 Then
+                Console.WriteLine($"FAIL 渲染页：扬声器校准应有 2 项，实际 {渲染窗口.渲染页控件.扬声器选择.Items.Count}")
                 失败 += 1
             End If
             If Not 渲染窗口.渲染页控件.声床策略.Enabled OrElse

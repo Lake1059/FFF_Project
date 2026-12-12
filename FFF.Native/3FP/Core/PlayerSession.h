@@ -145,6 +145,20 @@ public:
     /// BS.1770 programme loudness + true peak from the final monitor output.
     FFFResult GetSpatialLoudnessMeter(FFF3FPSpatialLoudnessMeter* meter) noexcept;
     FFFResult ResetSpatialLoudnessMeter() noexcept;
+    FFFResult GetSpatialElementLoudness(std::uint32_t elementId,
+        FFF3FPSpatialElementLoudness* loudness) noexcept;
+    FFFResult GetSpatialIamfPresentationCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialIamfPresentation(std::uint32_t index,
+        FFF3FPSpatialIamfPresentation* presentation) noexcept;
+    FFFResult SetSpatialIamfPresentation(std::uint32_t presentationId) noexcept;
+    FFFResult GetSpatialSpeakerCalibrationCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialSpeakerCalibration(std::uint32_t index,
+        FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+    FFFResult SetSpatialSpeakerCalibration(
+        const FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+    FFFResult ResetSpatialSpeakerCalibration() noexcept;
+    FFFResult SetSpatialTestSignal(std::uint32_t speaker, std::uint32_t mode,
+        float levelDb, bool enabled) noexcept;
     /// Read-only scene feed for the host's spatial UI. It never places or
     /// renders anything: IAMF answers from the kernel element cache, a licensed
     /// track answers from the module's own get_scene_info snapshot.
@@ -892,17 +906,32 @@ private:
     std::vector<FFFPlayer::Spatial::SpatialElementMeter> spatialElementMetersCache_;
     mutable std::mutex spatialLoudnessMutex_;
     FFFPlayer::Spatial::LoudnessSnapshot spatialLoudness_{};
+    mutable std::mutex spatialElementLoudnessMutex_;
+    std::vector<FFFPlayer::Spatial::SpatialElementLoudness> spatialElementLoudnessCache_;
     // IAMF presentation facts for the host. Guarded because the worker
     // recomputes it after configure/pump while the UI thread polls it.
     mutable std::mutex spatialIamfMutex_;
     FFF3FPSpatialIamfInfo spatialIamfInfo_{};
     float spatialIamfNormalizationTarget_ = 0.0f;
+    mutable std::mutex spatialIamfPresentationMutex_;
+    std::vector<FFF3FPSpatialIamfPresentation> spatialIamfPresentations_;
+    std::uint32_t spatialIamfDesiredPresentation_ = 0;
     // Host-tunable post-stage parameters. This is the desired state, not a
     // mirror of the bridge: EnsureSpatialAudioBridge applies it before the first
     // rendered frame, and SetSpatialRenderConfig applies it live when a bridge
     // already exists. Guarded because the host reads it from the UI thread.
     mutable std::mutex spatialRenderMutex_;
     FFFPlayer::Spatial::SpatialRenderConfig spatialRenderTuning_{};
+    mutable std::mutex spatialSpeakerCalibrationMutex_;
+    std::vector<FFFPlayer::Spatial::SpeakerCalibration> spatialSpeakerCalibration_;
+    struct SpatialTestSignalState {
+        std::uint32_t speaker = 0;
+        std::uint32_t mode = 1;
+        float levelDb = -20.0f;
+        bool enabled = false;
+    };
+    mutable std::mutex spatialTestSignalMutex_;
+    SpatialTestSignalState spatialTestSignal_{};
     bool spatialRenderHeadphone_ = false;
     bool spatialRenderEndpointReady_ = false;
     std::uint32_t spatialRenderSampleRate_ = 0;
@@ -935,6 +964,9 @@ private:
     /// Refreshes the IAMF presentation facts and the normalisation trim from
     /// the decoder's declared loudness. Worker thread only.
     void UpdateSpatialIamfInfo() noexcept;
+    /// Refreshes the presentation list and applies the user's pending choice.
+    /// Worker thread only, after the decoder has configured.
+    void RefreshSpatialIamfPresentations() noexcept;
     /// Clears the IAMF facts when the decoder goes away; keeps the user's
     /// normalisation target so it applies to the next IAMF track.
     void ClearSpatialIamfInfo() noexcept;

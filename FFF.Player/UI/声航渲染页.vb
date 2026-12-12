@@ -3,6 +3,12 @@ Imports System.IO
 Imports System.Text
 Imports System.Text.Json
 
+''' <summary>渲染页配置文件：渲染参数 + 逐扬声器校准。旧版只有渲染字段也能导入。</summary>
+Friend NotInheritable Class 声航配置文件
+    Public 渲染 As 声航渲染配置
+    Public 扬声器 As List(Of 声航扬声器校准)
+End Class
+
 ''' <summary>声航“渲染”页：监听输出、声床/HOA/对象策略、低音、限幅、HRTF 与真实电平。
 ''' 控件全部沿用设置页同款 LakeUI 控件；只呈现能力位允许的项。
 ''' 写入走 SetSpatialRenderConfig，回读与电平由窗口刷新计时器同步。</summary>
@@ -15,6 +21,12 @@ Friend NotInheritable Class 声航渲染页
     Friend Event 响度重置请求()
     ''' <summary>切换 IAMF 声明响度归一化目标；0 表示关闭。</summary>
     Friend Event Iamf归一化请求(目标Lkfs As Single)
+    ''' <summary>切换 IAMF Mix Presentation；标识来自流内声明。</summary>
+    Friend Event Iamf呈现请求(标识 As UInteger)
+    ''' <summary>逐扬声器校准；用户点“应用”后才提交。</summary>
+    Friend Event 扬声器校准请求(校准 As 声航扬声器校准)
+    Friend Event 扬声器校准重置请求()
+    Friend Event 扬声器测试请求(标识 As UInteger, 模式 As UInteger, 电平Db As Single, 启用 As Boolean)
 
     Private Const 边距 As Integer = 24
     Private Const 卡片间距 As Integer = 12
@@ -111,6 +123,24 @@ Friend NotInheritable Class 声航渲染页
     Private ReadOnly 削波标签 As New LakeUI.HtmlColorLabel()
     Friend ReadOnly 重置电平 As New LakeUI.ModernButton()
     Friend ReadOnly Iamf归一化 As New LakeUI.ModernComboBox()
+    Friend ReadOnly Iamf呈现 As New LakeUI.ModernComboBox()
+    Friend ReadOnly 扬声器选择 As New LakeUI.ModernComboBox()
+    Friend ReadOnly 扬声器启用 As New LakeUI.ModernCheckBox()
+    Friend ReadOnly 扬声器低音送出 As New LakeUI.ModernCheckBox()
+    Friend ReadOnly 扬声器微调 As New LakeUI.ExcellentTrackBar()
+    Friend ReadOnly 扬声器延迟 As New LakeUI.ExcellentTrackBar()
+    Friend ReadOnly 扬声器低音电平 As New LakeUI.ExcellentTrackBar()
+    Friend ReadOnly 应用扬声器 As New LakeUI.ModernButton()
+    Friend ReadOnly 重置扬声器 As New LakeUI.ModernButton()
+    Friend ReadOnly 测试模式 As New LakeUI.ModernComboBox()
+    Friend ReadOnly 测试电平 As New LakeUI.ExcellentTrackBar()
+    Friend ReadOnly 测试按钮 As New LakeUI.ModernButton()
+    Private 测试中 As Boolean
+    Private 测试标识 As UInteger
+    Private ReadOnly 扬声器状态 As New LakeUI.HtmlColorLabel()
+    Private ReadOnly 扬声器列表 As New List(Of 声航扬声器校准)()
+    Private 正在同步扬声器 As Boolean
+    Private ReadOnly Iamf呈现标识 As New List(Of UInteger)()
     Private ReadOnly Iamf状态标签 As New LakeUI.HtmlColorLabel()
     Private ReadOnly Iamf响度标签 As New LakeUI.HtmlColorLabel()
     Private ReadOnly Iamf峰值标签 As New LakeUI.HtmlColorLabel()
@@ -194,6 +224,7 @@ Friend NotInheritable Class 声航渲染页
 
         构建监听卡()
         构建低音卡()
+        构建扬声器卡()
         构建限幅卡()
         构建双耳卡()
         构建电平卡()
@@ -328,6 +359,186 @@ Friend NotInheritable Class 声航渲染页
         卡.项.Add(New 卡片项(Nothing, 重置电平, 项类型.按钮, 38, True))
     End Sub
 
+    Private Sub 构建扬声器卡()
+        Dim 卡 = 新建卡片("扬声器校准",
+            "按当前监听布局逐只扬声器调整微调、延迟与低音送出；关闭即静音该扬声器。校准在低音管理之前生效。", Nothing)
+        添加下拉(卡, "扬声器", 扬声器选择, New String() {"等待端点布局"})
+        扬声器状态.AutoSize = False
+        扬声器状态.BackColor = Color.Transparent
+        扬声器状态.Font = 说明字体
+        扬声器状态.ForeColor = Color.FromArgb(150, 160, 172)
+        扬声器状态.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft
+        扬声器状态.Text = "—"
+        卡.面板.Controls.Add(扬声器状态)
+        卡.项.Add(New 卡片项(Nothing, 扬声器状态, 项类型.文本, 26))
+        配置开关(扬声器启用, "启用该扬声器", AddressOf 扬声器开关变更)
+        卡.面板.Controls.Add(扬声器启用)
+        卡.项.Add(New 卡片项(Nothing, 扬声器启用, 项类型.开关, 36))
+        添加校准滑条(卡, "微调 (dB)", 扬声器微调, -24.0R, 12.0R, 0.5R, 1)
+        添加校准滑条(卡, "延迟 (ms)", 扬声器延迟, 0.0R, 500.0R, 1.0R, 0)
+        配置开关(扬声器低音送出, "低音送出到 LFE", AddressOf 扬声器开关变更)
+        卡.面板.Controls.Add(扬声器低音送出)
+        卡.项.Add(New 卡片项(Nothing, 扬声器低音送出, 项类型.开关, 36))
+        添加校准滑条(卡, "低音送出 (dB)", 扬声器低音电平, -24.0R, 12.0R, 0.5R, 1)
+
+        添加下拉(卡, "测试噪声", 测试模式, New String() {"白噪", "粉噪"})
+        测试模式.SelectedIndex = 0
+        添加校准滑条(卡, "测试电平 (dBFS)", 测试电平, -60.0R, -6.0R, 1.0R, 0)
+        测试电平.Value = -20.0R
+        样式工具按钮(测试按钮, "开始测试", 100)
+        卡.面板.Controls.Add(测试按钮)
+        卡.项.Add(New 卡片项(Nothing, 测试按钮, 项类型.按钮, 38))
+        AddHandler 测试按钮.Click, Sub()
+                                       If 扬声器选择.SelectedIndex < 0 OrElse
+                                          扬声器选择.SelectedIndex >= 扬声器列表.Count Then Return
+                                       Dim 源 = 扬声器列表(扬声器选择.SelectedIndex)
+                                       测试中 = Not 测试中
+                                       测试标识 = 源.标识
+                                       RaiseEvent 扬声器测试请求(源.标识,
+                                           CUInt(If(测试模式.SelectedIndex = 1, 2, 1)),
+                                           CSng(测试电平.Value), 测试中)
+                                       测试按钮.Text = If(测试中, "停止测试", "开始测试")
+                                   End Sub
+
+        样式工具按钮(应用扬声器, "应用", 80)
+        样式工具按钮(重置扬声器, "全部重置", 96)
+        卡.面板.Controls.Add(应用扬声器)
+        卡.面板.Controls.Add(重置扬声器)
+        卡.项.Add(New 卡片项(Nothing, 应用扬声器, 项类型.按钮, 38))
+        卡.项.Add(New 卡片项(Nothing, 重置扬声器, 项类型.按钮, 38))
+
+        AddHandler 扬声器选择.SelectedIndexChanged, Sub()
+                                                       If 正在同步扬声器 Then Return
+                                                       If 测试中 AndAlso 扬声器列表.Count > 0 Then
+                                                           RaiseEvent 扬声器测试请求(测试标识,
+                                                               CUInt(If(测试模式.SelectedIndex = 1, 2, 1)),
+                                                               CSng(测试电平.Value), False)
+                                                           测试中 = False
+                                                           测试按钮.Text = "开始测试"
+                                                       End If
+                                                       显示选中扬声器()
+                                                   End Sub
+        AddHandler 应用扬声器.Click, Sub()
+                                       If 扬声器选择.SelectedIndex < 0 OrElse
+                                          扬声器选择.SelectedIndex >= 扬声器列表.Count Then Return
+                                       Dim 源 = 扬声器列表(扬声器选择.SelectedIndex)
+                                       RaiseEvent 扬声器校准请求(New 声航扬声器校准 With {
+                                           .标识 = 源.标识,
+                                           .启用 = 扬声器启用.Checked,
+                                           .微调Db = CSng(扬声器微调.Value),
+                                           .延迟Ms = CSng(扬声器延迟.Value),
+                                           .低音送出 = 扬声器低音送出.Checked,
+                                           .低音送出Db = CSng(扬声器低音电平.Value)
+                                       })
+                                   End Sub
+        AddHandler 重置扬声器.Click, Sub() RaiseEvent 扬声器校准重置请求()
+    End Sub
+
+    Private Sub 添加校准滑条(卡 As 渲染卡, 名称 As String, 条 As LakeUI.ExcellentTrackBar,
+                             最小 As Double, 最大 As Double, 步长 As Double, 小数位 As Integer)
+        条.BackColor = Color.Transparent
+        条.Minimum = 最小
+        条.Maximum = 最大
+        条.SmallChange = 步长
+        条.LargeChange = 步长 * 4.0R
+        条.TrackColor = Color.FromArgb(120, 255, 255, 255)
+        条.TrackFillColor = Color.Transparent
+        条.TrackThickness = 6
+        条.TrackRadius = 3
+        条.ThumbColor = Color.OliveDrab
+        条.ThumbBorderWidth = 0
+        条.ThumbWidth = 38
+        条.ThumbHeight = 28
+        条.ThumbTextMode = LakeUI.ExcellentTrackBar.ThumbTextModeEnum.Value
+        条.ThumbTextDecimalPlaces = 小数位
+        条.ThumbTextColor = Color.White
+        条.Font = 控件字体
+        Dim 名称标签 = 新建行标签(名称)
+        卡.面板.Controls.Add(名称标签)
+        卡.面板.Controls.Add(条)
+        卡.项.Add(New 卡片项(名称标签, 条, 项类型.滑条, 滑条行高))
+    End Sub
+
+    Private Sub 扬声器开关变更(sender As Object, e As EventArgs)
+        ' 值在“应用”时统一读取，避免每次点击都产生一次跨线程写入。
+    End Sub
+
+    Private Sub 显示选中扬声器()
+        Dim 索引 = 扬声器选择.SelectedIndex
+        If 索引 < 0 OrElse 索引 >= 扬声器列表.Count Then Return
+        Dim 源 = 扬声器列表(索引)
+        正在同步扬声器 = True
+        Try
+            扬声器启用.Checked = 源.启用
+            扬声器微调.Value = 钳制(源.微调Db, 扬声器微调)
+            扬声器延迟.Value = 钳制(源.延迟Ms, 扬声器延迟)
+            扬声器低音送出.Checked = 源.低音送出
+            扬声器低音电平.Value = 钳制(源.低音送出Db, 扬声器低音电平)
+        Finally
+            正在同步扬声器 = False
+        End Try
+        扬声器状态.Text = $"扬声器 {源.标识} · {扬声器名称(源.标识)}"
+    End Sub
+
+    Friend Sub 同步扬声器校准(列表 As IReadOnlyList(Of 声航扬声器校准))
+        Dim 保留 = 扬声器选择.SelectedIndex
+        正在同步扬声器 = True
+        Try
+            扬声器列表.Clear()
+            扬声器选择.Items.Clear()
+            If 列表 IsNot Nothing Then
+                For Each 项 In 列表
+                    扬声器列表.Add(项)
+                    扬声器选择.Items.Add(扬声器名称(项.标识))
+                Next
+            End If
+            If 扬声器列表.Count = 0 Then
+                扬声器选择.Items.Add("等待端点布局")
+                扬声器选择.SelectedIndex = 0
+                扬声器选择.Enabled = False
+                应用扬声器.Enabled = False
+                重置扬声器.Enabled = False
+                扬声器状态.Text = "当前端点未报告可校准的扬声器布局"
+                Return
+            End If
+            扬声器选择.Enabled = True
+            应用扬声器.Enabled = True
+            重置扬声器.Enabled = True
+            扬声器选择.SelectedIndex = Math.Clamp(保留, 0, 扬声器列表.Count - 1)
+        Finally
+            正在同步扬声器 = False
+        End Try
+        显示选中扬声器()
+    End Sub
+
+    Private Shared Function 扬声器名称(标识 As UInteger) As String
+        Select Case 标识
+            Case 1UI : Return "前左"
+            Case 2UI : Return "前右"
+            Case 3UI : Return "中置"
+            Case 4UI : Return "LFE"
+            Case 5UI : Return "后左"
+            Case 6UI : Return "后右"
+            Case 7UI : Return "前左中"
+            Case 8UI : Return "前右中"
+            Case 9UI : Return "后中"
+            Case 10UI : Return "侧左"
+            Case 11UI : Return "侧右"
+            Case 12UI : Return "顶前左"
+            Case 13UI : Return "顶前中"
+            Case 14UI : Return "顶前右"
+            Case 15UI : Return "顶后左"
+            Case 16UI : Return "顶后中"
+            Case 17UI : Return "顶后右"
+            Case 18UI : Return "顶侧左"
+            Case 19UI : Return "顶侧右"
+            Case 20UI : Return "宽左"
+            Case 21UI : Return "宽右"
+            Case 22UI : Return "LFE2"
+            Case Else : Return $"扬声器 {标识}"
+        End Select
+    End Function
+
     Private Sub 构建Iamf卡()
         Dim 卡 = 新建卡片("IAMF 呈现与响度",
             "数值来自流的 Mix Presentation LoudnessInfo；未声明时留空，不拿 0 LUFS 冒充测量。", Nothing)
@@ -340,6 +551,13 @@ Friend NotInheritable Class 声航渲染页
             卡.面板.Controls.Add(标签)
             卡.项.Add(New 卡片项(Nothing, 标签, 项类型.文本, 26))
         Next
+        添加下拉(卡, "Mix Presentation", Iamf呈现, New String() {"未检测到多呈现"})
+        AddHandler Iamf呈现.SelectedIndexChanged, Sub()
+                                                       If 正在同步 Then Return
+                                                       Dim 索引 = Iamf呈现.SelectedIndex
+                                                       If 索引 < 0 OrElse 索引 >= Iamf呈现标识.Count Then Return
+                                                       RaiseEvent Iamf呈现请求(Iamf呈现标识(索引))
+                                                   End Sub
         添加下拉(卡, "归一化目标", Iamf归一化,
             New String() {"关闭（按流原响度）", "-23 LUFS（EBU R128）", "-24 LKFS（ATSC A/85）", "-16 LUFS（流媒体）"})
         AddHandler Iamf归一化.SelectedIndexChanged, Sub()
@@ -902,6 +1120,32 @@ Friend NotInheritable Class 声航渲染页
        End Try
    End Sub
 
+   ''' <summary>流声明的呈现列表；单呈现或未配置时禁用，不伪造选项。</summary>
+   Friend Sub 同步Iamf呈现(列表 As IReadOnlyList(Of 声航Iamf呈现))
+       Dim 原同步 = 正在同步
+       正在同步 = True
+       Try
+           Iamf呈现标识.Clear()
+           Iamf呈现.Items.Clear()
+           If 列表 Is Nothing OrElse 列表.Count = 0 Then
+               Iamf呈现.Items.Add("未检测到呈现")
+               Iamf呈现.SelectedIndex = 0
+               Iamf呈现.Enabled = False
+               Return
+           End If
+           Dim 当前索引 = 0
+           For Each 项 In 列表
+               Iamf呈现标识.Add(项.标识)
+               Iamf呈现.Items.Add($"呈现 {项.标识} · {项.元素数} 元素")
+               If 项.当前 Then 当前索引 = Iamf呈现标识.Count - 1
+           Next
+           Iamf呈现.SelectedIndex = 当前索引
+           Iamf呈现.Enabled = 列表.Count > 1
+       Finally
+           正在同步 = 原同步
+       End Try
+   End Sub
+
    Private Sub 清零电平()
        输入保持Db = -120.0F
        输出保持Db = -120.0F
@@ -1005,6 +1249,18 @@ Friend NotInheritable Class 声航渲染页
        综合响度.Enabled = 当前能力.响度
        范围响度.Enabled = 当前能力.响度
        重置响度.Enabled = 当前能力.响度
+       Dim 有扬声器 = 扬声器列表.Count > 0
+       扬声器选择.Enabled = 有扬声器
+       扬声器启用.Enabled = 有扬声器
+       扬声器微调.Enabled = 有扬声器
+       扬声器延迟.Enabled = 有扬声器
+       扬声器低音送出.Enabled = 有扬声器
+       扬声器低音电平.Enabled = 有扬声器
+       应用扬声器.Enabled = 有扬声器
+       重置扬声器.Enabled = 有扬声器
+       测试模式.Enabled = 有扬声器
+       测试电平.Enabled = 有扬声器
+       测试按钮.Enabled = 有扬声器
    End Sub
 
    Private Sub SetControlsEnabled(启用 As Boolean)
@@ -1034,6 +1290,17 @@ Friend NotInheritable Class 声航渲染页
        综合响度.Enabled = 启用
        范围响度.Enabled = 启用
        重置响度.Enabled = 启用
+       扬声器选择.Enabled = 启用 AndAlso 扬声器列表.Count > 0
+       扬声器启用.Enabled = 启用
+       扬声器微调.Enabled = 启用
+       扬声器延迟.Enabled = 启用
+       扬声器低音送出.Enabled = 启用
+       扬声器低音电平.Enabled = 启用
+       应用扬声器.Enabled = 启用
+       重置扬声器.Enabled = 启用
+       测试模式.Enabled = 启用
+       测试电平.Enabled = 启用
+       测试按钮.Enabled = 启用
    End Sub
    ''' <summary>卡片、行与文本都按当前宽度重新摆放；滚动由 ModernPanel 自己处理。</summary>
    Private Sub 重新布局()
@@ -1135,7 +1402,10 @@ Friend NotInheritable Class 声航渲染页
            If 对话框.ShowDialog(FindForm()) <> DialogResult.OK Then Return
            Try
                File.WriteAllText(对话框.FileName,
-                   JsonSerializer.Serialize(当前配置, JSON选项), Encoding.UTF8)
+                   JsonSerializer.Serialize(New 声航配置文件 With {
+                       .渲染 = 当前配置.复制(),
+                       .扬声器 = New List(Of 声航扬声器校准)(扬声器列表)
+                   }, JSON选项), Encoding.UTF8)
                状态标签.Text = $"已导出：{对话框.FileName}"
            Catch ex As Exception
                状态标签.Text = $"导出失败：{ex.Message}"
@@ -1154,14 +1424,28 @@ Friend NotInheritable Class 声航渲染页
                    状态标签.Text = "导入失败：配置文件超过 1 MB。"
                    Return
                End If
-               Dim 配置 = JsonSerializer.Deserialize(Of 声航渲染配置)(
-                   File.ReadAllText(对话框.FileName, Encoding.UTF8), JSON选项)
+               Dim 文本 = File.ReadAllText(对话框.FileName, Encoding.UTF8)
+               Dim 文件 = JsonSerializer.Deserialize(Of 声航配置文件)(文本, JSON选项)
+               Dim 配置 As 声航渲染配置 = Nothing
+               Dim 校准列表 As List(Of 声航扬声器校准) = Nothing
+               If 文件 IsNot Nothing AndAlso 文件.渲染 IsNot Nothing Then
+                   配置 = 文件.渲染
+                   校准列表 = 文件.扬声器
+               Else
+                   配置 = JsonSerializer.Deserialize(Of 声航渲染配置)(文本, JSON选项)
+               End If
                If 配置 Is Nothing Then
                    状态标签.Text = "导入失败：配置文件为空。"
                    Return
                End If
                同步(配置, 当前能力)
                应用配置(配置)
+               If 校准列表 IsNot Nothing Then
+                   同步扬声器校准(校准列表)
+                   For Each 项 In 校准列表
+                       RaiseEvent 扬声器校准请求(项)
+                   Next
+               End If
                状态标签.Text = $"已导入：{对话框.FileName}"
            Catch ex As Exception
                状态标签.Text = $"导入失败：{ex.Message}"

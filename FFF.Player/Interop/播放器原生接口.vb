@@ -793,6 +793,34 @@ Friend Module 播放器原生接口
         Public 保留 As UInteger
     End Structure
 
+    ''' <summary>逐元素 BS.1770 读数；valid 在该元素产生 400 ms 后置 1。</summary>
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生空间元素响度
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 标识 As UInteger
+        Public 声道数 As UInteger
+        Public 有效 As UInteger
+        Public 瞬时Lufs As Single
+        Public 综合Lufs As Single
+        Public 真峰值Dbtp As Single
+        Public 块数 As UInteger
+        Public 保留 As UInteger
+    End Structure
+
+    ''' <summary>IAMF Mix Presentation 列表项；active 标记当前解码。</summary>
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生Iamf呈现
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 标识 As UInteger
+        Public 元素数 As UInteger
+        Public 当前 As UInteger
+        Public 保留1 As UInteger
+        Public 保留2 As UInteger
+        Public 保留3 As UInteger
+    End Structure
+
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 取空间渲染配置原型(播放器 As IntPtr, 配置 As IntPtr) As 原生播放器结果
 
@@ -866,6 +894,74 @@ Friend Module 播放器原生接口
         解析可选导出(Of 重置空间响度电平原型)("FFF3FP_ResetSpatialLoudnessMeter")
 
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间元素响度原型(播放器 As IntPtr, 标识 As UInteger, 响度 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间元素响度函数 As 取空间元素响度原型 =
+        解析可选导出(Of 取空间元素响度原型)("FFF3FP_GetSpatialElementLoudness")
+
+    <StructLayout(LayoutKind.Sequential)>
+    Friend Structure 原生扬声器校准
+        Public 大小 As UInteger
+        Public 版本 As UInteger
+        Public 扬声器 As UInteger
+        Public 启用 As UInteger
+        Public 微调Db As Single
+        Public 延迟Ms As Single
+        Public 低音送出 As UInteger
+        Public 低音送出Db As Single
+        Public 保留 As UInteger
+    End Structure
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取扬声器校准数量原型(播放器 As IntPtr, ByRef 数量 As UInteger) As 原生播放器结果
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间Iamf呈现数量原型(播放器 As IntPtr, ByRef 数量 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 取空间Iamf呈现数量函数 As 取空间Iamf呈现数量原型 =
+        解析可选导出(Of 取空间Iamf呈现数量原型)("FFF3FP_GetSpatialIamfPresentationCount")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间Iamf呈现原型(播放器 As IntPtr, 索引 As UInteger, 呈现 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间Iamf呈现函数 As 取空间Iamf呈现原型 =
+        解析可选导出(Of 取空间Iamf呈现原型)("FFF3FP_GetSpatialIamfPresentation")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设空间Iamf呈现原型(播放器 As IntPtr, 标识 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 设空间Iamf呈现函数 As 设空间Iamf呈现原型 =
+        解析可选导出(Of 设空间Iamf呈现原型)("FFF3FP_SetSpatialIamfPresentation")
+
+    Private ReadOnly 取扬声器校准数量函数 As 取扬声器校准数量原型 =
+        解析可选导出(Of 取扬声器校准数量原型)("FFF3FP_GetSpatialSpeakerCalibrationCount")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取扬声器校准原型(播放器 As IntPtr, 索引 As UInteger, 校准 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取扬声器校准函数 As 取扬声器校准原型 =
+        解析可选导出(Of 取扬声器校准原型)("FFF3FP_GetSpatialSpeakerCalibration")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设扬声器校准原型(播放器 As IntPtr, 校准 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 设扬声器校准函数 As 设扬声器校准原型 =
+        解析可选导出(Of 设扬声器校准原型)("FFF3FP_SetSpatialSpeakerCalibration")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 重置扬声器校准原型(播放器 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 重置扬声器校准函数 As 重置扬声器校准原型 =
+        解析可选导出(Of 重置扬声器校准原型)("FFF3FP_ResetSpatialSpeakerCalibration")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设扬声器测试原型(播放器 As IntPtr, 扬声器 As UInteger,
+        模式 As UInteger, 电平Db As Single, <MarshalAs(UnmanagedType.I1)> 启用 As Boolean) As 原生播放器结果
+
+    Private ReadOnly 设扬声器测试函数 As 设扬声器测试原型 =
+        解析可选导出(Of 设扬声器测试原型)("FFF3FP_SetSpatialTestSignal")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 取空间Iamf信息原型(播放器 As IntPtr, 信息 As IntPtr) As 原生播放器结果
 
     Private ReadOnly 取空间Iamf信息函数 As 取空间Iamf信息原型 =
@@ -906,6 +1002,27 @@ Friend Module 播放器原生接口
     Friend ReadOnly Property 支持空间响度电平 As Boolean
         Get
             Return 取空间响度电平函数 IsNot Nothing AndAlso 重置空间响度电平函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend ReadOnly Property 支持空间元素响度 As Boolean
+        Get
+            Return 取空间元素响度函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend ReadOnly Property 支持空间Iamf呈现 As Boolean
+        Get
+            Return 取空间Iamf呈现数量函数 IsNot Nothing AndAlso 取空间Iamf呈现函数 IsNot Nothing AndAlso
+                设空间Iamf呈现函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend ReadOnly Property 支持扬声器校准 As Boolean
+        Get
+            Return 取扬声器校准数量函数 IsNot Nothing AndAlso 取扬声器校准函数 IsNot Nothing AndAlso
+                设扬声器校准函数 IsNot Nothing AndAlso 重置扬声器校准函数 IsNot Nothing AndAlso
+                设扬声器测试函数 IsNot Nothing
         End Get
     End Property
 
@@ -991,6 +1108,61 @@ Friend Module 播放器原生接口
         Dim 函数 = 重置空间响度电平函数
         If 函数 Is Nothing Then Return 原生播放器结果.不支持
         Return 函数(播放器)
+    End Function
+
+    Friend Function 读取空间元素响度(播放器 As IntPtr, 标识 As UInteger, 响度 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间元素响度函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 标识, 响度)
+    End Function
+
+    Friend Function 读取空间Iamf呈现数量(播放器 As IntPtr, ByRef 数量 As UInteger) As 原生播放器结果
+        Dim 函数 = 取空间Iamf呈现数量函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 数量)
+    End Function
+
+    Friend Function 读取空间Iamf呈现(播放器 As IntPtr, 索引 As UInteger, 呈现 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间Iamf呈现函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 索引, 呈现)
+    End Function
+
+    Friend Function 选择空间Iamf呈现(播放器 As IntPtr, 标识 As UInteger) As 原生播放器结果
+        Dim 函数 = 设空间Iamf呈现函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 标识)
+    End Function
+
+    Friend Function 读取扬声器校准数量(播放器 As IntPtr, ByRef 数量 As UInteger) As 原生播放器结果
+        Dim 函数 = 取扬声器校准数量函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 数量)
+    End Function
+
+    Friend Function 读取扬声器校准(播放器 As IntPtr, 索引 As UInteger, 校准 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取扬声器校准函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 索引, 校准)
+    End Function
+
+    Friend Function 写入扬声器校准(播放器 As IntPtr, 校准 As IntPtr) As 原生播放器结果
+        Dim 函数 = 设扬声器校准函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 校准)
+    End Function
+
+    Friend Function 重置扬声器校准(播放器 As IntPtr) As 原生播放器结果
+        Dim 函数 = 重置扬声器校准函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器)
+    End Function
+
+    Friend Function 设置扬声器测试(播放器 As IntPtr, 扬声器 As UInteger,
+        模式 As UInteger, 电平Db As Single, 启用 As Boolean) As 原生播放器结果
+        Dim 函数 = 设扬声器测试函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(播放器, 扬声器, 模式, 电平Db, 启用)
     End Function
 
     ''' <summary>按路径探测字幕流，返回顶层 JSON；无探测能力或调用失败返回 Nothing。</summary>

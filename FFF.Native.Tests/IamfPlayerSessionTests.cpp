@@ -153,6 +153,36 @@ int main(int argc, char** argv) {
         static_cast<double>(elementMeter.peak), static_cast<double>(elementMeter.rms),
         elementMeter.mute, elementMeter.solo);
 
+    std::uint32_t presentationCount = 0;
+    const auto presentationCountResult =
+        FFF3FP_GetSpatialIamfPresentationCount(player, &presentationCount);
+    FFF3FPSpatialIamfPresentation presentation{};
+    presentation.size = sizeof(presentation);
+    const auto presentationResult = presentationCount > 0
+        ? FFF3FP_GetSpatialIamfPresentation(player, 0, &presentation) : FFFResult::NotFound;
+    std::printf("presentation count=%u countResult=%d info=%d id=%u elements=%u active=%u\n",
+        presentationCount, static_cast<int>(presentationCountResult),
+        static_cast<int>(presentationResult), presentation.id, presentation.elementCount,
+        presentation.active);
+    FFFResult selectResult = FFFResult::InvalidState;
+    if (presentationResult == FFFResult::Success) {
+        selectResult = FFF3FP_SetSpatialIamfPresentation(player, presentation.id);
+        Sleep(150);
+    }
+    std::printf("presentation-select id=%u result=%d\n", presentation.id,
+        static_cast<int>(selectResult));
+
+    FFF3FPSpatialElementLoudness elementLoudness{};
+    elementLoudness.size = sizeof(elementLoudness);
+    const auto elementLoudnessResult = elementMeterCount > 0
+        ? FFF3FP_GetSpatialElementLoudness(player, elementMeter.id, &elementLoudness)
+        : FFFResult::NotFound;
+    std::printf("element-loudness result=%d id=%u valid=%u blocks=%u momentary=%.1f integrated=%.1f tp=%.1f\n",
+        static_cast<int>(elementLoudnessResult), elementLoudness.id, elementLoudness.valid,
+        elementLoudness.blockCount, static_cast<double>(elementLoudness.momentaryLufs),
+        static_cast<double>(elementLoudness.integratedLufs),
+        static_cast<double>(elementLoudness.truePeakDbtp));
+
     FFF3FPSpatialLoudnessMeter loudnessMeter{};
     loudnessMeter.size = sizeof(loudnessMeter);
     const auto loudnessResult = FFF3FP_GetSpatialLoudnessMeter(player, &loudnessMeter);
@@ -179,6 +209,12 @@ int main(int argc, char** argv) {
         loudnessMeter.channelCount > 0 && resetLoudness == FFFResult::Success &&
         resetRead == FFFResult::Success && resetReadback.valid == 0 &&
         resetReadback.integratedLufs <= -119.0f;
+    const bool presentationOk = presentationCountResult == FFFResult::Success &&
+        presentationCount > 0 && presentationResult == FFFResult::Success &&
+        presentation.id > 0 && selectResult == FFFResult::Success;
+    const bool elementLoudnessOk = elementLoudnessResult == FFFResult::Success &&
+        elementLoudness.id == elementMeter.id && elementLoudness.channels > 0 &&
+        elementLoudness.valid != 0 && elementLoudness.blockCount > 0;
 
     FFF3FP_Stop(player);
     FFF3FP_Close(player);
@@ -188,11 +224,13 @@ int main(int argc, char** argv) {
     const bool sceneOk = scene.sourceCount > 0;
     const bool meterOk = meter.channelCount > 0 && meter.outputPeak > 0.0f;
     const bool iamfOk = snapshot.iamfActive != 0 && snapshot.iamfContentChannels > 2;
-    if (!sceneOk || !meterOk || !iamfOk || !loudnessOk || !elementMeterOk || !loudnessMeterOk) {
+    if (!sceneOk || !meterOk || !iamfOk || !loudnessOk || !elementMeterOk ||
+        !loudnessMeterOk || !presentationOk || !elementLoudnessOk) {
         std::fprintf(stderr,
-            "[iamf-session] FAIL: scene=%d meter=%d iamf=%d loudness=%d elementMeter=%d loudnessMeter=%d (content=%u, firstCh=%u, peak=%.6f)\n",
+            "[iamf-session] FAIL: scene=%d meter=%d iamf=%d loudness=%d elementMeter=%d loudnessMeter=%d presentation=%d elementLoudness=%d (content=%u, firstCh=%u, peak=%.6f)\n",
             sceneOk ? 1 : 0, meterOk ? 1 : 0, iamfOk ? 1 : 0,
             loudnessOk ? 1 : 0, elementMeterOk ? 1 : 0, loudnessMeterOk ? 1 : 0,
+            presentationOk ? 1 : 0, elementLoudnessOk ? 1 : 0,
             snapshot.iamfContentChannels,
             scene.sourceCount > 0 ? scene.sources[0].channelCount : 0u,
             static_cast<double>(meter.outputPeak));

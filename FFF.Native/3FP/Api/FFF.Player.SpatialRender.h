@@ -31,6 +31,36 @@
 #define FFF3FP_SPATIAL_RENDER_API_VERSION 2u
 #define FFF3FP_SPATIAL_RENDER_MAX_CHANNELS 24u
 #define FFF3FP_SPATIAL_MAX_ELEMENT_METERS 64u
+#define FFF3FP_SPATIAL_MAX_IAMF_PRESENTATIONS 32u
+#define FFF3FP_SPATIAL_MAX_SPEAKERS 24u
+
+// Speaker identity for monitor calibration. Values are ABI constants; they
+// mirror the engine's SpeakerId order and must not be renumbered.
+enum FFF3FPSpatialSpeakerId : std::uint32_t {
+    FFF3FP_SPEAKER_UNKNOWN = 0,
+    FFF3FP_SPEAKER_FRONT_LEFT = 1,
+    FFF3FP_SPEAKER_FRONT_RIGHT = 2,
+    FFF3FP_SPEAKER_FRONT_CENTER = 3,
+    FFF3FP_SPEAKER_LFE = 4,
+    FFF3FP_SPEAKER_BACK_LEFT = 5,
+    FFF3FP_SPEAKER_BACK_RIGHT = 6,
+    FFF3FP_SPEAKER_FRONT_LEFT_OF_CENTER = 7,
+    FFF3FP_SPEAKER_FRONT_RIGHT_OF_CENTER = 8,
+    FFF3FP_SPEAKER_BACK_CENTER = 9,
+    FFF3FP_SPEAKER_SIDE_LEFT = 10,
+    FFF3FP_SPEAKER_SIDE_RIGHT = 11,
+    FFF3FP_SPEAKER_TOP_FRONT_LEFT = 12,
+    FFF3FP_SPEAKER_TOP_FRONT_CENTER = 13,
+    FFF3FP_SPEAKER_TOP_FRONT_RIGHT = 14,
+    FFF3FP_SPEAKER_TOP_BACK_LEFT = 15,
+    FFF3FP_SPEAKER_TOP_BACK_CENTER = 16,
+    FFF3FP_SPEAKER_TOP_BACK_RIGHT = 17,
+    FFF3FP_SPEAKER_TOP_SIDE_LEFT = 18,
+    FFF3FP_SPEAKER_TOP_SIDE_RIGHT = 19,
+    FFF3FP_SPEAKER_WIDE_LEFT = 20,
+    FFF3FP_SPEAKER_WIDE_RIGHT = 21,
+    FFF3FP_SPEAKER_LFE2 = 22,
+};
 
 struct FFF3FPSpatialRenderConfig {
     std::uint32_t size;
@@ -103,9 +133,26 @@ struct FFF3FPSpatialRenderMeter {
     float channelPeak[FFF3FP_SPATIAL_RENDER_MAX_CHANNELS];
 };
 
+// One speaker's monitor calibration. `speaker` is a FFF3FPSpatialSpeakerId.
+// Disabled mutes the feed; delay is milliseconds; bassSend controls whether
+// that speaker contributes low frequencies to the LFE bus.
+struct FFF3FPSpatialSpeakerCalibration {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t speaker;
+    std::uint32_t enabled;
+    float trimDb;
+    float delayMs;
+    std::uint32_t bassSend;
+    float bassSendDb;
+    std::uint32_t reserved;
+};
+
+static_assert(sizeof(FFF3FPSpatialSpeakerCalibration) == 36,
+    "spatial speaker calibration ABI size changed");
+
 static_assert(sizeof(FFF3FPSpatialRenderConfig) == 80,
-    "spatial render config ABI size changed");
-static_assert(sizeof(FFF3FPSpatialRenderCapabilities) == 80,
+    "spatial render config ABI size changed");static_assert(sizeof(FFF3FPSpatialRenderCapabilities) == 80,
     "spatial render capabilities ABI size changed");
 static_assert(sizeof(FFF3FPSpatialRenderMeter) == 132,
     "spatial render meter ABI size changed");
@@ -149,3 +196,35 @@ static_assert(sizeof(FFF3FPSpatialElementMeter) == 44,
     "spatial element meter ABI size changed");
 static_assert(sizeof(FFF3FPSpatialLoudnessMeter) == 52,
     "spatial loudness meter ABI size changed");
+
+// Per-element BS.1770 measurement. Each element has its own K-weighting and
+// gating state; `valid` becomes 1 after that element has produced four 100 ms
+// blocks. A muted element still measures, exactly like its peak/RMS meter.
+struct FFF3FPSpatialElementLoudness {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t id;
+    std::uint32_t channels;
+    std::uint32_t valid;
+    float momentaryLufs;
+    float integratedLufs;
+    float truePeakDbtp;
+    std::uint32_t blockCount;
+    std::uint32_t reserved;
+};
+
+// One mix presentation advertised by an IAMF stream. Selection is by id;
+// `active` marks the one currently decoded.
+struct FFF3FPSpatialIamfPresentation {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t id;
+    std::uint32_t elementCount;
+    std::uint32_t active;
+    std::uint32_t reserved[3];
+};
+
+static_assert(sizeof(FFF3FPSpatialElementLoudness) == 40,
+    "spatial element loudness ABI size changed");
+static_assert(sizeof(FFF3FPSpatialIamfPresentation) == 32,
+    "spatial IAMF presentation ABI size changed");

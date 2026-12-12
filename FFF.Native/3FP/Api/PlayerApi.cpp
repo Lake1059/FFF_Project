@@ -586,6 +586,33 @@ FFFResult FFF3FP_SetSpatialRenderConfig(const FFF3FPHandle player,
     return player ? static_cast<PlayerSession*>(player)->SetSpatialRenderConfig(config)
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetSpatialSpeakerCalibrationCount(const FFF3FPHandle player,
+    std::uint32_t* const count) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialSpeakerCalibrationCount(count)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialSpeakerCalibration(const FFF3FPHandle player,
+    const std::uint32_t index, FFF3FPSpatialSpeakerCalibration* const calibration) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialSpeakerCalibration(
+                        index, calibration)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialSpeakerCalibration(const FFF3FPHandle player,
+    const FFF3FPSpatialSpeakerCalibration* const calibration) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialSpeakerCalibration(calibration)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_ResetSpatialSpeakerCalibration(const FFF3FPHandle player) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->ResetSpatialSpeakerCalibration()
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialTestSignal(const FFF3FPHandle player,
+    const std::uint32_t speaker, const std::uint32_t mode, const float levelDb,
+    const bool enabled) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialTestSignal(
+                        speaker, mode, levelDb, enabled)
+                  : FFFResult::InvalidArgument;
+}
 FFFResult FFF3FP_GetSpatialRenderCapabilities(const FFF3FPHandle player,
     FFF3FPSpatialRenderCapabilities* const capabilities) noexcept {
     return player ? static_cast<PlayerSession*>(player)->GetSpatialRenderCapabilities(capabilities)
@@ -631,6 +658,29 @@ FFFResult FFF3FP_GetSpatialLoudnessMeter(const FFF3FPHandle player,
 }
 FFFResult FFF3FP_ResetSpatialLoudnessMeter(const FFF3FPHandle player) noexcept {
     return player ? static_cast<PlayerSession*>(player)->ResetSpatialLoudnessMeter()
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialElementLoudness(const FFF3FPHandle player,
+    const std::uint32_t elementId, FFF3FPSpatialElementLoudness* const loudness) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialElementLoudness(
+                        elementId, loudness)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialIamfPresentationCount(const FFF3FPHandle player,
+    std::uint32_t* const count) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialIamfPresentationCount(count)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetSpatialIamfPresentation(const FFF3FPHandle player,
+    const std::uint32_t index, FFF3FPSpatialIamfPresentation* const presentation) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetSpatialIamfPresentation(
+                        index, presentation)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetSpatialIamfPresentation(const FFF3FPHandle player,
+    const std::uint32_t presentationId) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetSpatialIamfPresentation(
+                        presentationId)
                   : FFFResult::InvalidArgument;
 }
 // Neutral frame side-data ring. Additive like the entry points above, so

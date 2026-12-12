@@ -28,6 +28,16 @@ struct IamfElementInfo {
     float gainDb = 0.0f;
 };
 
+// One mix presentation advertised by the IAMF stream. `elementCount` is the
+// number of audio-element entries in that presentation; selection is by a
+// 64-bit identifier in the bitstream but the decoder tooling and the fixtures
+// in this repo keep it in the low 32 bits.
+struct IamfPresentationInfo {
+    std::uint32_t id = 0;
+    std::uint32_t elementCount = 0;
+    bool active = false;
+};
+
 // Loudness the IAMF bitstream declares for a sub-mix of the active mix
 // presentation. These are metadata figures (LoudnessInfo), not measurements:
 // `declared` is false when the stream carries no entry, and callers must show
@@ -155,6 +165,18 @@ public:
     /// Captured once at configure time, so it is valid for the whole track.
     const IamfLoudness& Loudness() const noexcept { return loudness_; }
 
+    /// Mix presentations advertised by the stream. Empty until the decoder has
+    /// consumed the descriptor OBUs.
+    std::uint32_t PresentationCount() const noexcept {
+        return static_cast<std::uint32_t>(presentations_.size());
+    }
+    bool GetPresentationInfo(std::uint32_t index, IamfPresentationInfo& out) const noexcept;
+    std::uint32_t ActivePresentationId() const noexcept { return activePresentationId_; }
+    /// Selects a mix presentation. If the decoder is not configured yet the id is
+    /// remembered and applied as soon as the descriptor arrives. Returns false
+    /// when the id is not advertised by the stream or libiamf rejects it.
+    bool SetPresentation(std::uint32_t id) noexcept;
+
     /// Optional per-element spatial sink. When set, every decoded frame also
     /// produces a SpatialFrame carrying the reconstructed IAMF audio elements
     /// (bed / HOA / object) before libiamf's renderer and mixer. The PCM
@@ -181,6 +203,13 @@ private:
     /// Copies element ids/types/channels and the gain range from libiamf's
     /// IAMF_StreamInfo. Kept as a void* so this header needs no libiamf types.
     void CaptureElementInfo(const void* streamInfo) noexcept;
+    /// Copies the presentation list and selects the stream default when no
+    /// pending selection exists. Must run after libiamf has configured.
+    void CapturePresentations(const void* streamInfo) noexcept;
+    /// Applies pendingPresentationId_ once the decoder is configured and
+    /// refreshes the element gain ranges / loudness for that presentation.
+    bool ApplyPendingPresentation(std::string& error) noexcept;
+    bool ApplyPresentation(std::uint32_t id) noexcept;
     /// Copies the declared loudness metadata of sub-mix 0 from the active
     /// presentation. Must run after libiamf has configured the presentation.
     void CaptureLoudness() noexcept;
@@ -222,6 +251,9 @@ private:
     int soundSystem_ = -1;
     bool configured_ = false;
     std::vector<IamfElementInfo> elements_;
+    std::vector<IamfPresentationInfo> presentations_;
+    std::uint32_t activePresentationId_ = 0;
+    std::uint32_t pendingPresentationId_ = 0;
     IamfLoudness loudness_;
     AVFrame* frame_ = nullptr;
 

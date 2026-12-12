@@ -319,6 +319,111 @@ void TestElementMonitor() {
     Check(mutedMeterMoves, "muted element still reports pre-mute activity");
 }
 
+void TestElementLoudness() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error), "configure element loudness");
+
+    constexpr int frames = 48000;
+    std::vector<float> loud(static_cast<std::size_t>(frames));
+    std::vector<float> quiet(static_cast<std::size_t>(frames));
+    for (int index = 0; index < frames; ++index) {
+        const auto phase = 2.0f * 3.14159265358979323846f * 1000.0f *
+            static_cast<float>(index) / 48000.0f;
+        loud[static_cast<std::size_t>(index)] = 0.1f * std::sin(phase);
+        quiet[static_cast<std::size_t>(index)] = 0.01f * std::sin(phase);
+    }
+    const float* loudPlanes[1] = {loud.data()};
+    const float* quietPlanes[1] = {quiet.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = frames;
+    SpatialElement a;
+    a.id = 201;
+    a.type = ElementType::Object;
+    a.channels = 1;
+    a.frames = frames;
+    a.planar = loudPlanes;
+    a.position = {0.0f, 0.0f, 1.0f};
+    SpatialElement b = a;
+    b.id = 202;
+    b.planar = quietPlanes;
+    frame.elements.push_back(a);
+    frame.elements.push_back(b);
+
+    SpatialRenderBuffer output;
+    Check(engine.Process(frame, output, error), "process element loudness frame");
+    const auto table = engine.ElementLoudness();
+    Check(table.size() == 2, "element loudness table has both objects");
+    const SpatialElementLoudness* loudResult = nullptr;
+    const SpatialElementLoudness* quietResult = nullptr;
+    for (const auto& item : table) {
+        if (item.id == 201) loudResult = &item;
+        if (item.id == 202) quietResult = &item;
+    }
+    Check(loudResult != nullptr && quietResult != nullptr, "element loudness ids survive");
+    if (loudResult != nullptr && quietResult != nullptr) {
+        Check(loudResult->valid && quietResult->valid, "both element loudness meters become valid");
+        Check(loudResult->momentaryLufs > quietResult->momentaryLufs + 18.0f,
+            "element loudness tracks each element independently");
+        Check(loudResult->truePeakDbtp > quietResult->truePeakDbtp + 18.0f,
+            "element true peak tracks each element independently");
+    }
+}
+
+void TestSpeakerCalibration() {
+    SpatialEngine engine;
+    std::string error;
+    auto config = Config(LayoutId::Layout5_1, 6);
+    config.bedPolicy = BedPolicy::Direct;
+    Check(engine.Configure(config, error), "configure speaker calibration");
+
+    BedFixture fixture(LayoutId::Layout5_1, std::vector<float>(6, 0.25f), 96);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process uncalibrated speaker");
+    const auto baseline = output.Plane(0)[0];
+
+    SpeakerCalibration frontLeft;
+    frontLeft.id = SpeakerId::FrontLeft;
+    frontLeft.enabled = false;
+    engine.SetSpeakerCalibration(frontLeft);
+    Check(engine.Process(fixture.frame, output, error), "process disabled speaker");
+    Check(Near(output.Plane(0)[0], 0.0f), "disabled speaker is muted");
+    Check(Near(output.Plane(1)[0], baseline), "disabling one speaker leaves the others");
+
+    frontLeft.enabled = true;
+    frontLeft.trimDb = -6.0f;
+    engine.SetSpeakerCalibration(frontLeft);
+    Check(engine.Process(fixture.frame, output, error), "process trimmed speaker");
+    Check(Near(output.Plane(0)[0], baseline * 0.501187f, 1.0e-3f),
+        "speaker trim is applied at the output bus");
+
+    engine.ClearSpeakerCalibration();
+    std::vector<std::vector<float>> impulse(6, std::vector<float>(96, 0.0f));
+    impulse[0][0] = 1.0f;
+    BedFixture delayed(LayoutId::Layout5_1, impulse, 96);
+    frontLeft.enabled = true;
+    frontLeft.trimDb = 0.0f;
+    frontLeft.delayMs = 1.0f;
+    engine.SetSpeakerCalibration(frontLeft);
+    Check(engine.Process(delayed.frame, output, error), "process delayed speaker");
+    Check(Near(output.Plane(0)[0], 0.0f), "delay holds the first sample");
+    Check(Near(output.Plane(0)[48], 1.0f, 1.0e-3f), "1 ms delay lands on sample 48");
+
+    engine.ClearSpeakerCalibration();
+    engine.SetTestSignal(SpeakerId::FrontLeft, 1, -20.0f, true);
+    Check(engine.Process(delayed.frame, output, error), "process white test noise");
+    bool noiseSeen = false;
+    for (std::uint32_t frame = 0; frame < 96; ++frame) {
+        if (std::fabs(output.Plane(0)[frame]) > 0.001f) noiseSeen = true;
+        Check(Near(output.Plane(1)[frame], 0.0f), "test noise stays on the selected speaker");
+    }
+    Check(noiseSeen, "white test noise reaches the selected speaker");
+    engine.SetTestSignal(SpeakerId::FrontLeft, 1, -20.0f, false);
+    Check(engine.Process(delayed.frame, output, error), "process after test noise");
+    Check(Near(output.Plane(0)[0], 1.0f, 1.0e-3f), "programme returns after test noise");
+}
+
 void TestLoudnessMeter() {
     SpatialEngine engine;
     std::string error;
@@ -540,6 +645,8 @@ int main() {
     TestBinauralHeadphone();
     TestElementGain();
     TestElementMonitor();
+    TestElementLoudness();
+    TestSpeakerCalibration();
     TestLoudnessMeter();
     TestTruePeakMeter();
     TestBassManagement();

@@ -29,6 +29,7 @@ Friend NotInheritable Class Form声航
     Private 当前元素 As 声航源
     Private 当前元素电平 As 声航元素电平
     Private 当前元素电平列表 As IReadOnlyList(Of 声航元素电平)
+    Private 当前元素响度 As 声航元素响度
 
     Friend Sub New(读取场景值 As Func(Of 声航场景),
                    应用增益值 As Action(Of UInteger, Single))
@@ -60,6 +61,10 @@ Friend NotInheritable Class Form声航
         AddHandler 渲染页控件.电平重置请求, AddressOf 重置渲染电平
         AddHandler 渲染页控件.响度重置请求, AddressOf 重置渲染响度
         AddHandler 渲染页控件.Iamf归一化请求, AddressOf 提交Iamf归一化
+        AddHandler 渲染页控件.Iamf呈现请求, AddressOf 提交Iamf呈现
+        AddHandler 渲染页控件.扬声器校准请求, AddressOf 提交扬声器校准
+        AddHandler 渲染页控件.扬声器校准重置请求, AddressOf 重置扬声器校准
+        AddHandler 渲染页控件.扬声器测试请求, AddressOf 提交扬声器测试
         刷新计时器.Interval = 300
         AddHandler 刷新计时器.Tick, Sub() 刷新场景()
         AddHandler Shown, Sub()
@@ -115,7 +120,7 @@ Friend NotInheritable Class Form声航
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 34.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 42.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 22.0F))
+        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 44.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
         侧栏.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
         场景容器.Controls.Add(侧栏)
@@ -295,6 +300,12 @@ Friend NotInheritable Class Form声航
         Dim Iamf As 声航Iamf信息 = Nothing
         If 渲染.读取Iamf IsNot Nothing Then Iamf = 渲染.读取Iamf()
         渲染页控件.同步Iamf(Iamf)
+        Dim 呈现列表 As IReadOnlyList(Of 声航Iamf呈现) = Nothing
+        If 渲染.读取Iamf呈现 IsNot Nothing Then 呈现列表 = 渲染.读取Iamf呈现()
+        渲染页控件.同步Iamf呈现(呈现列表)
+        Dim 校准列表 As IReadOnlyList(Of 声航扬声器校准) = Nothing
+        If 渲染.读取扬声器校准 IsNot Nothing Then 校准列表 = 渲染.读取扬声器校准()
+        渲染页控件.同步扬声器校准(校准列表)
         Dim 响度 As 声航响度电平 = Nothing
         If 渲染.读取响度 IsNot Nothing Then 响度 = 渲染.读取响度()
         渲染页控件.同步响度(响度)
@@ -304,6 +315,43 @@ Friend NotInheritable Class Form声航
         If 渲染 Is Nothing OrElse 渲染.设置Iamf归一化 Is Nothing Then Return
         If Not 渲染.设置Iamf归一化(目标Lkfs) Then
             状态标签.Text = "IAMF 归一化写入失败：当前会话拒绝或内核不支持。"
+        End If
+    End Sub
+
+    Private Sub 提交Iamf呈现(标识 As UInteger)
+        If 渲染 Is Nothing OrElse 渲染.选择Iamf呈现 Is Nothing Then Return
+        If Not 渲染.选择Iamf呈现(标识) Then
+            状态标签.Text = "IAMF 呈现切换失败：当前流未声明该呈现或会话拒绝。"
+        Else
+            状态标签.Text = $"IAMF 呈现切换到 {标识}，等待下一帧配置。"
+        End If
+    End Sub
+
+    Private Sub 提交扬声器校准(校准 As 声航扬声器校准)
+        If 渲染 Is Nothing OrElse 渲染.写入扬声器校准 Is Nothing Then Return
+        If 渲染.写入扬声器校准(校准) Then
+            状态标签.Text = $"扬声器 {校准.标识} 校准已提交。"
+        Else
+            状态标签.Text = "扬声器校准未被内核接受。"
+        End If
+    End Sub
+
+    Private Sub 重置扬声器校准()
+        If 渲染 Is Nothing OrElse 渲染.重置扬声器校准 Is Nothing Then Return
+        If 渲染.重置扬声器校准() Then
+            状态标签.Text = "扬声器校准已全部重置。"
+        Else
+            状态标签.Text = "扬声器校准重置未生效。"
+        End If
+    End Sub
+
+    Private Sub 提交扬声器测试(标识 As UInteger, 模式 As UInteger,
+        电平Db As Single, 启用 As Boolean)
+        If 渲染 Is Nothing OrElse 渲染.扬声器测试 Is Nothing Then Return
+        If 渲染.扬声器测试(标识, 模式, 电平Db, 启用) Then
+            状态标签.Text = If(启用, $"扬声器 {标识} 测试噪声开启（播放时叠加）。", "测试噪声已停止。")
+        Else
+            状态标签.Text = "测试噪声未被内核接受。"
         End If
     End Sub
 
@@ -479,7 +527,16 @@ Friend NotInheritable Class Form声航
         End If
         Dim 峰值Db = 线性转Db(当前元素电平.峰值)
         Dim RmsDb = 线性转Db(当前元素电平.Rms)
-        元素电平标签.Text = $"峰值 {峰值Db:0.0} dBFS · RMS {RmsDb:0.0} dBFS"
+        当前元素响度 = Nothing
+        If 渲染 IsNot Nothing AndAlso 渲染.读取元素响度 IsNot Nothing Then
+            当前元素响度 = 渲染.读取元素响度(当前元素.标识)
+        End If
+        Dim 响度文本 = String.Empty
+        If 当前元素响度 IsNot Nothing AndAlso 当前元素响度.有效 Then
+            响度文本 = $" · M {当前元素响度.瞬时Lufs:0.0} / I {当前元素响度.综合Lufs:0.0} LUFS" &
+                $" · TP {当前元素响度.真峰值Dbtp:0.0}"
+        End If
+        元素电平标签.Text = $"峰 {峰值Db:0.0} · RMS {RmsDb:0.0} dBFS{响度文本}"
         元素电平条.Value = Math.Clamp(CInt((峰值Db + 60.0F) / 60.0F * 1000.0F), 0, 1000)
     End Sub
 

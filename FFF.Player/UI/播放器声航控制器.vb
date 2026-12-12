@@ -36,6 +36,15 @@ Friend NotInheritable Class 播放器声航控制器
                     .读取Iamf = Function() 渲染读取器.读取Iamf(),
                     .设置Iamf归一化 = Function(目标) 渲染读取器.设置Iamf归一化(目标),
                     .读取元素电平 = Function() 渲染读取器.读取元素电平(),
+                    .读取元素响度 = Function(标识) 渲染读取器.读取元素响度(标识),
+                    .读取Iamf呈现 = Function() 渲染读取器.读取Iamf呈现(),
+                    .选择Iamf呈现 = Function(标识) 渲染读取器.选择Iamf呈现(标识),
+                    .读取扬声器校准 = Function() 渲染读取器.读取扬声器校准(),
+                    .写入扬声器校准 = Function(值) 渲染读取器.写入扬声器校准(值),
+                    .重置扬声器校准 = Function() 渲染读取器.重置扬声器校准(),
+                    .扬声器测试 = Function(标识, 模式, 电平, 启用)
+                                       Return 渲染读取器.设置扬声器测试(标识, 模式, 电平, 启用)
+                                   End Function,
                     .读取响度 = Function() 渲染读取器.读取响度(),
                     .重置响度 = Function() 渲染读取器.重置响度(),
                     .设置元素静音 = Function(标识, 静音) 读取器.设置静音(标识, 静音),

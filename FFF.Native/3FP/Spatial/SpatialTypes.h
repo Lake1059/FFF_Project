@@ -159,6 +159,17 @@ struct SpeakerInfo {
     bool active = true;
 };
 
+// Per-speaker monitor calibration. The id is the speaker, not the channel;
+// disabled mutes the feed, delay is milliseconds at the render sample rate.
+struct SpeakerCalibration {
+    SpeakerId id = SpeakerId::Unknown;
+    bool enabled = true;
+    float trimDb = 0.0f;
+    float delayMs = 0.0f;
+    bool bassSend = true;
+    float bassSendDb = 0.0f;
+};
+
 struct SpatialElementInfo {
     std::uint32_t id = 0;
     ElementType type = ElementType::Bed;
@@ -184,6 +195,19 @@ struct SpatialElementMeter {
     float gainDb = 0.0f;
     float peak = 0.0f;
     float rms = 0.0f;
+};
+
+// Per-element BS.1770 measurement (independent meter per element). The values
+// describe the element's own rendered bus before the monitor mute/solo gate, so
+// an operator can compare a muted object with the rest of the scene.
+struct SpatialElementLoudness {
+    std::uint32_t id = 0;
+    std::uint32_t channels = 0;
+    bool valid = false;
+    float momentaryLufs = -120.0f;
+    float integratedLufs = -120.0f;
+    float truePeakDbtp = -120.0f;
+    std::uint32_t blockCount = 0;
 };
 
 struct CapabilitySet {
@@ -233,6 +257,9 @@ struct SpatialRenderConfig {
     std::uint32_t outputChannels = 0;
     bool headphone = false;
     float masterGainDb = 0.0f;
+    // Monitor calibration, keyed by speaker. Applied to the speaker bus before
+    // bass management so a disabled or delayed speaker also changes its send.
+    std::vector<SpeakerCalibration> speakerCalibration;
     // Host routing / decode policy. Auto keeps the per-frame metadata choice.
     BedPolicy bedPolicy = BedPolicy::Auto;
     std::uint32_t hoaMaxOrder = 2;

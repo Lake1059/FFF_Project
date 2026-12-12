@@ -539,6 +539,10 @@ std::vector<SpatialElementMeter> SpatialAudioBridge::ElementMeters() const {
     return impl_->engine.ElementMeters();
 }
 
+std::vector<SpatialElementLoudness> SpatialAudioBridge::ElementLoudness() const {
+    return impl_->engine.ElementLoudness();
+}
+
 LoudnessSnapshot SpatialAudioBridge::LoudnessMeters() const {
     return impl_->engine.LoudnessMeters();
 }
@@ -565,6 +569,24 @@ void SpatialAudioBridge::SetElementSolo(const std::uint32_t id, const bool solo)
 
 void SpatialAudioBridge::ClearElementSolo() noexcept {
     impl_->engine.ClearElementSolo();
+}
+
+void SpatialAudioBridge::SetSpeakerCalibration(
+    const SpeakerCalibration& calibration) noexcept {
+    impl_->engine.SetSpeakerCalibration(calibration);
+}
+
+void SpatialAudioBridge::ClearSpeakerCalibration() noexcept {
+    impl_->engine.ClearSpeakerCalibration();
+}
+
+std::vector<SpeakerCalibration> SpatialAudioBridge::SpeakerCalibrations() const {
+    return impl_->engine.SpeakerCalibrations();
+}
+
+void SpatialAudioBridge::SetTestSignal(const SpeakerId speaker, const std::uint32_t mode,
+    const float levelDb, const bool enabled) noexcept {
+    impl_->engine.SetTestSignal(speaker, mode, levelDb, enabled);
 }
 
 void SpatialAudioBridge::SetNormalizationGainDb(const float gainDb) noexcept {

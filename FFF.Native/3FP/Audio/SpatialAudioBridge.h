@@ -43,6 +43,7 @@ public:
     SpatialRenderConfig Config() const;
     SpatialMeter Meters() const;
     std::vector<SpatialElementMeter> ElementMeters() const;
+    std::vector<SpatialElementLoudness> ElementLoudness() const;
     LoudnessSnapshot LoudnessMeters() const;
     void ResetMeters() noexcept;
     void ResetLoudness() noexcept;
@@ -50,6 +51,11 @@ public:
     void SetElementMute(std::uint32_t id, bool mute) noexcept;
     void SetElementSolo(std::uint32_t id, bool solo) noexcept;
     void ClearElementSolo() noexcept;
+    void SetSpeakerCalibration(const SpeakerCalibration& calibration) noexcept;
+    void ClearSpeakerCalibration() noexcept;
+    std::vector<SpeakerCalibration> SpeakerCalibrations() const;
+    void SetTestSignal(SpeakerId speaker, std::uint32_t mode, float levelDb,
+        bool enabled) noexcept;
     // Loudness-normalisation trim applied inside the engine (see SpatialEngine).
     void SetNormalizationGainDb(float gainDb) noexcept;
 

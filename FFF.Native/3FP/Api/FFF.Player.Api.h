@@ -1141,6 +1141,21 @@ FFF3FP_API FFFResult FFF3FP_GetSpatialRenderConfig(FFF3FPHandle player,
     FFF3FPSpatialRenderConfig* config) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetSpatialRenderConfig(FFF3FPHandle player,
     const FFF3FPSpatialRenderConfig* config) noexcept;
+// Per-speaker monitor calibration. The table is indexed by the render layout,
+// not by the source; entries not set stay at unity/zero delay. Set is an
+// id-keyed upsert and is queued to the audio worker.
+FFF3FP_API FFFResult FFF3FP_GetSpatialSpeakerCalibrationCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialSpeakerCalibration(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialSpeakerCalibration(FFF3FPHandle player,
+    const FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+FFF3FP_API FFFResult FFF3FP_ResetSpatialSpeakerCalibration(FFF3FPHandle player) noexcept;
+// Monitor test noise on one speaker. mode 1 = white, 2 = pink. While enabled
+// the programme bus is replaced; calibration trim/delay still apply. It is
+// audible only while the session is producing audio frames.
+FFF3FP_API FFFResult FFF3FP_SetSpatialTestSignal(FFF3FPHandle player,
+    std::uint32_t speaker, std::uint32_t mode, float levelDb, bool enabled) noexcept;
 // Reports what the unified engine can do on the current endpoint. The reserved
 // room/loudness/head-tracking bits stay zero until their nodes exist.
 FFF3FP_API FFFResult FFF3FP_GetSpatialRenderCapabilities(FFF3FPHandle player,
@@ -1168,6 +1183,19 @@ FFF3FP_API FFFResult FFF3FP_ClearSpatialElementSolo(FFF3FPHandle player) noexcep
 FFF3FP_API FFFResult FFF3FP_GetSpatialLoudnessMeter(FFF3FPHandle player,
     FFF3FPSpatialLoudnessMeter* meter) noexcept;
 FFF3FP_API FFFResult FFF3FP_ResetSpatialLoudnessMeter(FFF3FPHandle player) noexcept;
+// Per-element BS.1770 read-back. `id` is the element id from the scene/meter
+// table; values are measured on that element's own rendered bus.
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementLoudness(FFF3FPHandle player,
+    std::uint32_t elementId, FFF3FPSpatialElementLoudness* loudness) noexcept;
+// IAMF mix-presentation enumeration and selection. Before libiamf has consumed
+// the descriptors the count is zero; a selection request is remembered and
+// applied when the stream configures.
+FFF3FP_API FFFResult FFF3FP_GetSpatialIamfPresentationCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialIamfPresentation(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialIamfPresentation* presentation) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialIamfPresentation(FFF3FPHandle player,
+    std::uint32_t presentationId) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;
