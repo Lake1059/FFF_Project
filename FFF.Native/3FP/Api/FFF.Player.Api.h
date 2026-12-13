@@ -218,6 +218,18 @@ struct FFF3FPConfiguration {
     // no bound, which is the behaviour it has today.
 };
 
+// Why a licensed audio track has no active module route. The enum is the
+// contract between the kernel and the host's status text; the kernel never
+// guesses a format or a module identity, it only reports which gate stopped it.
+enum FFF3FPAudioModuleReason : std::uint32_t {
+    FFF3FP_AUDIO_MODULE_NONE = 0,
+    FFF3FP_AUDIO_MODULE_NOT_INSTALLED = 1,
+    FFF3FP_AUDIO_MODULE_NOT_AUTHORIZED = 2,
+    FFF3FP_AUDIO_MODULE_OPEN_FAILED = 3,
+    FFF3FP_AUDIO_MODULE_DECODE_FAILED = 4,
+    FFF3FP_AUDIO_MODULE_PASSTHROUGH_FAILED = 5,
+};
+
 struct FFF3FPSnapshot {
     std::uint32_t size;
     std::uint32_t version;
@@ -506,6 +518,15 @@ struct FFF3FPSnapshot {
     // Appended at the end for the offset reason above.
     std::uint32_t decodeSkipRung;
     std::uint32_t decodeSkipReason;
+    // Authorization-module gate for the selected audio track. The kernel never
+    // decodes a carrier that CodecRouter classifies as licensed; if no authorized
+    // module owns the track, it stops there instead of falling back to FFmpeg.
+    //   audioNeedsModule - 1 when the selected track is licensed and no module
+    //     route is active. Open-coded tracks always report 0.
+    //   audioModuleReason - FFF3FPAudioModuleReason explaining the gate. 0 when
+    //     audioNeedsModule is 0.
+    std::uint32_t audioNeedsModule;
+    std::uint32_t audioModuleReason;
 };
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
@@ -513,7 +534,7 @@ struct FFF3FPSnapshot {
 // shifting a host's view of the struct at runtime.
 // Values below were measured by compiling a probe against this header (cl /std:c++20,
 // offsetof/sizeof printed) -- not derived from a field table.
-static_assert(sizeof(FFF3FPSnapshot) == 616,
+static_assert(sizeof(FFF3FPSnapshot) == 624,
     "FFF3FPSnapshot size changed: hosts and probes read it by fixed offset");
 static_assert(offsetof(FFF3FPSnapshot, externalAudioOffset100ns) == 88, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, iamfActive) == 364, "offset pin");
@@ -551,6 +572,12 @@ static_assert(offsetof(FFF3FPSnapshot, audioPassthroughCodec) == 600, "offset pi
 // left after audioPassthroughCodec, so 608 -> 616 rather than 608 -> 620.
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipRung) == 604, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipReason) == 608, "offset pin");
+// Licensed-audio gate tail (2026-12-14): audioNeedsModule reuses the 4-byte
+// alignment padding after decodeSkipReason, and audioModuleReason follows it, so
+// the struct grows 616 -> 624 rather than 616 -> 628. SnapshotVersion moves to
+// 25; v24 hosts keep their 616-byte bounded read and simply cannot see this state.
+static_assert(offsetof(FFF3FPSnapshot, audioNeedsModule) == 612, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, audioModuleReason) == 616, "offset pin");
 
 
 struct FFF3FPAudioPeakLevels {

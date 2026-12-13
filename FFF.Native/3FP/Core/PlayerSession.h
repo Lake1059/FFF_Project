@@ -739,8 +739,10 @@ private:
         AVRational nominal) const noexcept;
     void QueueAudioFrame(AVFrame* frame, AVFormatContext* owner, std::int32_t streamIndex) noexcept;
     void UpdateInputAudioPeakLevels(const AVFrame* frame) noexcept;
-    bool HandleInternalAudioDecodeFailure(FFFResult result, std::string message) noexcept;
-    void DisableFailedInternalAudio(FFFResult result, std::string message) noexcept;
+    bool HandleInternalAudioDecodeFailure(FFFResult result, std::string message,
+        FFF3FPAudioModuleReason moduleReason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE) noexcept;
+    void DisableFailedInternalAudio(FFFResult result, std::string message,
+        FFF3FPAudioModuleReason moduleReason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE) noexcept;
     void UpdateAudioDiagnostics() noexcept;
     void TrackPacketBitRate(const AVPacket* packet, AVFormatContext* owner) noexcept;
     void UpdateBitRateForPosition(std::int64_t position100ns) noexcept;
@@ -920,6 +922,11 @@ private:
     mutable std::mutex licensedSceneMutex_;
     FFF3FP_LSSceneInfo licensedSceneCache_{};
     bool licensedSceneValid_ = false;
+    // Worker-owned gate state for the selected licensed track. `audioNeedsModule`
+    // and `audioModuleReason` in the snapshot mirror these; the flag keeps the
+    // live notification from firing on every failed packet.
+    bool audioModuleNoticeEmitted_ = false;
+    std::int32_t licensedModuleCodecId_ = 0;
     mutable std::mutex spatialElementMutex_;
     std::vector<IamfElementInfo> spatialElementsCache_;
     // Published by the worker after each spatial Process(); polled by the UI.
@@ -1033,7 +1040,26 @@ private:
     void ReleaseIamfDecoder() noexcept;
     /// Opens a licensed spatial module and its stream for the selected track.
     /// False leaves the track locked; the caller must not fall back to FFmpeg.
-    bool TryOpenLicensedSpatialAudioDecoder() noexcept;
+    /// `preferV1` is used by the mid-stream v2 failure path: the module already
+    /// failed on its element contract, so route the same carrier to its finished
+    /// PCM contract before declaring the track locked.
+    bool TryOpenLicensedSpatialAudioDecoder(bool preferV1 = false) noexcept;
+    /// Probes and loads the module without opening a stream. Open-time module
+    /// presence/authorization is independent of the endpoint, so a missing or
+    /// unauthorized module can be reported before a renderer exists.
+    bool EnsureLicensedSpatialModule(std::int32_t codecId, bool preferV1,
+        std::string& error, FFF3FPAudioModuleReason& reason) noexcept;
+    /// Records and reports the NeedsModule gate once per track; the snapshot
+    /// fields are the host's authority, the event is the live notification.
+    void MarkAudioNeedsModule(FFF3FPAudioModuleReason reason, std::string message) noexcept;
+    void ClearAudioNeedsModule() noexcept;
+    /// v2 element decode/render failed mid-track: try the v1 finished-PCM route,
+    /// then stop the licensed track instead of ever reaching FFmpeg.
+    bool FallBackFromSpatialInput(const std::string& reason) noexcept;
+    /// Stops the selected licensed track and publishes NeedsModule. Playback of
+    /// video (and any other open-coded track) continues; this never opens a
+    /// kernel decoder for the gated carrier.
+    void BlockLicensedAudioTrack(FFF3FPAudioModuleReason reason, std::string message) noexcept;
     /// Feeds one access unit to the module and queues the returned PCM. True
     /// means the packet was consumed (even if the module only buffered it).
     bool HandleLicensedSpatialPacket(AVPacket* packet) noexcept;

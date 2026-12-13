@@ -259,6 +259,12 @@ Friend Structure 原生播放器快照
     ' 暂停/seek 时内核临时回到全解，所以档位读 0；播放策略仍保留到恢复的那一 tick。
     Public 解码跳帧档位 As UInteger
     Public 解码跳帧原因 As UInteger
+    ' 授权音频模块门（2026-12-14 尾追加，快照 v25）：
+    '   需要授权模块 —— 1 表示当前选中音频是授权载体且没有生效的模块路由；
+    '     开放编码恒为 0。内核不会在这种情况下回退 FFmpeg 解码。
+    '   模块原因 —— 0=无，1=未安装，2=未授权，3=打开失败，4=解码失败，5=直通失败。
+    Public 需要授权模块 As UInteger
+    Public 音频模块原因 As UInteger
 End Structure
 
 <StructLayout(LayoutKind.Sequential)>

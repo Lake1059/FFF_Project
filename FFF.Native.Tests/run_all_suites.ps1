@@ -135,6 +135,10 @@ $Suites = @(
     # LinkLib supplies the exported layout probe; AudioPassthrough.cpp supplies
     # the non-exported lane class the state test exercises.
     @{ Name = "SpatialAudioTests";      Kind = "Pure";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\AudioPassthrough.cpp"); Args = @() },
+    # LicensedFallbackTests: generates an AC-3 fixture, then proves the kernel's
+    # module gate. No module => NeedsModule/NotInstalled and the track is stopped;
+    # reference module => route opens; deny hook => NeedsModule/NotAuthorized.
+    @{ Name = "LicensedFallbackTests";  Kind = "Native";  Seek = $false; LinkLib = $true;  FfmpegLibs = @("avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @(); Args = @() },
     # SpatialEngineTests: unified SpatialFrame / BedPolicy / object / snapshot.
     @{ Name = "SpatialEngineTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avfilter-12.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
     # SpatialBridgeTests: AVFrame 5.1 -> SpatialFrame -> engine -> AVFrame.

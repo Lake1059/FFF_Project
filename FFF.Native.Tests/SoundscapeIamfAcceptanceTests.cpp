@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
     Check(opened == FFFResult::Success, "open two-element IAMF");
     Check(WaitUntil([&] {
         FFF3FPSnapshot state{};
-        state.size = sizeof(state); state.version = 24u;
+        state.size = sizeof(state); state.version = 25u;
         return getSnapshot(player, &state) == FFFResult::Success &&
             (state.state == FFF3FPState::Ready || state.state == FFF3FPState::Playing);
     }, 15000), "open reaches Ready");

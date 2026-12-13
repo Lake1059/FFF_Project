@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
     const bool ready = WaitUntil([&] {
         FFF3FPSnapshot state{};
         state.size = sizeof(state);
-        state.version = 24u;
+        state.version = 25u;
         return getSnapshot(player, &state) == FFFResult::Success &&
             (state.state == FFF3FPState::Ready || state.state == FFF3FPState::Playing);
     }, 20000);
@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
     if (!ready) {
         FFF3FPSnapshot last{};
         last.size = sizeof(last);
-        last.version = 24u;
+        last.version = 25u;
         const auto status = getSnapshot(player, &last);
         std::fprintf(stderr, "[session-accept] open state: rc=%d state=%u pos=%lld dur=%lld\n",
             static_cast<int>(status), static_cast<unsigned>(last.state),
@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
         early.size = sizeof(early); early.version = FFF3FP_MONITOR_VERSION;
         getMonitor(player, &early);
         FFF3FPSnapshot ps{};
-        ps.size = sizeof(ps); ps.version = 24u;
+        ps.size = sizeof(ps); ps.version = 25u;
         getSnapshot(player, &ps);
         std::fprintf(stderr, "[session-accept] +250ms monitor route=%u ch=%u run=%u | state=%u decodedAudio=%llu pos=%lld dur=%lld\n",
             early.route, early.channels, early.running, static_cast<unsigned>(ps.state),
@@ -239,7 +239,7 @@ int main(int argc, char** argv) {
             monitor.route, monitor.channels, monitor.sampleRate, monitor.running, monitor.generation,
             monitor.sequence);
         FFF3FPSnapshot state{};
-        state.size = sizeof(state); state.version = 24u;
+        state.size = sizeof(state); state.version = 25u;
         if (getSnapshot(player, &state) == FFFResult::Success)
             std::fprintf(stderr, "[session-accept] player state=%u pos=%lld\n",
                 static_cast<unsigned>(state.state), static_cast<long long>(state.position100ns));
@@ -334,7 +334,7 @@ int main(int argc, char** argv) {
     Check(seek(player, 2'000'000LL) == FFFResult::Success, "seek +0.2s");
     Check(WaitUntil([&] {
         FFF3FPSnapshot state{};
-        state.size = sizeof(state); state.version = 24u;
+        state.size = sizeof(state); state.version = 25u;
         return getSnapshot(player, &state) == FFFResult::Success &&
             state.position100ns >= 1'900'000LL && state.position100ns <= 2'100'000LL;
     }, 5000), "seek reaches +0.2s");
@@ -350,7 +350,7 @@ int main(int argc, char** argv) {
 
     FFF3FPSnapshot snapshot{};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 24u;
+    snapshot.version = 25u;
     Check(getSnapshot(player, &snapshot) == FFFResult::Success, "read player snapshot");
     std::printf("[session-accept] state=%u pos=%lld dur=%lld\n", static_cast<unsigned>(snapshot.state),
         static_cast<long long>(snapshot.position100ns), static_cast<long long>(snapshot.duration100ns));

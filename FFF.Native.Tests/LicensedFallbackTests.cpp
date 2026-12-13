@@ -1,0 +1,241 @@
+#include "3FP/Api/FFF.Player.Api.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/mem.h>
+}
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr double Pi = 3.14159265358979323846;
+int failures = 0;
+
+void Check(const bool condition, const char* label) {
+    std::printf("%s %s\n", condition ? "PASS" : "FAIL", label);
+    if (!condition) ++failures;
+}
+
+std::wstring WideFromUtf8(const std::string& text) {
+    if (text.empty()) return {};
+    const auto length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
+        static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) return {};
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+        wide.data(), length);
+    return wide;
+}
+
+std::string ExeDirectoryUtf8() {
+    wchar_t path[MAX_PATH]{};
+    const auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return ".";
+    std::wstring wide(path, length);
+    const auto slash = wide.find_last_of(L"\\/");
+    const auto directory = slash == std::wstring::npos ? std::wstring(L".") : wide.substr(0, slash);
+    const auto bytes = WideCharToMultiByte(CP_UTF8, 0, directory.c_str(), -1,
+        nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return ".";
+    std::string result(static_cast<std::size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, directory.c_str(), -1, result.data(), bytes,
+        nullptr, nullptr);
+    if (!result.empty() && result.back() == '\0') result.pop_back();
+    return result;
+}
+
+FFF3FPHandle CreatePlayer() {
+    FFF3FPConfiguration config{};
+    config.size = sizeof(config);
+    config.version = 20;
+    config.decodeMode = FFF3FPDecodeMode::Cpu;
+    config.colorMode = FFF3FPColorMode::MapToSdr;
+    config.sdrPeakNits = 100.0f;
+    config.hdrPeakNits = 1000.0f;
+    config.sdrPaperWhiteNits = 100.0f;
+    config.preferredAdapterIndex = -1;
+    FFF3FPHandle player = nullptr;
+    return FFF3FP_Create(&config, &player) == FFFResult::Success ? player : nullptr;
+}
+
+bool WaitReady(const FFF3FPHandle player, const int timeoutMs = 15000) {
+    for (int waited = 0; waited < timeoutMs; waited += 10) {
+        FFF3FPSnapshot snapshot{};
+        snapshot.size = sizeof(snapshot);
+        snapshot.version = 25;
+        if (FFF3FP_GetSnapshot(player, &snapshot) != FFFResult::Success) return false;
+        if (snapshot.state == FFF3FPState::Ready) return true;
+        if (snapshot.state == static_cast<FFF3FPState>(5)) return false;
+        Sleep(10);
+    }
+    return false;
+}
+
+bool EncodeAc3File(const std::string& path, std::string& error) {
+    const auto* codec = avcodec_find_encoder(AV_CODEC_ID_AC3);
+    if (codec == nullptr) {
+        error = "FFmpeg 没有 AC-3 编码器。";
+        return false;
+    }
+    AVCodecContext* context = avcodec_alloc_context3(codec);
+    if (context == nullptr) {
+        error = "无法分配 AC-3 编码器上下文。";
+        return false;
+    }
+    context->sample_rate = 48000;
+    context->bit_rate = 384000;
+    context->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    context->time_base = AVRational{1, 48000};
+    av_channel_layout_default(&context->ch_layout, 6);
+    if (avcodec_open2(context, codec, nullptr) < 0) {
+        avcodec_free_context(&context);
+        error = "AC-3 编码器打开失败。";
+        return false;
+    }
+    AVFrame* frame = av_frame_alloc();
+    frame->nb_samples = context->frame_size > 0 ? context->frame_size : 1536;
+    frame->format = context->sample_fmt;
+    frame->sample_rate = context->sample_rate;
+    av_channel_layout_copy(&frame->ch_layout, &context->ch_layout);
+    if (av_frame_get_buffer(frame, 0) < 0) {
+        av_frame_free(&frame);
+        avcodec_free_context(&context);
+        error = "AC-3 帧缓冲分配失败。";
+        return false;
+    }
+    std::vector<std::uint8_t> bytes;
+    auto drain = [&](const bool useFrame) {
+        if (useFrame && avcodec_send_frame(context, frame) < 0) return false;
+        for (;;) {
+            AVPacket* packet = av_packet_alloc();
+            if (packet == nullptr) return false;
+            const auto result = avcodec_receive_packet(context, packet);
+            if (result == 0) {
+                bytes.insert(bytes.end(), packet->data, packet->data + packet->size);
+            }
+            av_packet_free(&packet);
+            if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return true;
+            if (result < 0) return false;
+        }
+    };
+    for (int pass = 0; pass < 3; ++pass) {
+        if (av_frame_make_writable(frame) < 0) break;
+        for (int channel = 0; channel < frame->ch_layout.nb_channels; ++channel) {
+            auto* plane = reinterpret_cast<float*>(frame->extended_data[channel]);
+            for (int sample = 0; sample < frame->nb_samples; ++sample) {
+                const auto t = static_cast<double>(sample) / frame->sample_rate;
+                plane[sample] = static_cast<float>(0.05 * std::sin(
+                    2.0 * Pi * 220.0 * (channel + 1) * t));
+            }
+        }
+        if (!drain(true)) break;
+    }
+    avcodec_send_frame(context, nullptr);
+    drain(false);
+    av_frame_free(&frame);
+    avcodec_free_context(&context);
+    if (bytes.empty()) {
+        error = "AC-3 编码器没有输出。";
+        return false;
+    }
+    const auto widePath = WideFromUtf8(path);
+    HANDLE file = CreateFileW(widePath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = "无法创建 AC-3 测试文件。";
+        return false;
+    }
+    DWORD written = 0;
+    const auto ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
+        &written, nullptr) != 0 && written == bytes.size();
+    CloseHandle(file);
+    if (!ok) error = "AC-3 测试文件写入失败。";
+    return ok;
+}
+
+bool OpenLicensedCase(const std::string& mediaPath, const std::string& modulePath,
+    const std::string& denyAuth, const std::uint32_t expectedReason,
+    const bool expectNeedsModule, const char* label) {
+    SetEnvironmentVariableW(L"FFF3FP_LICENSED_SPATIAL_MODULE",
+        modulePath.empty() ? nullptr : WideFromUtf8(modulePath).c_str());
+    SetEnvironmentVariableW(L"FFF3FP_LS_DENY_AUTH",
+        denyAuth.empty() ? nullptr : WideFromUtf8(denyAuth).c_str());
+    FFF3FPHandle player = CreatePlayer();
+    if (player == nullptr) {
+        std::printf("FAIL %s create\n", label);
+        ++failures;
+        return false;
+    }
+    const auto open = FFF3FP_Open(player, mediaPath.c_str());
+    const bool ready = open == FFFResult::Success && WaitReady(player);
+    FFF3FPSnapshot snapshot{};
+    snapshot.size = sizeof(snapshot);
+    snapshot.version = 25;
+    const auto read = FFF3FP_GetSnapshot(player, &snapshot);
+    const bool needs = snapshot.audioNeedsModule != 0;
+    const auto reason = snapshot.audioModuleReason;
+    std::printf("%s open=%d ready=%d selectedAudio=%d needs=%u reason=%u expectNeeds=%d expectReason=%u\n",
+        label, static_cast<int>(open), ready ? 1 : 0, snapshot.selectedAudioStream,
+        snapshot.audioNeedsModule, snapshot.audioModuleReason,
+        expectNeedsModule ? 1 : 0, expectedReason);
+    bool ok = read == FFFResult::Success && ready &&
+        needs == expectNeedsModule && (!expectNeedsModule || reason == expectedReason);
+    // The gated track must not be left selected with no owner, and the reason
+    // must not be a native/FFmpeg fallback.
+    if (expectNeedsModule) ok = ok && snapshot.selectedAudioStream < 0;
+    Check(ok, label);
+    FFF3FP_Close(player);
+    FFF3FP_Destroy(player);
+    return ok;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string exeDir = ExeDirectoryUtf8();
+    const std::string mediaPath = exeDir + "\\LicensedFallbackTests.ac3";
+    const std::string modulePath = argc > 1 ? argv[1]
+        : exeDir + "\\..\\..\\FFF.Modules\\LicensedSpatialReference\\_out\\FFF.Player.LicensedSpatial.dll";
+
+    std::string error;
+    if (!EncodeAc3File(mediaPath, error)) {
+        std::printf("FAIL fixture: %s\n", error.c_str());
+        return 1;
+    }
+
+    // The core contract: no module means the licensed track stops at
+    // NeedsModule. It must not reach FFmpeg simply because the build contains an
+    // AC-3 decoder.
+    OpenLicensedCase(mediaPath, "Z:\\does-not-exist\\FFF.Player.LicensedSpatial.dll",
+        "", FFF3FP_AUDIO_MODULE_NOT_INSTALLED, true, "no module -> NeedsModule/NotInstalled");
+
+    const auto moduleWide = WideFromUtf8(modulePath);
+    const bool modulePresent = GetFileAttributesW(moduleWide.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (!modulePresent) {
+        std::printf("SKIP module-present cases: %s\n", modulePath.c_str());
+    } else {
+        OpenLicensedCase(mediaPath, modulePath, "",
+            FFF3FP_AUDIO_MODULE_NONE, false, "authorized module -> route opens");
+        OpenLicensedCase(mediaPath, modulePath, "1",
+            FFF3FP_AUDIO_MODULE_NOT_AUTHORIZED, true, "unauthorized module -> NeedsModule/NotAuthorized");
+    }
+    SetEnvironmentVariableW(L"FFF3FP_LS_DENY_AUTH", nullptr);
+    SetEnvironmentVariableW(L"FFF3FP_LICENSED_SPATIAL_MODULE", nullptr);
+    DeleteFileW(WideFromUtf8(mediaPath).c_str());
+
+    std::printf("failures=%d\n", failures);
+    if (failures != 0) return 1;
+    return modulePresent ? 0 : 3;
+}
