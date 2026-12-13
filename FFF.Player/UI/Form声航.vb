@@ -9,7 +9,7 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 读取场景 As Func(Of 声航场景)
     Private ReadOnly 应用增益 As Action(Of UInteger, Single)
     Private ReadOnly 渲染 As 声航渲染接口
-    Private ReadOnly 场景页控件 As New 声航场景页()
+    Friend ReadOnly 场景页控件 As New 声航场景页()
     Private ReadOnly 选项卡 As New LakeUI.ModernTabControl()
     Friend ReadOnly 渲染页控件 As New 声航渲染页()
     Friend ReadOnly 设备页控件 As 声航设备处理
@@ -212,6 +212,7 @@ Friend NotInheritable Class Form声航
         场景页控件.Dock = DockStyle.Fill
         场景页控件.Margin = New Padding(0)
         构建场景元素编辑器()
+        AddHandler 场景页控件.舞台.元素点击, AddressOf 场景元素点击
 
         If 取播放器 IsNot Nothing Then
             选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("监听") With {
@@ -958,6 +959,18 @@ Friend NotInheritable Class Form声航
         更新增益控件()
         同步监听状态()
         同步场景页()
+    End Sub
+
+    Private Sub 场景元素点击(标识 As UInteger)
+        If 当前场景 Is Nothing Then Return
+        Dim 索引 = 0
+        For Each 源 In 当前场景.源列表
+            If 源.标识 = 标识 Then
+                元素列表.SelectedIndex = 索引
+                Return
+            End If
+            索引 += 1
+        Next
     End Sub
 
     Private Sub 更新增益控件()

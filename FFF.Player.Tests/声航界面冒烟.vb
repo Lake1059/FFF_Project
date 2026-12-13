@@ -97,6 +97,36 @@ Friend Module 声航界面冒烟
             窗口.刷新场景()
             Application.DoEvents()
 
+            ' 3D 舞台是纯 GDI+ 自绘，DrawToBitmap 不受宿主窗口遮挡影响。
+            Dim 舞台 = 窗口.场景页控件.舞台
+            If 舞台 IsNot Nothing AndAlso 舞台.Width > 0 AndAlso 舞台.Height > 0 Then
+                Dim 舞台图 As New Bitmap(舞台.Width, 舞台.Height)
+                舞台.DrawToBitmap(舞台图, New Rectangle(0, 0, 舞台.Width, 舞台.Height))
+                Dim 舞台路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-stage-3d.png")
+                舞台图.Save(舞台路径, ImageFormat.Png)
+                Console.WriteLine($"3D 舞台截图：{舞台路径}")
+                舞台.设置视图(声航视图模式.平面)
+                舞台.DrawToBitmap(舞台图, New Rectangle(0, 0, 舞台.Width, 舞台.Height))
+                Dim 平面路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-stage-2d.png")
+                舞台图.Save(平面路径, ImageFormat.Png)
+                舞台.设置视图(声航视图模式.三维)
+                舞台图.Dispose()
+                Console.WriteLine($"平面舞台截图：{平面路径}")
+
+                Dim 页面 = 窗口.场景页控件
+                If 页面.Width > 0 AndAlso 页面.Height > 0 Then
+                    Dim 页面图 As New Bitmap(页面.Width, 页面.Height)
+                    页面.DrawToBitmap(页面图, New Rectangle(0, 0, 页面.Width, 页面.Height))
+                    Dim 页面路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-page-3d.png")
+                    页面图.Save(页面路径, ImageFormat.Png)
+                    页面图.Dispose()
+                    Console.WriteLine($"3D 场景页截图：{页面路径}")
+                End If
+            Else
+                Console.WriteLine("FAIL 场景页没有可截图的 3D 舞台")
+                失败 += 1
+            End If
+
             Dim 选项卡 = 窗口.Controls.OfType(Of LakeUI.ModernTabControl)().FirstOrDefault()
             If 选项卡 Is Nothing OrElse 选项卡.Items.Count <> 2 Then
                 Console.WriteLine("FAIL 声航窗口缺少场景/渲染两页")
@@ -132,6 +162,55 @@ Friend Module 声航界面冒烟
             图.Dispose()
             Console.WriteLine($"声航界面截图：{路径}")
             窗口.Close()
+            Application.DoEvents()
+            Thread.Sleep(50)
+            Application.DoEvents()
+        End Using
+
+        ' 7.1.4 只验证几何：12 路声床 + 两个位于不同高度的对象，不依赖真实 12ch 端点。
+        Dim 场景714 As New 声航场景 With {.路由 = 声航路由.内核原生}
+        场景714.源列表.Add(New 声航源 With {
+            .标识 = 10UI, .类型 = 声航源类型.声床, .声道数 = 12UI,
+            .方位角 = 0.0F, .仰角 = 0.0F, .极坐标 = True
+        })
+        场景714.源列表.Add(New 声航源 With {
+            .标识 = 11UI, .类型 = 声航源类型.对象, .声道数 = 1UI,
+            .方位角 = -40.0F, .仰角 = 25.0F, .增益Db = -3.0F, .极坐标 = True
+        })
+        场景714.源列表.Add(New 声航源 With {
+            .标识 = 12UI, .类型 = 声航源类型.对象, .声道数 = 1UI,
+            .方位角 = 120.0F, .仰角 = 12.0F, .增益Db = -6.0F, .极坐标 = True
+        })
+        Using 窗口714 As New Form声航(Function() 场景714, Sub(标识, 增益) 失败 += 1)
+            窗口714.StartPosition = FormStartPosition.Manual
+            窗口714.Location = New Point(-32000, -32000)
+            窗口714.Size = New Size(980, 640)
+            窗口714.Show()
+            Application.DoEvents()
+            窗口714.刷新场景()
+            Application.DoEvents()
+            Dim 舞台714 = 窗口714.场景页控件.舞台
+            If 舞台714 IsNot Nothing AndAlso 舞台714.Width > 0 AndAlso 舞台714.Height > 0 Then
+                Dim 图714 As New Bitmap(舞台714.Width, 舞台714.Height)
+                舞台714.DrawToBitmap(图714, New Rectangle(0, 0, 舞台714.Width, 舞台714.Height))
+                Dim 路径714 = Path.Combine(AppContext.BaseDirectory, "soundscape-stage-714.png")
+                图714.Save(路径714, ImageFormat.Png)
+                图714.Dispose()
+                Console.WriteLine($"7.1.4 舞台截图：{路径714}")
+                Dim 页面714 = 窗口714.场景页控件
+                If 页面714.Width > 0 AndAlso 页面714.Height > 0 Then
+                    Dim 页面图714 As New Bitmap(页面714.Width, 页面714.Height)
+                    页面714.DrawToBitmap(页面图714, New Rectangle(0, 0, 页面714.Width, 页面714.Height))
+                    Dim 页面路径714 = Path.Combine(AppContext.BaseDirectory, "soundscape-page-714.png")
+                    页面图714.Save(页面路径714, ImageFormat.Png)
+                    页面图714.Dispose()
+                    Console.WriteLine($"7.1.4 场景页截图：{页面路径714}")
+                End If
+            Else
+                Console.WriteLine("FAIL 7.1.4 场景没有可截图的 3D 舞台")
+                失败 += 1
+            End If
+            窗口714.Close()
             Application.DoEvents()
             Thread.Sleep(50)
             Application.DoEvents()
