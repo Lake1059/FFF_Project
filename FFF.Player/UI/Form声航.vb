@@ -1,5 +1,6 @@
-Imports System.ComponentModel
+﻿Imports System.ComponentModel
 Imports System.Drawing.Drawing2D
+Imports System.Runtime.InteropServices
 
 ''' <summary>声航二级窗口：只读舞台 + IAMF 元素增益。授权模块态只显示模块自报场景。</summary>
 Friend NotInheritable Class Form声航
@@ -8,12 +9,17 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 读取场景 As Func(Of 声航场景)
     Private ReadOnly 应用增益 As Action(Of UInteger, Single)
     Private ReadOnly 渲染 As 声航渲染接口
-    Private ReadOnly 舞台 As New 声航舞台控件()
+    Private ReadOnly 场景页控件 As New 声航场景页()
     Private ReadOnly 选项卡 As New LakeUI.ModernTabControl()
     Friend ReadOnly 渲染页控件 As New 声航渲染页()
     Friend ReadOnly 设备页控件 As 声航设备处理
-    Private ReadOnly 路由标签 As New Label()
     Friend ReadOnly 元素列表 As New LakeUI.ModernListBox()
+    Private ReadOnly 对象层标题 As New Label()
+
+    <DllImport("dwmapi.dll", PreserveSig:=True)>
+    Private Shared Function DwmSetWindowAttribute(hwnd As IntPtr, attr As Integer,
+                                                   ByRef value As Integer, size As Integer) As Integer
+    End Function
     Private ReadOnly 增益标签 As New Label()
     Friend ReadOnly 增益条 As New LakeUI.ExcellentTrackBar()
     Friend ReadOnly 独奏开关 As New LakeUI.ModernCheckBox()
@@ -69,6 +75,8 @@ Friend NotInheritable Class Form声航
     Private 当前元素电平 As 声航元素电平
     Private 当前元素电平列表 As IReadOnlyList(Of 声航元素电平)
     Private 当前元素响度 As 声航元素响度
+    Private 当前监听快照 As New 声航监听快照()
+    Private 有当前监听快照 As Boolean
 
     Friend Sub New(读取场景值 As Func(Of 声航场景),
                    应用增益值 As Action(Of UInteger, Single))
@@ -104,8 +112,8 @@ Friend NotInheritable Class Form声航
         StartPosition = FormStartPosition.CenterParent
         AutoScaleDimensions = New SizeF(96.0F, 96.0F)
         AutoScaleMode = AutoScaleMode.Dpi
-        MinimumSize = New Size(760, 520)
-        Size = New Size(980, 640)
+        MinimumSize = New Size(1100, 760)
+        Size = New Size(1320, 900)
         DoubleBuffered = True
         Font = New Font("Microsoft YaHei UI", 9.0F)
         修正动画计时器()
@@ -139,6 +147,7 @@ Friend NotInheritable Class Form声航
                                         底栏区间读取.清除()
                                     End Sub
         AddHandler HandleCreated, Sub()
+                                      应用深色标题栏()
                                       If Visible AndAlso Not IsDisposed AndAlso Not Disposing Then
                                           刷新底栏()
                                           底栏计时器.Start()
@@ -168,6 +177,18 @@ Friend NotInheritable Class Form声航
                               End Sub
     End Sub
 
+    Private Sub 应用深色标题栏()
+        Try
+            Dim 开 As Integer = 1
+            DwmSetWindowAttribute(Handle, 20, 开, 4)
+            Dim 底色 As Integer = ColorTranslator.ToWin32(Color.FromArgb(10, 13, 18))
+            DwmSetWindowAttribute(Handle, 35, 底色, 4)
+            Dim 字色 As Integer = ColorTranslator.ToWin32(Color.FromArgb(235, 239, 245))
+            DwmSetWindowAttribute(Handle, 36, 字色, 4)
+        Catch
+        End Try
+    End Sub
+
     Private Sub 构建界面(当前文件 As Func(Of String), 跳转 As Action(Of Double))
         选项卡.Dock = DockStyle.Fill
         选项卡.Margin = New Padding(0)
@@ -188,36 +209,9 @@ Friend NotInheritable Class Form声航
         选项卡.IndicatorPadding = 12
         Controls.Add(选项卡)
 
-        Dim 场景容器 As New Panel With {
-            .Dock = DockStyle.Fill,
-            .BackColor = Color.FromArgb(14, 17, 22),
-            .Margin = New Padding(0)
-        }
-
-        舞台.Dock = DockStyle.Fill
-        舞台.Margin = New Padding(0)
-        场景容器.Controls.Add(舞台)
-
-        Dim 侧栏 As New TableLayoutPanel With {
-            .Dock = DockStyle.Right,
-            .Width = 300,
-            .Padding = New Padding(18, 18, 18, 18),
-            .BackColor = Color.FromArgb(20, 24, 30),
-            .ColumnCount = 1,
-            .RowCount = 10
-        }
-        侧栏.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 40.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 28.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 130.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 34.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 42.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 44.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 26.0F))
-        侧栏.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
-        场景容器.Controls.Add(侧栏)
+        场景页控件.Dock = DockStyle.Fill
+        场景页控件.Margin = New Padding(0)
+        构建场景元素编辑器()
 
         If 取播放器 IsNot Nothing Then
             选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("监听") With {
@@ -225,7 +219,7 @@ Friend NotInheritable Class Form声航
         End If
         渲染页控件.Dock = DockStyle.Fill
         选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("场景") With {
-            .BoundControl = 场景容器
+            .BoundControl = 场景页控件
         })
         选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("渲染") With {
             .BoundControl = 渲染页控件
@@ -250,53 +244,56 @@ Friend NotInheritable Class Form声航
         状态标签.ForeColor = Color.FromArgb(150, 160, 172)
         状态标签.Text = "等待场景…"
         Controls.Add(状态标签)
+    End Sub
 
-        Dim 标题 As New Label With {
+    ''' <summary>IAMF 对象编辑抽屉：只有可调元素时才出现在右栏底部。</summary>
+    Private Sub 构建场景元素编辑器()
+        Dim 布局 As New TableLayoutPanel With {
             .Dock = DockStyle.Fill,
             .Margin = New Padding(0),
-            .Text = "空间场景",
-            .TextAlign = ContentAlignment.MiddleLeft,
-            .Font = New Font("Microsoft YaHei UI", 14.0F, FontStyle.Bold),
-            .ForeColor = Color.FromArgb(120, 235, 240)
+            .Padding = New Padding(14, 8, 14, 10),
+            .BackColor = Color.FromArgb(17, 23, 31),
+            .ColumnCount = 1,
+            .RowCount = 8
         }
-        侧栏.Controls.Add(标题, 0, 0)
+        布局.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 30.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 76.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 30.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 22.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 36.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 20.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 18.0F))
+        布局.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
 
-        路由标签.Dock = DockStyle.Fill
-        路由标签.Margin = New Padding(0)
-        路由标签.TextAlign = ContentAlignment.MiddleLeft
-        路由标签.Text = "无空间内容"
-        路由标签.ForeColor = Color.FromArgb(170, 180, 192)
-        侧栏.Controls.Add(路由标签, 0, 1)
-
-        Dim 列表标题 As New Label With {
-            .Dock = DockStyle.Fill,
-            .Margin = New Padding(0),
-            .Text = "场景源",
-            .TextAlign = ContentAlignment.MiddleLeft,
-            .ForeColor = Color.FromArgb(200, 210, 220)
-        }
-        侧栏.Controls.Add(列表标题, 0, 2)
+        对象层标题.Dock = DockStyle.Fill
+        对象层标题.Margin = New Padding(0)
+        对象层标题.Text = "对象层"
+        对象层标题.TextAlign = ContentAlignment.MiddleLeft
+        对象层标题.Font = New Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold)
+        对象层标题.ForeColor = Color.FromArgb(53, 224, 200)
+        布局.Controls.Add(对象层标题, 0, 0)
 
         元素列表.Dock = DockStyle.Fill
         元素列表.Margin = New Padding(0)
         元素列表.BackColor = Color.Transparent
-        元素列表.BackColor1 = Color.FromArgb(20, 24, 30)
+        元素列表.BackColor1 = Color.FromArgb(21, 28, 38)
         元素列表.BorderColor = Color.FromArgb(38, 46, 56)
         元素列表.BorderSize = 0
         元素列表.BorderRadius = 8
-        元素列表.ItemHeight = 30
+        元素列表.ItemHeight = 28
         元素列表.ItemPaddingLeft = 10
         元素列表.ItemHoverColor = Color.FromArgb(20, 220, 220, 220)
         元素列表.ItemSelectedColor = Color.FromArgb(40, 220, 220, 220)
         元素列表.ForeColor = Color.FromArgb(220, 228, 236)
         元素列表.Font = New Font("Microsoft YaHei UI", 9.0F)
         AddHandler 元素列表.SelectedIndexChanged, AddressOf 选择变化
-        侧栏.Controls.Add(元素列表, 0, 3)
+        布局.Controls.Add(元素列表, 0, 1)
 
         Dim 监听条 As New FlowLayoutPanel With {
             .Dock = DockStyle.Fill,
             .Margin = New Padding(0),
-            .Padding = New Padding(0, 2, 0, 0),
+            .Padding = New Padding(0, 1, 0, 0),
             .BackColor = Color.Transparent,
             .FlowDirection = FlowDirection.LeftToRight,
             .WrapContents = False
@@ -305,14 +302,14 @@ Friend NotInheritable Class Form声航
         配置监听开关(静音开关, "M 静音")
         监听条.Controls.Add(独奏开关)
         监听条.Controls.Add(静音开关)
-        侧栏.Controls.Add(监听条, 0, 4)
+        布局.Controls.Add(监听条, 0, 2)
 
         增益标签.Dock = DockStyle.Fill
         增益标签.Margin = New Padding(0)
         增益标签.TextAlign = ContentAlignment.MiddleLeft
         增益标签.Text = "元素增益 0.0 dB"
         增益标签.ForeColor = Color.FromArgb(200, 210, 220)
-        侧栏.Controls.Add(增益标签, 0, 5)
+        布局.Controls.Add(增益标签, 0, 3)
 
         增益条.Dock = DockStyle.Fill
         增益条.Margin = New Padding(0)
@@ -336,14 +333,14 @@ Friend NotInheritable Class Form声航
         AddHandler 增益条.MouseDown, Sub() 正在拖动增益 = True
         AddHandler 增益条.ValueChanged, AddressOf 增益变化
         AddHandler 增益条.MouseUp, AddressOf 提交增益
-        侧栏.Controls.Add(增益条, 0, 6)
+        布局.Controls.Add(增益条, 0, 4)
 
         元素电平标签.Dock = DockStyle.Fill
         元素电平标签.Margin = New Padding(0)
         元素电平标签.TextAlign = ContentAlignment.MiddleLeft
         元素电平标签.Text = "元素电平 —"
         元素电平标签.ForeColor = Color.FromArgb(190, 200, 212)
-        侧栏.Controls.Add(元素电平标签, 0, 7)
+        布局.Controls.Add(元素电平标签, 0, 5)
 
         元素电平条.Dock = DockStyle.Fill
         元素电平条.Margin = New Padding(0)
@@ -353,19 +350,23 @@ Friend NotInheritable Class Form声航
         元素电平条.BackColor = Color.Transparent
         元素电平条.BackColor1 = Color.FromArgb(26, 30, 36)
         元素电平条.TrackColor = Color.FromArgb(32, 38, 46)
-        元素电平条.FillColor = Color.FromArgb(120, 235, 240)
+        元素电平条.FillColor = Color.FromArgb(53, 224, 200)
         元素电平条.BorderColor = Color.FromArgb(44, 52, 62)
         元素电平条.BorderSize = 1
         元素电平条.BorderRadius = 5
         元素电平条.AnimationDuration = 80
-        侧栏.Controls.Add(元素电平条, 0, 8)
+        布局.Controls.Add(元素电平条, 0, 6)
 
         提示标签.Dock = DockStyle.Fill
         提示标签.Margin = New Padding(0)
-        提示标签.Padding = New Padding(0, 14, 0, 0)
-        提示标签.ForeColor = Color.FromArgb(140, 150, 162)
-        提示标签.Text = "IAMF 原生内容可调元素增益与 Solo/Mute；授权模块内容由模块自己渲染，这里只读。"
-        侧栏.Controls.Add(提示标签, 0, 9)
+        提示标签.Padding = New Padding(0, 8, 0, 0)
+        提示标签.AutoEllipsis = True
+        提示标签.ForeColor = Color.FromArgb(138, 151, 168)
+        提示标签.Font = New Font("Microsoft YaHei UI", 8.0F)
+        提示标签.Text = "Solo 后只有独奏元素进总线；Mute 始终优先。电平在推子后、求和前测量。"
+        布局.Controls.Add(提示标签, 0, 7)
+
+        场景页控件.元素宿主.Controls.Add(布局)
     End Sub
 
     Private Sub 构建底栏()
@@ -573,6 +574,7 @@ Friend NotInheritable Class Form声航
         输出峰值标签.ForeColor = If((标志 And 声航区间标志.缺口) <> 0, Color.SandyBrown, Color.FromArgb(205, 216, 229))
         输出峰值条.Value = CInt(Math.Clamp(峰 + 60.0F, 0.0F, 60.0F) * 10.0F)
         输出峰值条.FillColor = If(峰 >= 0, Color.Salmon, If(峰 >= -6, Color.SandyBrown, Color.FromArgb(120, 235, 220)))
+        场景页控件.更新测量(s, 有快照)
     End Sub
 
     Private Sub 底栏操作(成功 As Boolean)
@@ -858,13 +860,19 @@ Friend NotInheritable Class Form声航
         If 正在拖动增益 Then Return
         Dim 场景 = 读取场景()
         当前场景 = 场景
+        有当前监听快照 = 读取当前监听(当前监听快照)
         当前元素电平列表 = Nothing
         If 渲染 IsNot Nothing AndAlso 渲染.读取元素电平 IsNot Nothing Then
             当前元素电平列表 = 渲染.读取元素电平()
         End If
         渲染页控件.同步场景(场景)
-        舞台.场景 = 场景
-        舞台.Invalidate()
+        Dim 对象数 = 0
+        If 场景 IsNot Nothing Then
+            For Each 源 In 场景.源列表
+                If 源.类型 = 声航源类型.对象 OrElse 源.类型 = 声航源类型.HOA Then 对象数 += 1
+            Next
+        End If
+        对象层标题.Text = $"对象层 · {对象数}"
         正在刷新 = True
         Try
             Dim 保留 = 0
@@ -903,25 +911,26 @@ Friend NotInheritable Class Form声航
         同步监听状态()
 
         If 场景 Is Nothing Then
-            路由标签.Text = "场景不可用"
             If Environment.TickCount64 >= 操作显示至 Then 状态标签.Text = 无场景说明()
             增益条.Enabled = False
             更新增益控件()
+            同步场景页()
             Return
         End If
 
-        Select Case 场景.路由
-            Case 声航路由.内核原生
-                路由标签.Text = "内核原生 · IAMF/多声道"
-            Case 声航路由.模块授权
-                路由标签.Text = "授权模块 · 只读摘要"
-            Case 声航路由.模块直通
-                路由标签.Text = "授权模块 · 直通"
-            Case Else
-                路由标签.Text = "锁定 · 需要授权模块"
-        End Select
         If Environment.TickCount64 >= 操作显示至 Then 状态标签.Text = $"场景源 {场景.源列表.Count} · 头部追踪 {(If(场景.头部追踪, "开", "关"))}"
         更新增益控件()
+        同步场景页()
+    End Sub
+
+    Private Function 读取当前监听(ByRef s As 声航监听快照) As Boolean
+        s = New 声航监听快照()
+        If 取播放器 Is Nothing Then Return False
+        Return 声航监听.读取(取播放器(), s)
+    End Function
+
+    Private Sub 同步场景页()
+        场景页控件.同步(当前场景, 当前监听快照, 有当前监听快照, 当前元素电平列表, 当前元素)
     End Sub
 
     Private Function 无场景说明() As String
@@ -948,6 +957,7 @@ Friend NotInheritable Class Form声航
         增益条.Value = Math.Clamp(CDbl(当前元素.增益Db), 增益条.Minimum, 增益条.Maximum)
         更新增益控件()
         同步监听状态()
+        同步场景页()
     End Sub
 
     Private Sub 更新增益控件()
@@ -1123,128 +1133,6 @@ Friend NotInheritable Class Form声航
                     If Not 页面.IsDisposed Then 页面.Dispose()
                 Next
             End If
-        End If
-        MyBase.Dispose(disposing)
-    End Sub
-End Class
-
-''' <summary>极坐标舞台：只画报告过的方位；没有坐标的源放在外圈并标记“未定位”。</summary>
-Friend NotInheritable Class 声航舞台控件
-    Inherits Control
-
-    Private ReadOnly 轴字体 As New Font("Microsoft YaHei UI", 8.0F)
-    Private ReadOnly 源字体 As New Font("Microsoft YaHei UI", 8.0F)
-    Private ReadOnly 未定位字体 As New Font("Microsoft YaHei UI", 7.0F)
-    Private ReadOnly 空场景字体 As New Font("Microsoft YaHei UI", 13.0F)
-
-    <DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)>
-    Friend Property 场景 As 声航场景
-
-    Friend Sub New()
-        DoubleBuffered = True
-        BackColor = Color.FromArgb(12, 15, 20)
-        SetStyle(ControlStyles.ResizeRedraw Or ControlStyles.OptimizedDoubleBuffer Or
-                 ControlStyles.AllPaintingInWmPaint Or ControlStyles.UserPaint, True)
-    End Sub
-
-    Protected Overrides Sub OnPaint(e As PaintEventArgs)
-        MyBase.OnPaint(e)
-        Dim g = e.Graphics
-        g.SmoothingMode = SmoothingMode.AntiAlias
-        g.TextRenderingHint = Drawing.Text.TextRenderingHint.ClearTypeGridFit
-        g.Clear(BackColor)
-
-        Dim 中心 As New PointF(ClientSize.Width * 0.48F, ClientSize.Height * 0.5F)
-        Dim 半径 = Math.Max(80.0F, Math.Min(ClientSize.Width * 0.42F, ClientSize.Height * 0.42F))
-        Using 网格笔 As New Pen(Color.FromArgb(48, 90, 160), 1.0F)
-            For Each 比例 In {0.33F, 0.66F, 1.0F}
-                g.DrawEllipse(网格笔, 中心.X - 半径 * 比例, 中心.Y - 半径 * 比例,
-                    半径 * 比例 * 2, 半径 * 比例 * 2)
-            Next
-            g.DrawLine(网格笔, 中心.X - 半径, 中心.Y, 中心.X + 半径, 中心.Y)
-            g.DrawLine(网格笔, 中心.X, 中心.Y - 半径, 中心.X, 中心.Y + 半径)
-        End Using
-
-        Using 轴笔 As New Pen(Color.FromArgb(70, 130, 210), 1.0F)
-            g.DrawLine(轴笔, 中心.X, 中心.Y, 中心.X, 中心.Y - 半径)
-            g.DrawString("前", 轴字体, Brushes.SlateGray,
-                中心.X + 6, 中心.Y - 半径 - 2)
-            g.DrawString("L", 轴字体, Brushes.SlateGray,
-                中心.X - 半径 - 14, 中心.Y - 6)
-            g.DrawString("R", 轴字体, Brushes.SlateGray,
-                中心.X + 半径 + 4, 中心.Y - 6)
-        End Using
-
-        ' 听者
-        Using 听者刷 As New SolidBrush(Color.FromArgb(120, 235, 240))
-            g.FillEllipse(听者刷, 中心.X - 5, 中心.Y - 5, 10, 10)
-        End Using
-
-        If 场景 Is Nothing OrElse 场景.源列表.Count = 0 Then
-            Dim 文案 = If(场景 IsNot Nothing AndAlso 场景.路由 = 声航路由.锁定,
-                "需要授权模块", "无可用空间源")
-            Dim 大小 = g.MeasureString(文案, 空场景字体)
-            g.DrawString(文案, 空场景字体, Brushes.SlateGray,
-                中心.X - 大小.Width / 2, 中心.Y + 42)
-            Return
-        End If
-
-        Dim 无坐标计数 As Integer = 0
-        For Each 源 In 场景.源列表
-            Dim 有坐标 = 源.极坐标 OrElse Math.Abs(源.位置X) + Math.Abs(源.位置Y) + Math.Abs(源.位置Z) > 0.0001F
-            Dim x, y As Single
-            If 有坐标 Then
-                Dim 方位, 仰角 As Single
-                If 源.极坐标 Then
-                    方位 = 源.方位角 : 仰角 = 源.仰角
-                Else
-                    方位 = CSng(Math.Atan2(源.位置X, 源.位置Z) * 180.0 / Math.PI)
-                    仰角 = CSng(Math.Asin(Math.Clamp(源.位置Y, -1.0F, 1.0F)) * 180.0 / Math.PI)
-                End If
-                Dim 距离 = Math.Min(1.0F, Math.Abs(仰角) / 90.0F)
-                Dim 水平 = CSng(Math.Cos(仰角 * Math.PI / 180.0)) * (1.0F - 0.15F * 距离)
-                x = 中心.X + CSng(Math.Sin(方位 * Math.PI / 180.0)) * 半径 * 水平
-                y = 中心.Y - CSng(Math.Sin(仰角 * Math.PI / 180.0)) * 半径
-            Else
-                无坐标计数 += 1
-                Dim 角度 = -90.0 + 无坐标计数 * 28.0
-                x = 中心.X + CSng(Math.Cos(角度 * Math.PI / 180.0)) * 半径 * 0.92F
-                y = 中心.Y + CSng(Math.Sin(角度 * Math.PI / 180.0)) * 半径 * 0.92F
-            End If
-
-            Dim 颜色 = 源类型颜色(源.类型)
-            Using 线笔 As New Pen(Color.FromArgb(90, 颜色), 1.0F)
-                g.DrawLine(线笔, 中心, New PointF(x, y))
-            End Using
-            Using 刷 As New SolidBrush(颜色)
-                g.FillEllipse(刷, x - 5, y - 5, 10, 10)
-            End Using
-            g.DrawString(源.简短名称, 源字体, Brushes.Gainsboro,
-                x + 8, y - 7)
-            If Not 有坐标 Then
-                g.DrawString("未定位", 未定位字体, Brushes.SlateGray,
-                    x + 8, y + 6)
-            End If
-        Next
-    End Sub
-
-    Private Shared Function 源类型颜色(类型 As 声航源类型) As Color
-        Select Case 类型
-            Case 声航源类型.对象 : Return Color.FromArgb(255, 120, 120)
-            Case 声航源类型.声床 : Return Color.FromArgb(120, 210, 170)
-            Case 声航源类型.HOA : Return Color.FromArgb(255, 200, 100)
-            Case Else : Return Color.FromArgb(150, 160, 220)
-        End Select
-    End Function
-
-    Private 已释放字体 As Boolean
-    Protected Overrides Sub Dispose(disposing As Boolean)
-        If disposing AndAlso Not 已释放字体 Then
-            已释放字体 = True
-            轴字体.Dispose()
-            源字体.Dispose()
-            未定位字体.Dispose()
-            空场景字体.Dispose()
         End If
         MyBase.Dispose(disposing)
     End Sub
