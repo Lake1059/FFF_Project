@@ -3777,6 +3777,7 @@ FFFResult PlayerSession::GetPresentPacingStatus(
     status.holdWithinRounding = pacing.holdWithinRounding;
     status.holdWorstDeviationRefreshes = pacing.holdWorstDeviationRefreshes;
     status.neverCompositedPresents = pacing.neverCompositedPresents;
+    status.vrrState = pacing.vrrState;
     status.displayRateDiscardedFrames = displayRateDiscardedFrames_.load(std::memory_order_relaxed);
     return FFFResult::Success;
 }
@@ -8176,33 +8177,6 @@ void PlayerSession::EvaluateDecoderLoad() noexcept {
     const auto sourceFps = SourceVideoFrameRate(format_, videoStream_);
     const auto seconds = static_cast<double>(elapsed) / 10'000'000.0;
     const auto presentedFps = static_cast<double>(presentedDelta) / seconds;
-    static const bool perfTrace = [] {
-        wchar_t value[8]{};
-        const auto written = GetEnvironmentVariableW(L"FFF3FP_PERF_TRACE", value,
-            ARRAYSIZE(value));
-        return written > 0 && value[0] == L'1';
-    }();
-    if (perfTrace) {
-        FFF3FPVideoRenderDiagnostics diag{};
-        videoRenderer_.GetVideoRenderDiagnostics(diag);
-        const auto perFrameMs = [&](const std::uint64_t value) {
-            return diag.bridgeFrames != 0
-                ? static_cast<double>(value) / static_cast<double>(diag.bridgeFrames) / 10000.0
-                : 0.0;
-        };
-        std::fprintf(stderr,
-            "[perf] presented=%.2ffps decodedDelta=%llu presentedDelta=%llu droppedDelta=%llu "
-            "bridgeFrames=%llu process=%.2fms sourceWait=%.2fms consumedWait=%.2fms "
-            "blt=%.2fms signal=%.2fms flush=%.2fms ringWaits=%llu\n",
-            presentedFps, static_cast<unsigned long long>(decodedDelta),
-            static_cast<unsigned long long>(presentedDelta),
-            static_cast<unsigned long long>(droppedDelta),
-            static_cast<unsigned long long>(diag.bridgeFrames),
-            perFrameMs(diag.bridgeProcess100ns), perFrameMs(diag.bridgeSourceWait100ns),
-            perFrameMs(diag.bridgeConsumedWait100ns), perFrameMs(diag.bridgeBltCall100ns),
-            perFrameMs(diag.bridgeReadySignal100ns), perFrameMs(diag.bridgeFlush100ns),
-            static_cast<unsigned long long>(diag.bridgeRingWaits));
-    }
 
     // Two conditions must hold before spending a reopen:
     //  1. Playback is actually missing the source rate.

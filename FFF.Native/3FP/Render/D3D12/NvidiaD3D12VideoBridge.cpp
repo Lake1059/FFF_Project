@@ -69,20 +69,6 @@ NvidiaD3D12VideoBridge::~NvidiaD3D12VideoBridge() {
         context_->ClearState();
         context_->Flush();
     }
-    wchar_t trace[8]{};
-    if (GetEnvironmentVariableW(L"FFF3FP_NV_BRIDGE_TRACE", trace, ARRAYSIZE(trace)) > 0 &&
-        trace[0] == L'1' && stats_.frames != 0) {
-        const auto ms = [](const UINT64 value) {
-            return static_cast<double>(value) / 10000.0;
-        };
-        std::fprintf(stderr,
-            "[nvbridge] frames=%llu processMs=%.3f sourceWaitMs=%.3f consumedWaitMs=%.3f "
-            "bltCallMs=%.3f readySignalMs=%.3f flushMs=%.3f ringWaits=%llu\n",
-            static_cast<unsigned long long>(stats_.frames), ms(stats_.processCpu100ns),
-            ms(stats_.sourceWait100ns), ms(stats_.consumedWait100ns),
-            ms(stats_.bltCall100ns), ms(stats_.readySignal100ns), ms(stats_.flush100ns),
-            static_cast<unsigned long long>(stats_.ringWaits));
-    }
     // Wait for the presentation queue before dropping surfaces it may sample.
     // At shutdown a stuck consumer must not keep the process alive forever;
     // after the forced wait the handles are released with the rest of the
@@ -419,22 +405,6 @@ HRESULT NvidiaD3D12VideoBridge::RebuildProcessor(ID3D11Texture2D* input,
     }
     if (vsr && FAILED(FFF3FP::NvidiaVideo::SetSuperResolution(videoContext_.Get(),
             processor_.Get(), true))) return E_FAIL;
-    if (!vsr && !hdr && !hdrRgb) {
-        // The baseline path consumes the output directly as gamma-encoded RGB.
-        // The video processor's default output is studio-range RGB, which makes
-        // full-range UI/video highlights look crushed; request full-range
-        // BT.709 output and matching studio-range BT.709 input explicitly.
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outputSpace{};
-        outputSpace.Usage = 0;       // playback
-        outputSpace.RGB_Range = 0;   // full range
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inputSpace{};
-        inputSpace.Usage = 0;
-        inputSpace.YCbCr_Matrix = 1;  // BT.709
-        inputSpace.Nominal_Range = 1; // 16-235
-        videoContext_->VideoProcessorSetOutputColorSpace(processor_.Get(), &outputSpace);
-        videoContext_->VideoProcessorSetStreamColorSpace(processor_.Get(), 0, &inputSpace);
-    }
-
     inputTexture_ = input;
     inputFormat_ = inputFormat;
     inputWidth_ = sourceWidth;
@@ -545,10 +515,10 @@ HRESULT NvidiaD3D12VideoBridge::Process(ID3D12Resource* source, const HANDLE sou
         status_.vsrNotUpscaling = true;
         status_.lastStage = "VSR target is not an upscale";
     }
-    // Baseline RGB conversion is deliberately SDR-only. PQ/HLG sources need
-    // the shader's transfer/gamut path; the video processor's RGB output is
-    // useful only when the result is ordinary gamma-encoded SDR.
-    const bool rgb = request.rgbRequested && request.sourceSdr && !hdr && !vsr;
+    // Baseline SDR YUV->RGB through the fixed-function VP is removed by design:
+    // SDR frames go straight to the three-plane shader, which performs the
+    // single YUV->RGB / gamma-linearization pass into the FP16 scRGB chain.
+    const bool rgb = false;
     const bool hdrRgb = request.hdrRgbRequested && !request.sourceSdr &&
         request.hdrOutputAvailable && !hdr && !vsr &&
         !hdrRgbRejected_ && !workerHdrRgbRejected_.load(std::memory_order_acquire);
@@ -564,9 +534,7 @@ HRESULT NvidiaD3D12VideoBridge::Process(ID3D12Resource* source, const HANDLE sou
     if (request.sourceWidth == 0 || request.sourceHeight == 0) return S_FALSE;
 
     const auto outputFormat = hdr ? DXGI_FORMAT_R10G10B10A2_UNORM :
-        hdrRgb ? DXGI_FORMAT_R16G16B16A16_FLOAT :
-        rgb ? (sourceDesc.Format == DXGI_FORMAT_P010 ? DXGI_FORMAT_R10G10B10A2_UNORM :
-            DXGI_FORMAT_B8G8R8A8_UNORM) : sourceDesc.Format;
+        hdrRgb ? DXGI_FORMAT_R16G16B16A16_FLOAT : sourceDesc.Format;
     // Four HDR slots keep the producer from serializing behind the long TrueHDR
     // Blt; the SDR path keeps its historical three-slot ring.
     const UINT outputCount = hdr || hdrRgb ? 4u : 3u;
