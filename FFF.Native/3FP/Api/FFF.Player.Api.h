@@ -1149,6 +1149,17 @@ FFF3FP_API FFFResult FFF3FP_SetVrrConfig(FFF3FPHandle player,
 // the eye when it works and invisible when it does not; the two numbers that decide its
 // behaviour (the panel refresh rate, and whether the grid has been calibrated yet) were
 // previously only assertable from inside the renderer.
+// Read-only VRR state classification, reported on FFF3FPPresentPacingStatus::vrrState.
+// The capability gate rejects only an explicit possible=0; an unknown capability stays
+// fail-open and is reported as FFF3FP_VRR_STATE_UNKNOWN so the missing evidence stays
+// visible instead of being mistaken for a supported panel.
+enum FFF3FPVrrState {
+    FFF3FP_VRR_STATE_UNSUPPORTED = 0, // panel reports possible=0: explicitly not VRR-capable
+    FFF3FP_VRR_STATE_OS_OFF = 1,      // panel supports it, but the Windows variable-refresh toggle is off
+    FFF3FP_VRR_STATE_DRIVER_OFF = 2,  // OS on/unknown, but the driver has not requested/enabled VRR
+    FFF3FP_VRR_STATE_ACTIVE = 3,      // driver enabled and the panel reports in VRR mode
+    FFF3FP_VRR_STATE_UNKNOWN = 4      // no capability source readable; fail-open, evidence missing
+};
 struct FFF3FPPresentPacingStatus {
     std::uint32_t size;
     std::uint32_t version; // == PlayerApiVersion
@@ -1214,6 +1225,9 @@ struct FFF3FPPresentPacingStatus {
     // It is what makes the two hold readings above interpretable: a hold spanning k flips is
     // legitimate when k-1 of them are in here, and a hitch when this counter says otherwise.
     std::uint64_t neverCompositedPresents;
+    // FFF3FPVrrState classification of the current VRR capability/driver/OS state.
+    // Read-only diagnostic; does not by itself switch the present path.
+    std::uint32_t vrrState;
 };
 FFF3FP_API FFFResult FFF3FP_GetPresentPacingStatus(FFF3FPHandle player,
     FFF3FPPresentPacingStatus* status) noexcept;
