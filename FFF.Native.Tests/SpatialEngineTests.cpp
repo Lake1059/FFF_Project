@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -239,6 +240,167 @@ void TestBinauralHeadphone() {
 }
 
 
+bool SamePcm(const SpatialRenderBuffer& a, const SpatialRenderBuffer& b) {
+    if (a.Channels() != b.Channels() || a.Frames() != b.Frames()) return false;
+    for (std::uint32_t c = 0; c < a.Channels(); ++c)
+        for (std::uint32_t i = 0; i < a.Frames(); ++i)
+            if (!Near(a.Plane(c)[i], b.Plane(c)[i], 1.0e-6f)) return false;
+    return true;
+}
+
+float EarEnergy(const SpatialRenderBuffer& output, const std::uint32_t ear) {
+    float energy = 0.0f;
+    for (std::uint32_t i = 0; i < output.Frames(); ++i)
+        energy += output.Plane(ear)[i] * output.Plane(ear)[i];
+    return energy;
+}
+
+void TestListenerRotation() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout7_1_4, 12), error), "configure rotation bus");
+    BedFixture fixture(LayoutId::Mono, {1.0f}, 8);
+    auto& object = fixture.frame.elements.front();
+    object.type = ElementType::Object;
+    object.position = {0.0f, 0.0f, 1.0f};
+    SpatialRenderBuffer output, zero;
+    Check(engine.Process(fixture.frame, zero, error), "render zero-pose object");
+    Check(engine.SetMonitorRotation(0, 0, 0, error) &&
+        engine.Process(fixture.frame, output, error) && SamePcm(output, zero),
+        "explicit zero pose preserves PCM");
+    Check(engine.SetMonitorRotation(90, 0, 0, error) &&
+        engine.Process(fixture.frame, output, error), "render positive yaw");
+    Check(output.Plane(6)[0] > output.Plane(7)[0] && output.Plane(6)[0] > output.Plane(2)[0],
+        "positive yaw moves world front to listener left");
+    Check(engine.SetMonitorRotation(-90, 0, 0, error) &&
+        engine.Process(fixture.frame, output, error), "render negative yaw");
+    Check(output.Plane(7)[0] > output.Plane(6)[0], "negative yaw moves world front right");
+    Check(engine.SetMonitorRotation(0, -60, 0, error) &&
+        engine.Process(fixture.frame, output, error), "render pitch looking down");
+    Check(output.Plane(8)[0] + output.Plane(9)[0] > output.Plane(0)[0] + output.Plane(1)[0],
+        "looking down raises world-front source in listener space");
+    object.position = {0.0f, 1.0f, 0.0f};
+    Check(engine.SetMonitorRotation(0, 60, 0, error) &&
+        engine.Process(fixture.frame, output, error), "render pitch looking up");
+    Check(output.Plane(2)[0] > output.Plane(8)[0] && output.Plane(2)[0] > output.Plane(10)[0],
+        "looking up brings world-up source toward the front");
+    Check(engine.SetMonitorRotation(0, 0, 90, error) &&
+        engine.Process(fixture.frame, output, error), "render positive roll");
+    Check(output.Plane(6)[0] > output.Plane(7)[0], "right-ear-down roll moves world up left");
+    Check(engine.SetMonitorRotation(0, 0, -90, error) &&
+        engine.Process(fixture.frame, output, error), "render negative roll");
+    Check(output.Plane(7)[0] > output.Plane(6)[0], "negative roll moves world up right");
+    const auto pose = engine.MonitorRotation();
+    Check(!engine.SetMonitorRotation(std::numeric_limits<float>::quiet_NaN(), 0, 0, error) &&
+        !engine.SetMonitorRotation(0, std::numeric_limits<float>::infinity(), 0, error) &&
+        !engine.SetMonitorRotation(0, 0, 181, error) &&
+        engine.MonitorRotation().rollDegrees == pose.rollDegrees,
+        "invalid poses preserve the previous rotation");
+    Check(!engine.Snapshot().capabilities.headTracking, "manual pose does not advertise a sensor");
+
+    object.type = ElementType::Bed;
+    object.layout = LayoutId::Mono;
+    Check(engine.SetMonitorRotation(90, 0, 0, error) &&
+        engine.Process(fixture.frame, output, error) && output.Plane(6)[0] > output.Plane(7)[0],
+        "bed directions use the same inverse listener yaw");
+    BedFixture lfe(LayoutId::Layout5_1, {0.0f, 0.0f, 0.0f, 0.25f, 0.0f, 0.0f}, 8);
+    Check(engine.Process(lfe.frame, output, error) && Near(output.Plane(3)[0], 0.25f),
+        "listener rotation preserves nondirectional LFE");
+
+    // Pure world-front first-order Z. Positive yaw must evaluate a larger
+    // positive field at the listener's left than at the listener's right.
+    BedFixture hoa(LayoutId::Unknown, {0.0f, 0.0f, 1.0f, 0.0f}, 8);
+    hoa.frame.elements.front().type = ElementType::Hoa;
+    hoa.frame.elements.front().hoaOrder = 1;
+    Check(engine.Process(hoa.frame, output, error) && output.Plane(6)[0] > 0.0f &&
+        output.Plane(7)[0] < 0.0f, "HOA evaluates inverse placement with the same yaw sign");
+    Check(engine.SetMonitorRotation(0, -90, 0, error) &&
+        engine.Process(hoa.frame, output, error) && output.Plane(8)[0] > 0.0f &&
+        output.Plane(9)[0] > 0.0f, "HOA pitch agrees with object placement");
+    hoa.data[2].assign(8, 0.0f);
+    hoa.data[1].assign(8, 1.0f);
+    Check(engine.SetMonitorRotation(0, 0, 90, error) &&
+        engine.Process(hoa.frame, output, error) && output.Plane(6)[0] > 0.0f &&
+        output.Plane(7)[0] < 0.0f, "HOA roll agrees with object placement");
+}
+
+void TestHeadphoneRotationAndPreBinaural() {
+    SpatialEngine left, right;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.headphone = true;
+    std::string error;
+    Check(left.Configure(config, error) && right.Configure(config, error), "configure rotated headphones");
+    BedFixture fixture(LayoutId::Mono, {0.25f}, 256);
+    fixture.frame.elements.front().type = ElementType::Object;
+    fixture.frame.elements.front().position = {0.0f, 0.0f, 1.0f};
+    SpatialRenderBuffer a, b;
+    Check(left.SetMonitorRotation(90, 0, 0, error) && right.SetMonitorRotation(-90, 0, 0, error) &&
+        left.Process(fixture.frame, a, error) && right.Process(fixture.frame, b, error),
+        "render opposite headphone poses");
+    Check(EarEnergy(a, 0) > EarEnergy(a, 1) && EarEnergy(b, 1) > EarEnergy(b, 0),
+        "headphone ear energy follows listener yaw");
+
+    SpatialEngine bypass;
+    config.bassManagement = true;
+    Check(bypass.Configure(config, error), "configure pre-binaural bypass");
+    Check(bypass.SetMonitorRotation(90, 45, -30, error), "set bypass pose");
+    SpeakerCalibration calibration;
+    calibration.id = SpeakerId::FrontLeft;
+    calibration.enabled = false;
+    calibration.trimDb = -24;
+    calibration.delayMs = 2;
+    bypass.SetSpeakerCalibration(calibration);
+    Check(!bypass.PrepareSofa(L"relative-missing.sofa", error), "request unavailable SOFA for bypass");
+    BedFixture binaural(LayoutId::Stereo, {0.25f, -0.125f}, 96);
+    binaural.frame.preSpatialized = PreSpatializedMode::Binaural;
+    Check(bypass.Process(binaural.frame, a, error), "render already binaural input");
+    bool exact = true;
+    for (std::uint32_t i = 0; i < a.Frames(); ++i)
+        exact &= a.Plane(0)[i] == 0.25f && a.Plane(1)[i] == -0.125f;
+    Check(exact, "pre-binaural samples bypass pose, SOFA, bass and physical calibration");
+    const auto status = bypass.SofaStatus();
+    Check(!status.active && status.reason.find("Pre-spatialized") != std::string::npos,
+        "pre-binaural SOFA status reports bypass");
+}
+
+void TestSofaUnavailableAndRollback() {
+    SpatialEngine fallback, baseline;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.headphone = true;
+    std::string error;
+    Check(fallback.Configure(config, error) && baseline.Configure(config, error), "configure SOFA fallback");
+    Check(!fallback.PrepareSofa(L"relative-missing.sofa", error) && !error.empty(),
+        "missing SOFA has an explicit preparation failure");
+    const auto missing = fallback.SofaStatus();
+    Check(missing.requested && !missing.ready && !missing.active && missing.reprepareRequired &&
+        !missing.reason.empty(), "missing SOFA reports requested fallback and retry state");
+    BedFixture fixture(LayoutId::Layout5_1, {0.5f, 0.25f, 0.1f, 0.05f, 0.0f, 0.0f}, 256);
+    SpatialRenderBuffer expected, actual;
+    fallback.BeginSpatialBatch();
+    Check(fallback.Process(fixture.frame, actual, error), "render parametric trial after SOFA failure");
+    Check(fallback.Meters().channelCount == 0 && fallback.Snapshot().elements.empty(),
+        "trial does not publish monitor snapshots");
+    fallback.DiscardSpatialBatch();
+    Check(!fallback.ProgrammeMeters().channelCount && fallback.ElementLoudness().empty(),
+        "discarded trial does not advance reference or element loudness");
+    Check(fallback.Process(fixture.frame, actual, error) && baseline.Process(fixture.frame, expected, error) &&
+        SamePcm(actual, expected), "discard rolls back parametric filter history exactly");
+    Check(fallback.SofaStatus().reason == missing.reason, "fallback retains its preparation failure reason");
+    fallback.Flush();
+    Check(!fallback.SofaStatus().ready && fallback.SofaStatus().reprepareRequired,
+        "flush requires serial worker preparation");
+    fallback.Reset();
+    Check(!fallback.SofaStatus().active && fallback.SofaStatus().requested &&
+        fallback.SofaStatus().reprepareRequired, "reset retains requested SOFA but invalidates the graph");
+    config.headphone = false;
+    Check(fallback.Configure(config, error) && !fallback.PrepareSofa(L"relative-missing.sofa", error),
+        "speaker endpoint rejects SOFA preparation");
+    fallback.DisableSofa();
+    const auto disabled = fallback.SofaStatus();
+    Check(!disabled.requested && !disabled.ready && !disabled.active && !disabled.reprepareRequired,
+        "SOFA disable clears requested and retry state");
+}
+
 void TestElementGain() {
     SpatialEngine engine;
     std::string error;
@@ -323,6 +485,7 @@ void TestElementLoudness() {
     SpatialEngine engine;
     std::string error;
     Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error), "configure element loudness");
+    engine.SetElementLoudnessEnabled(true);
 
     constexpr int frames = 48000;
     std::vector<float> loud(static_cast<std::size_t>(frames));
@@ -369,6 +532,130 @@ void TestElementLoudness() {
         Check(loudResult->truePeakDbtp > quietResult->truePeakDbtp + 18.0f,
             "element true peak tracks each element independently");
     }
+}
+
+void TestElementLoudnessSubscription() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure element loudness subscription");
+    constexpr int frames = 4800; // 100 ms: the detailed meter needs four accepted blocks.
+    std::vector<float> tone(frames);
+    for (int i = 0; i < frames; ++i) tone[i] = 0.25f * std::sin(0.13f * i);
+    BedFixture fixture(LayoutId::Stereo, {tone, tone}, frames);
+    SpatialRenderBuffer output;
+    const auto render = [&] {
+        Check(engine.Process(fixture.frame, output, error), "render element subscription block");
+        fixture.frame.pts += 1'000'000;
+    };
+    const auto detail = [&] {
+        const auto table = engine.ElementLoudness();
+        Check(table.size() == 1, "subscribed detail contains the active element");
+        return table.empty() ? SpatialElementLoudness{} : table.front();
+    };
+    for (int i = 0; i < 8; ++i) render();
+    Check(engine.ElementLoudness().empty(), "element detailed loudness is disabled by default");
+    const auto peaks = engine.ElementMeters();
+    Check(peaks.size() == 1 && peaks.front().peak > 0.24f && peaks.front().rms > 0.1f,
+        "default-disabled detailed loudness leaves element peak and RMS active");
+    Check(engine.ProgrammeMeters().valid && engine.LoudnessMeters().valid,
+        "programme and monitor loudness run without an element subscription");
+
+    engine.SetElementLoudnessEnabled(true);
+    for (auto& plane : fixture.data)
+        for (auto& sample : plane) sample *= 0.1f;
+    render();
+    const auto partial = detail();
+    Check(!partial.valid && partial.blockCount == 0 && partial.truePeakDbtp < -30.0f,
+        "enabling starts a partial run without earlier loud blocks or peak hold");
+    engine.SetElementLoudnessEnabled(true);
+    for (int i = 0; i < 3; ++i) render();
+    const auto first = detail();
+    Check(first.valid && first.blockCount == 1,
+        "repeating enable preserves the first partial 400 ms window");
+
+    engine.SetElementGain(1, -6.0f);
+    engine.SetElementMute(1, true);
+    engine.SetElementSolo(1, true);
+    render();
+    const auto edited = detail();
+    Check(edited.valid && edited.blockCount == first.blockCount + 1,
+        "gain mute and solo edits preserve detailed loudness history");
+    const auto muted = engine.ElementMeters();
+    Check(muted.size() == 1 && muted.front().mute && muted.front().peak > 0.01f &&
+        engine.Meters().outputPeak == 0.0f,
+        "muted element retains pre-mute detail and activity while output is silent");
+
+    const auto programmeBefore = engine.ProgrammeMeters();
+    const auto monitorBefore = engine.LoudnessMeters();
+    engine.SetElementLoudnessEnabled(false);
+    Check(engine.ElementLoudness().empty(), "disabling immediately clears element detail");
+    Check(engine.ProgrammeMeters().blockCount == programmeBefore.blockCount &&
+        Near(engine.ProgrammeMeters().maxTruePeakDbtp, programmeBefore.maxTruePeakDbtp) &&
+        engine.LoudnessMeters().blockCount == monitorBefore.blockCount,
+        "element subscription does not reset programme or monitor histories");
+    for (int i = 0; i < 4; ++i) render();
+    engine.FlushTruePeak();
+    Check(engine.ElementLoudness().empty(), "disabled render and tail drain do not recreate detail");
+    engine.SetElementLoudnessEnabled(true);
+    render();
+    const auto restarted = detail();
+    Check(!restarted.valid && restarted.blockCount == 0,
+        "reenabling discards the earlier subscribed and unsubscribed histories");
+}
+
+void TestElementLoudnessBatchSubscription() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure element batch subscription");
+    constexpr int frames = 19200;
+    std::vector<float> tone(frames);
+    for (int i = 0; i < frames; ++i) tone[i] = 0.1f * std::sin(0.13f * i);
+    BedFixture fixture(LayoutId::Stereo, {tone, tone}, frames);
+    SpatialRenderBuffer output;
+    const auto render = [&] {
+        Check(engine.Process(fixture.frame, output, error), "render trial element subscription block");
+        fixture.frame.pts += 4'000'000;
+    };
+
+    engine.BeginSpatialBatch();
+    render(); // Rendered while unsubscribed: enabling before adoption must not backfill it.
+    engine.SetElementLoudnessEnabled(true);
+    engine.CommitSpatialBatch();
+    Check(engine.ElementLoudness().empty() && !engine.ElementMeters().empty(),
+        "enabling at commit does not adopt pre-subscription detail PCM");
+    engine.BeginSpatialBatch();
+    render();
+    Check(engine.ElementLoudness().empty(), "unadopted subscribed PCM has no visible detail");
+    engine.DiscardSpatialBatch();
+    Check(engine.ElementLoudness().empty(), "discarded trial does not create detailed meters");
+
+    engine.BeginSpatialBatch();
+    render();
+    engine.SetElementLoudnessEnabled(false);
+    engine.SetElementLoudnessEnabled(true);
+    engine.CommitSpatialBatch();
+    Check(engine.ElementLoudness().empty(),
+        "subscription transitions remove pending PCM captured for an earlier subscription");
+    engine.BeginSpatialBatch();
+    render();
+    engine.SetElementLoudnessEnabled(true);
+    engine.CommitSpatialBatch();
+    auto table = engine.ElementLoudness();
+    Check(table.size() == 1 && table.front().valid && table.front().blockCount == 1,
+        "idempotent enable preserves subscribed pending PCM until adoption");
+
+    engine.BeginSpatialBatch();
+    render();
+    engine.DiscardSpatialBatch();
+    table = engine.ElementLoudness();
+    Check(table.size() == 1 && table.front().blockCount == 1,
+        "discarding later trial preserves accepted detailed history");
+    engine.BeginSpatialBatch();
+    render();
+    engine.CommitSpatialBatch();
+    table = engine.ElementLoudness();
+    Check(table.size() == 1 && table.front().blockCount == 5,
+        "only accepted subscribed trial PCM advances detailed 100 ms gates");
 }
 
 void TestSpeakerCalibration() {
@@ -457,6 +744,384 @@ void TestLoudnessMeter() {
     Check(engine.Snapshot().capabilities.loudness, "loudness capability is exposed");
 }
 
+void TestProgrammeSplit() {
+    std::string error;
+    SpatialEngine baseline, monitor;
+    auto config = Config(LayoutId::Stereo, 2);
+    Check(baseline.Configure(config, error), "configure programme reference");
+    config.headphone = true;
+    config.masterGainDb = -8.0f;
+    config.monoMonitor = true;
+    config.limiter = true;
+    Check(monitor.Configure(config, error), "configure different listening target");
+    monitor.SetElementSolo(1, true);
+    monitor.SetElementGain(1, -24.0f);
+    monitor.SetNormalizationGainDb(-4.0f);
+    Check(monitor.SetMonitorRotation(90, 35, -20, error), "rotate monitor independently of programme");
+    constexpr int n = 4800;
+    std::vector<float> tone(n);
+    for (int i = 0; i < n; ++i) tone[i] = 0.25f * std::sin(0.13f * i);
+    BedFixture fixture(LayoutId::Stereo, {tone, tone}, n);
+    fixture.frame.elements[0].gainDb = -6.0f;
+    auto second = fixture.frame.elements[0];
+    second.id = 2;
+    fixture.frame.elements.push_back(second);
+    SpatialRenderBuffer a, b;
+    for (int i = 0; i < 6; ++i) {
+        fixture.frame.pts = static_cast<std::int64_t>(i) * 1'000'000;
+        if (i == 2) monitor.SetElementMute(1, true);
+        if (i == 3) {
+            config.headphone = false;
+            Check(monitor.Configure(config, error), "switch monitor target without programme reset");
+            monitor.SetElementMute(1, true);
+            monitor.SetElementMute(2, true);
+        }
+        Check(baseline.Process(fixture.frame, a, error) && monitor.Process(fixture.frame, b, error),
+            "render both programme paths");
+    }
+    const auto normal = baseline.ProgrammeMeters();
+    const auto observed = monitor.ProgrammeMeters();
+    Check(normal.valid && observed.valid && observed.channelCount == 12 && observed.blockCount == 3,
+        "fixed spatial reference integrates through target switch");
+    Check(Near(normal.integratedLufs, observed.integratedLufs) &&
+        Near(normal.maxTruePeakDbtp, observed.maxTruePeakDbtp), "monitor edits do not change programme");
+    Check(Near(observed.samplePeakDbfs, -12.0206f, 0.01f),
+        "coherent sum includes both elements and authored gain");
+    Check(monitor.Meters().outputPeak == 0.0f && baseline.Meters().outputPeak > 0.2f,
+        "muted monitor differs from reference");
+    fixture.frame.presentation.presentationId = 2;
+    Check(monitor.Process(fixture.frame, b, error) && !monitor.ProgrammeMeters().valid,
+        "presentation change starts a new segment");
+    monitor.ResetProgramme();
+    Check(!monitor.ProgrammeSampleRate() && !monitor.ProgrammeMeters().channelCount,
+        "explicit segment reset clears identity");
+}
+
+void TestProgrammeBatchCallbacks() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure programme batch callbacks");
+    constexpr std::uint32_t frames = 9600;
+    std::vector<float> tone(frames);
+    for (std::uint32_t i = 0; i < frames; ++i) tone[i] = 0.25f * std::sin(0.13f * i);
+    BedFixture fixture(LayoutId::Stereo, {tone, tone}, frames);
+    SpatialRenderBuffer output;
+    struct Reference {
+        std::int64_t pts;
+        std::uint32_t frames, rate, channels;
+        LoudnessSnapshot snapshot;
+    };
+    std::vector<Reference> adopted;
+    const ProgrammeFrameCallback capture = [&](const std::int64_t pts,
+        const std::uint32_t count, const std::uint32_t rate, const std::uint32_t channels,
+        const LoudnessSnapshot& snapshot) {
+        // Reading these mutex-protected snapshots also pins the lock-free callback boundary.
+        const auto current = engine.ProgrammeMeters();
+        Check(current.blockCount == snapshot.blockCount && current.channelCount == channels &&
+            engine.ProgrammeSampleRate() == rate, "callback can read the just-advanced programme snapshot");
+        adopted.push_back({pts, count, rate, channels, snapshot});
+    };
+    engine.CommitSpatialBatch(capture);
+    Check(adopted.empty(), "commit without a batch emits no programme callbacks");
+    engine.BeginSpatialBatch();
+    for (int i = 0; i < 2; ++i) {
+        fixture.frame.pts = 30'000'000'000LL + i * 2'000'000LL;
+        Check(engine.Process(fixture.frame, output, error), "render pending programme callback reference");
+    }
+    Check(adopted.empty() && !engine.ProgrammeMeters().channelCount,
+        "pending references do not publish callbacks or programme snapshots");
+    engine.CommitSpatialBatch(capture);
+    Check(adopted.size() == 2, "accepted batch emits one callback per reference");
+    if (adopted.size() == 2) {
+        for (std::size_t i = 0; i < adopted.size(); ++i)
+            Check(adopted[i].pts == 30'000'000'000LL + static_cast<std::int64_t>(i) * 2'000'000LL &&
+                adopted[i].frames == frames && adopted[i].rate == 48000 && adopted[i].channels == 12,
+                "programme callback preserves ordered 64-bit 100ns PTS and reference PCM geometry");
+        Check(!adopted[0].snapshot.valid && adopted[0].snapshot.blockCount == 0 &&
+            adopted[1].snapshot.valid && adopted[1].snapshot.blockCount == 1,
+            "each callback receives its own cumulative snapshot rather than the final batch snapshot");
+    }
+    engine.CommitSpatialBatch(capture);
+    Check(adopted.size() == 2, "repeated commit cannot duplicate programme callbacks");
+    engine.BeginSpatialBatch();
+    Check(engine.Process(fixture.frame, output, error), "render discarded programme callback reference");
+    engine.DiscardSpatialBatch();
+    engine.CommitSpatialBatch(capture);
+    Check(adopted.size() == 2 && engine.ProgrammeMeters().blockCount == 1,
+        "discarded references neither callback nor advance the programme meter");
+    engine.BeginSpatialBatch();
+    Check(engine.Process(fixture.frame, output, error, false), "render unmeasured batch reference");
+    engine.CommitSpatialBatch(capture);
+    engine.BeginSpatialBatch();
+    engine.CommitSpatialBatch(capture);
+    Check(adopted.size() == 2, "unmeasured and empty batches emit no programme callbacks");
+
+    fixture.frame.preSpatialized = PreSpatializedMode::Bed;
+    fixture.frame.pts = -100001;
+    engine.BeginSpatialBatch();
+    Check(engine.Process(fixture.frame, output, error), "render pre-spatialized batch reference");
+    engine.CommitSpatialBatch(capture);
+    Check(adopted.size() == 3 && adopted.back().pts == -100001 && adopted.back().channels == 2 &&
+        adopted.back().snapshot.channelCount == 2 && !adopted.back().snapshot.valid,
+        "pre-spatialized callback keeps signed PTS and the actual two-channel reference layout");
+    engine.BeginSpatialBatch();
+    Check(engine.Process(fixture.frame, output, error), "render reference before programme unsubscribe");
+    engine.SetProgrammeEnabled(false);
+    engine.CommitSpatialBatch(capture);
+    Check(adopted.size() == 3 && !engine.ProgrammeMeters().channelCount,
+        "unsubscribe clears pending references without producing callbacks");
+}
+
+void TestProgrammeRecoveryAndSegments() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Stereo, 2), error), "configure programme recovery");
+    constexpr std::uint32_t frames = 19200;
+    constexpr std::int64_t origin = 50'000'000'000LL;
+    SpatialRenderBuffer pcm;
+    pcm.Resize(2, frames);
+    for (std::uint32_t channel = 0; channel < pcm.Channels(); ++channel)
+        for (std::uint32_t i = 0; i < frames; ++i)
+            pcm.Plane(channel)[i] = 0.25f * std::sin(0.13f * i);
+    struct Reference {
+        std::int64_t pts;
+        std::uint32_t frames, rate;
+        std::uint64_t revision;
+        LoudnessSnapshot snapshot;
+        bool hasTail;
+        LoudnessSnapshot tail;
+    };
+    std::vector<Reference> adopted;
+    const ProgrammeFrameCallback capture = [&](const std::int64_t pts,
+        const std::uint32_t count, const std::uint32_t rate, const std::uint32_t channels,
+        const LoudnessSnapshot& snapshot) {
+        LoudnessSnapshot tail;
+        const bool hasTail = engine.TakeProgrammeTail(tail);
+        Check(channels == 2 && engine.ProgrammeSampleRate() == rate,
+            "PCM recovery callback keeps source geometry");
+        adopted.push_back({pts, count, rate, engine.ProgrammeRevision(), snapshot, hasTail, tail});
+    };
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, origin, capture),
+        "accept first source interval");
+    const auto revision = engine.ProgrammeRevision();
+    Check(adopted.size() == 1 && adopted.back().snapshot.blockCount == 1,
+        "first source interval yields one gated block");
+    engine.Reset(true);
+    auto endpoint = Config(LayoutId::Layout5_1, 6);
+    endpoint.sampleRate = 96000;
+    Check(engine.Configure(endpoint, error) && engine.ProgrammeSampleRate() == 48000 &&
+        engine.ProgrammeRevision() == revision && engine.ProgrammeMeters().blockCount == 1,
+        "device recovery preserves programme meter, source identity and rate");
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, origin, capture) && adopted.size() == 1,
+        "fully replayed recovery interval does not count again");
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, origin + 2'000'000, capture),
+        "accept partially replayed source interval");
+    Check(adopted.size() == 2 && adopted.back().pts == origin + 4'000'000 &&
+        adopted.back().frames == frames / 2 && adopted.back().snapshot.blockCount == 3 &&
+        !adopted.back().hasTail && adopted.back().revision == revision,
+        "partial replay callback describes only the newly measured source suffix");
+    engine.BeginSpatialBatch();
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, origin + 6'000'000, capture),
+        "stage next source interval");
+    engine.DiscardSpatialBatch();
+    Check(adopted.size() == 2 && engine.ProgrammeMeters().blockCount == 3 &&
+        engine.ProgrammeRevision() == revision, "discard leaves source coverage and identity untouched");
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, origin + 6'000'000, capture) &&
+        adopted.size() == 3 && adopted.back().frames == frames && adopted.back().snapshot.blockCount == 7,
+        "retry after discard accepts the complete interval");
+
+    SpatialRenderBuffer shortPcm;
+    shortPcm.Resize(2, 4800);
+    for (std::uint32_t channel = 0; channel < 2; ++channel)
+        for (std::uint32_t i = 0; i < shortPcm.Frames(); ++i)
+            shortPcm.Plane(channel)[i] = pcm.Plane(channel)[i];
+    Check(engine.MeasurePcm(shortPcm, 48000, {1, 1}, false, origin + 20'000'000, capture),
+        "accept source interval following a gap");
+    Check(adopted.size() == 4 && adopted.back().hasTail && adopted.back().tail.blockCount == 7 &&
+        adopted.back().snapshot.blockCount == 7 && adopted.back().snapshot.momentaryLufs == -120.0f &&
+        adopted.back().snapshot.shortTermLufs == -120.0f && adopted.back().revision == revision,
+        "gap publishes prior FIR cutoff before callback and restarts M/S without dropping integrated history");
+    for (int i = 1; i < 4; ++i)
+        Check(engine.MeasurePcm(shortPcm, 48000, {1, 1}, false,
+            origin + 20'000'000 + i * 1'000'000, capture), "accept contiguous post-gap interval");
+    Check(adopted.size() == 7 && adopted.back().snapshot.blockCount == 8 &&
+        adopted.back().snapshot.momentaryLufs > -120.0f,
+        "post-gap momentary gate contains only its four new source blocks");
+    Check(engine.MeasurePcm(shortPcm, 44100, {1, 1}, false, origin, capture),
+        "accept changed source rate at previously covered PTS");
+    Check(adopted.size() == 8 && adopted.back().hasTail && adopted.back().tail.blockCount == 8 &&
+        adopted.back().revision > revision && adopted.back().rate == 44100 &&
+        adopted.back().frames == shortPcm.Frames() && !adopted.back().snapshot.valid,
+        "new source identity drains old FIR, resets coverage and starts a fresh programme meter");
+    LoudnessSnapshot consumed;
+    Check(!engine.TakeProgrammeTail(consumed), "programme tail is consumed once");
+    engine.Reset();
+    Check(!engine.ProgrammeSampleRate() && !engine.ProgrammeMeters().channelCount,
+        "source reset clears programme state and recovery coverage");
+}
+
+void TestProgrammeUnknownPtsIsolation() {
+    SpatialEngine engine, clean;
+    constexpr std::int64_t unknown = std::numeric_limits<std::int64_t>::min();
+    constexpr std::uint32_t frames = 4800;
+    SpatialRenderBuffer pcm;
+    pcm.Resize(2, frames);
+    const auto fill = [&](const float amplitude) {
+        for (std::uint32_t channel = 0; channel < pcm.Channels(); ++channel)
+            for (std::uint32_t i = 0; i < frames; ++i)
+                pcm.Plane(channel)[i] = amplitude * std::sin(0.13f * i);
+    };
+    struct Reference {
+        std::int64_t pts;
+        std::uint64_t revision, epoch, tailRevision;
+        bool hasTail;
+        LoudnessSnapshot snapshot, tail;
+    };
+    std::vector<Reference> adopted;
+    const ProgrammeFrameCallback capture = [&](const std::int64_t pts,
+        const std::uint32_t count, const std::uint32_t rate, const std::uint32_t channels,
+        const LoudnessSnapshot& snapshot) {
+        LoudnessSnapshot tail;
+        std::uint64_t tailRevision = 0;
+        const auto hasTail = engine.TakeProgrammeTail(tail, tailRevision);
+        Check(count == frames && rate == 48000 && channels == 2,
+            "unknown timing keeps accepted source PCM geometry");
+        adopted.push_back({pts, engine.ProgrammeRevision(), engine.ProgrammeEpoch(),
+            tailRevision, hasTail, snapshot, tail});
+    };
+    fill(0.8f);
+    for (int i = 0; i < 32; ++i)
+        Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, i * 1'000'000LL, capture),
+            "integrate timed source before unknown timestamp");
+    const auto timedRevision = engine.ProgrammeRevision();
+    const auto timedEpoch = engine.ProgrammeEpoch();
+    const auto timed = engine.ProgrammeMeters();
+    Check(timed.valid && timed.blockCount == 29 && timed.shortTermLufs > -120.0f,
+        "timed baseline has integrated and short-term history");
+    engine.BeginSpatialBatch();
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, unknown, capture),
+        "stage an untimed reference");
+    engine.DiscardSpatialBatch();
+    Check(engine.ProgrammeRevision() == timedRevision && engine.ProgrammeEpoch() == timedEpoch &&
+        engine.MeasurePcm(pcm, 48000, {1, 1}, false, 0, capture) && adopted.size() == 32,
+        "discarded untimed reference preserves timed identity, epoch and replay coverage");
+
+    fill(1.2f);
+    for (int i = 0; i < 4; ++i) {
+        Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, unknown, capture),
+            "accept untimed reference without replay suppression");
+        Check(adopted.back().pts == unknown && adopted.back().epoch == timedEpoch &&
+            adopted.back().revision > timedRevision,
+            "untimed callback preserves unknown PTS and adopts an isolated revision");
+        Check(adopted.back().hasTail == (i == 0),
+            "only the timed predecessor exports a FIR tail into the untimed callback");
+        if (i == 0) {
+            Check(adopted.back().tailRevision == timedRevision &&
+                adopted.back().tail.blockCount == timed.blockCount &&
+                !adopted.back().snapshot.valid && !adopted.back().snapshot.blockCount &&
+                adopted.back().snapshot.shortTermLufs == -120.0f,
+                "predecessor tail retains its revision while untimed integration starts empty");
+        }
+    }
+    const auto unknownRevision = engine.ProgrammeRevision();
+    Check(adopted.size() == 36 && adopted.back().snapshot.blockCount == 1,
+        "untimed references keep live metering without inheriting timed integrated blocks");
+    engine.FlushTruePeak();
+    fill(0.001f);
+    engine.BeginSpatialBatch();
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, 0, capture),
+        "stage timed restoration after unknown PTS");
+    engine.DiscardSpatialBatch();
+    Check(engine.ProgrammeRevision() == unknownRevision && engine.ProgrammeEpoch() == timedEpoch,
+        "discarded timed restoration cannot advance the logical epoch");
+    for (int i = 0; i < 4; ++i) {
+        Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, i * 1'000'000LL, capture) &&
+            clean.MeasurePcm(pcm, 48000, {1, 1}, false, i * 1'000'000LL),
+            "adopt quiet timed source after unknown timestamp");
+        Check(adopted.back().epoch == timedEpoch + 1 &&
+            adopted.back().revision > unknownRevision && !adopted.back().hasTail,
+            "timed restoration starts one new group without exporting untimed FIR state");
+        const auto actual = adopted.back().snapshot;
+        const auto expected = clean.ProgrammeMeters();
+        Check(actual.valid == expected.valid && actual.blockCount == expected.blockCount &&
+            Near(actual.momentaryLufs, expected.momentaryLufs) &&
+            Near(actual.shortTermLufs, expected.shortTermLufs) &&
+            Near(actual.integratedLufs, expected.integratedLufs) &&
+            Near(actual.loudnessRangeLu, expected.loudnessRangeLu) &&
+            Near(actual.truePeakDbtp, expected.truePeakDbtp) &&
+            Near(actual.maxTruePeakDbtp, expected.maxTruePeakDbtp) &&
+            Near(actual.samplePeakDbfs, expected.samplePeakDbfs),
+            "restored timed meter matches clean integration, filters, LRA and peak holds");
+    }
+    Check(adopted.size() == 40 && adopted.back().snapshot.blockCount == 1 &&
+        engine.MeasurePcm(pcm, 48000, {1, 1}, false, 0, capture) && adopted.size() == 40,
+        "restored source accepts a formerly covered PTS once and suppresses its later replay");
+    engine.ResetProgramme();
+    Check(engine.ProgrammeEpoch() == timedEpoch + 2, "explicit source reset advances the logical epoch");
+}
+
+void TestProgrammeReferenceKindAdoption() {
+    SpatialEngine engine;
+    std::string error;
+    BedFixture fixture(LayoutId::Unknown, {0.1f, 0.1f}, 4800);
+    fixture.frame.preSpatialized = PreSpatializedMode::Bed;
+    SpatialRenderBuffer pcm;
+    Check(SpatialEngine::RenderProgrammeReference(fixture.frame, pcm, error),
+        "render equal-geometry pre-spatialized reference");
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, 0), "accept initial PCM reference kind");
+    const auto pcmRevision = engine.ProgrammeRevision();
+    const auto epoch = engine.ProgrammeEpoch();
+    std::size_t callbacks = 0;
+    const ProgrammeFrameCallback capture = [&](std::int64_t, std::uint32_t,
+        std::uint32_t, std::uint32_t, const LoudnessSnapshot&) { ++callbacks; };
+    engine.BeginSpatialBatch();
+    Check(engine.MeasureSpatialProgramme(fixture.frame, error, capture), "stage spatial reference kind");
+    engine.DiscardSpatialBatch();
+    Check(!callbacks && engine.ProgrammeRevision() == pcmRevision &&
+        engine.MeasurePcm(pcm, 48000, {1, 1}, false, 0, capture) && !callbacks,
+        "discarded spatial trial cannot replace PCM kind or its replay coverage");
+    Check(engine.MeasureSpatialProgramme(fixture.frame, error, capture) && callbacks == 1 &&
+        engine.ProgrammeRevision() > pcmRevision && engine.ProgrammeEpoch() == epoch,
+        "adopted spatial kind splits equal-weight PCM reference at the same timestamp");
+    const auto spatialRevision = engine.ProgrammeRevision();
+    Check(engine.MeasurePcm(pcm, 48000, {1, 1}, false, 0, capture) && callbacks == 2 &&
+        engine.ProgrammeRevision() > spatialRevision && engine.ProgrammeEpoch() == epoch,
+        "accepted fallback PCM splits adopted spatial kind without advancing reset epoch");
+}
+
+void TestStrictProgrammeReference() {
+    BedFixture fixture(LayoutId::Stereo, {0.25f, -0.5f}, 16);
+    fixture.frame.sampleRate = 44100;
+    SpatialRenderBuffer reference;
+    std::string error;
+    Check(!SpatialEngine::RenderProgrammeReference(fixture.frame, reference, error, true) &&
+        !error.empty(), "strict reference rejects incomplete authored gain");
+    fixture.frame.authoredGainComplete = true;
+    Check(SpatialEngine::RenderProgrammeReference(fixture.frame, reference, error, true) &&
+        reference.Channels() == 12 && reference.Frames() == fixture.frame.frames &&
+        Near(reference.Plane(0)[0], 0.25f) && Near(reference.Plane(1)[0], -0.5f),
+        "strict reference renders authored source samples without endpoint resampling");
+    fixture.frame.preSpatialized = PreSpatializedMode::Bed;
+    fixture.frame.elements.front().gainDb = -12.0f;
+    Check(SpatialEngine::RenderProgrammeReference(fixture.frame, reference, error, true) &&
+        reference.Channels() == 2 && Near(reference.Plane(0)[0], 0.25f) &&
+        Near(reference.Plane(1)[0], -0.5f),
+        "pre-spatialized reference preserves source PCM without repeating authored gain");
+    fixture.frame.elements.front().frames = 15;
+    Check(!SpatialEngine::RenderProgrammeReference(fixture.frame, reference, error, true),
+        "strict reference rejects short element PCM");
+    fixture.frame.elements.front().frames = 16;
+    fixture.pointers[1] = nullptr;
+    Check(!SpatialEngine::RenderProgrammeReference(fixture.frame, reference, error, true),
+        "strict reference rejects a missing source plane");
+    fixture.frame.elements.clear();
+    Check(!SpatialEngine::RenderProgrammeReference(fixture.frame, reference, error, true),
+        "strict reference rejects an unexplained empty source frame");
+    fixture.frame.decoderPostProcessTail = true;
+    Check(SpatialEngine::RenderProgrammeReference(fixture.frame, reference, error, true) &&
+        reference.Empty(), "explicit decoder postprocessor tail contributes no invented programme PCM");
+}
+
 void TestTruePeakMeter() {
     SpatialEngine engine;
     std::string error;
@@ -501,6 +1166,73 @@ void TestBassManagement() {
     Check(output.Plane(3)[511] > 0.1f, "bass is routed to LFE");
     Check(output.Plane(0)[511] < 0.1f, "low frequency is removed from FL");
     Check(engine.Snapshot().capabilities.bassManagement, "bass management capability");
+}
+
+void TestPhysicalProcessingOwnership() {
+    std::string error;
+    auto config = Config(LayoutId::Layout5_1, 6);
+    config.bassManagement = true;
+    SpatialEngine baseline, calibrated, owned;
+    Check(baseline.Configure(config, error) && calibrated.Configure(config, error) &&
+        owned.Configure(config, error), "configure physical-processing ownership");
+    SpeakerCalibration sub;
+    sub.id = SpeakerId::LowFrequency;
+    sub.trimDb = -6.0f;
+    calibrated.SetSpeakerCalibration(sub);
+    SpeakerCalibration front;
+    front.id = SpeakerId::FrontLeft;
+    front.trimDb = -12.0f;
+    front.delayMs = 1.0f;
+    owned.SetSpeakerCalibration(front);
+    owned.SetDeviceProcessingEnabled(true);
+    BedFixture fixture(LayoutId::Layout5_1, {0.5f, 0.0f, 0.0f, 0.25f, 0.0f, 0.0f}, 512);
+    SpatialRenderBuffer a, b, c;
+    Check(baseline.Process(fixture.frame, a, error) && calibrated.Process(fixture.frame, b, error),
+        "render bass routing before sub calibration");
+    Check(Near(b.Plane(3)[511], a.Plane(3)[511] * 0.501187f, 1.0e-5f),
+        "sub trim covers original LFE and redirected bass exactly once");
+    Check(owned.Process(fixture.frame, c, error) && Near(c.Plane(0)[0], 0.5f) &&
+        Near(c.Plane(0)[511], 0.5f) && Near(c.Plane(3)[511], 0.25f),
+        "device-owned processing bypasses legacy bass, trim and delay");
+    fixture.frame.preSpatialized = PreSpatializedMode::Bed;
+    Check(owned.Process(fixture.frame, c, error) && Near(c.Plane(0)[0], 0.5f) &&
+        Near(c.Plane(3)[511], 0.25f), "device ownership also covers pre-spatialized beds");
+    Check(owned.Configure(config, error) && owned.Process(fixture.frame, c, error) &&
+        Near(c.Plane(0)[0], 0.5f) && Near(c.Plane(3)[511], 0.25f),
+        "same-endpoint reconfiguration preserves explicit device ownership");
+    owned.Reset();
+    Check(owned.Process(fixture.frame, c, error) && Near(c.Plane(0)[0], 0.5f) &&
+        Near(c.Plane(3)[511], 0.25f), "reset preserves explicit device ownership");
+    owned.SetDeviceProcessingEnabled(false);
+    Check(owned.Process(fixture.frame, c, error) && Near(c.Plane(0)[0], 0.0f) &&
+        c.Plane(0)[511] < 0.2f && c.Plane(3)[511] > 0.25f,
+        "explicit device disable restores retained bass, trim and delay for pre-spatialized beds");
+
+    SpatialEngine tails;
+    Check(tails.Configure(config, error), "configure ownership tail reset");
+    tails.SetSpeakerCalibration(front);
+    BedFixture impulse(LayoutId::Layout5_1,
+        std::vector<std::vector<float>>{{1.0f}, {0.0f}, {0.0f}, {0.0f}, {0.0f}, {0.0f}}, 16);
+    Check(tails.Process(impulse.frame, c, error), "prime legacy bass and speaker-delay tails");
+    tails.SetDeviceProcessingEnabled(true);
+    tails.SetDeviceProcessingEnabled(false);
+    BedFixture silence(LayoutId::Layout5_1, std::vector<float>(6, 0.0f), 96);
+    Check(tails.Process(silence.frame, c, error) && EarEnergy(c, 0) == 0.0f && EarEnergy(c, 3) == 0.0f,
+        "ownership transition cannot resurrect old bass or delay tails");
+
+    SpatialEngine headphones, dirtyHeadphones;
+    config = Config(LayoutId::Stereo, 2);
+    config.headphone = true;
+    Check(headphones.Configure(config, error), "configure clean headphone processing");
+    config.bassManagement = true;
+    Check(dirtyHeadphones.Configure(config, error), "configure headphone with physical settings");
+    front.enabled = false;
+    dirtyHeadphones.SetSpeakerCalibration(front);
+    sub.enabled = false;
+    dirtyHeadphones.SetSpeakerCalibration(sub);
+    fixture.frame.preSpatialized = PreSpatializedMode::None;
+    Check(headphones.Process(fixture.frame, a, error) && dirtyHeadphones.Process(fixture.frame, b, error) &&
+        SamePcm(a, b), "headphone virtual bus ignores physical bass and speaker calibration");
 }
 
 void TestLimiter() {
@@ -643,13 +1375,25 @@ int main() {
     TestPreSpatializedBed();
     TestHoaDecode();
     TestBinauralHeadphone();
+    TestListenerRotation();
+    TestHeadphoneRotationAndPreBinaural();
+    TestSofaUnavailableAndRollback();
     TestElementGain();
     TestElementMonitor();
     TestElementLoudness();
+    TestElementLoudnessSubscription();
+    TestElementLoudnessBatchSubscription();
     TestSpeakerCalibration();
     TestLoudnessMeter();
+    TestProgrammeSplit();
+    TestProgrammeBatchCallbacks();
+    TestProgrammeRecoveryAndSegments();
+    TestProgrammeUnknownPtsIsolation();
+    TestProgrammeReferenceKindAdoption();
+    TestStrictProgrammeReference();
     TestTruePeakMeter();
     TestBassManagement();
+    TestPhysicalProcessingOwnership();
     TestLimiter();
     TestBedPolicyOverride();
     TestMonoMonitor();

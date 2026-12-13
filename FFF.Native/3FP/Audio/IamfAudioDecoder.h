@@ -116,8 +116,20 @@ public:
     /// Deliberately incremental: the corpus contains a 328 MB fixture, so decoding
     /// a whole file up front is not an option.
     bool OpenFile(const std::string& pathUtf8, std::string& error);
+    /// Reads stream descriptors and lists/selects presentations before any PCM.
+    /// Uses the file cancellation probe and preserves buffered access units.
+    bool ConfigureFile(std::string& error);
+    /// Optional cancellation probe, called on the thread driving PumpFile. Install
+    /// or clear it on that same thread; the probe may read an atomic cancellation
+    /// flag owned by another thread. It survives file restarts; pass {} to release
+    /// captured state when the scan ends. It must not throw or re-enter the decoder.
+    void SetFileCancellationProbe(std::function<bool()> probe) {
+        fileCancellationProbe_ = std::move(probe);
+    }
     /// Produces up to `maxFrames` frames, appending (frame, position100ns) pairs to
     /// `out`. `atEnd` is set once the file and the decoder's delay line are drained.
+    /// Cancellation returns false with `atEnd` false; any frames already in `out`
+    /// remain owned by the caller, as on other decoding errors.
     bool PumpFile(std::size_t maxFrames,
         std::vector<std::pair<AVFrame*, std::int64_t>>& out, bool& atEnd,
         std::string& error);
@@ -177,8 +189,9 @@ public:
     /// when the id is not advertised by the stream or libiamf rejects it.
     bool SetPresentation(std::uint32_t id) noexcept;
 
-    /// Optional per-element spatial sink. When set, every decoded frame also
-    /// produces a SpatialFrame carrying the reconstructed IAMF audio elements
+    /// Optional per-element spatial sink. Each source access unit produces a
+    /// SpatialFrame independently of delayed post-process AVFrame output. It carries
+    /// the reconstructed IAMF audio elements
     /// (bed / HOA / object) before libiamf's renderer and mixer. The PCM
     /// pointers are valid only for the duration of the callback; copy anything
     /// that must outlive it. The normal AVFrame output still runs, so callers
@@ -203,8 +216,8 @@ private:
     /// Copies element ids/types/channels and the gain range from libiamf's
     /// IAMF_StreamInfo. Kept as a void* so this header needs no libiamf types.
     void CaptureElementInfo(const void* streamInfo) noexcept;
-    /// Copies the presentation list and selects the stream default when no
-    /// pending selection exists. Must run after libiamf has configured.
+    /// Copies the presentation list and the stream's current selection. Pending
+    /// selections are applied separately so failures reach the caller.
     void CapturePresentations(const void* streamInfo) noexcept;
     /// Applies pendingPresentationId_ once the decoder is configured and
     /// refreshes the element gain ranges / loudness for that presentation.
@@ -220,7 +233,9 @@ private:
     void OnElementTap(const iamf_element_tap_info_t& info);
 #endif
     void BeginTapFrame() noexcept;
-    void EmitSpatialFrame(std::int64_t pts100ns, std::uint32_t frameCount = 0);
+    void EmitSpatialFrame(std::int64_t pts100ns, std::uint32_t frameCount = 0,
+        bool decoderDrain = false);
+    void EmitFileSpatialFrame(std::uint32_t frameCount, bool decoderDrain = false);
 
     struct TapElementData {
         std::uint32_t id = 0;
@@ -231,6 +246,7 @@ private:
         std::uint32_t numObjects = 0;
         float position[3]{};
         float gainDb = 0.0f;
+        bool authoredGainComplete = false;
         std::vector<float> pcm;
         std::vector<const float*> planes;
     };
@@ -254,10 +270,12 @@ private:
     std::vector<IamfPresentationInfo> presentations_;
     std::uint32_t activePresentationId_ = 0;
     std::uint32_t pendingPresentationId_ = 0;
+    bool pendingPresentationValid_ = false; // presentation id 0 is valid
     IamfLoudness loudness_;
     AVFrame* frame_ = nullptr;
 
     // ── Streaming file state (OpenFile / PumpFile / RestartFile) ──
+    std::function<bool()> fileCancellationProbe_;
     std::string filePath_;
     void* file_ = nullptr;             // HANDLE; void* keeps windows.h out of the header
     std::vector<std::uint8_t> block_;  // sliding OBU buffer
@@ -266,6 +284,11 @@ private:
     bool fileEnd_ = false;             // the file has been read to the end
     bool endOfStream_ = false;         // the delay line has been drained too
     std::int64_t nextPosition100ns_ = 0;
+    // The source tap precedes renderer/limiter delay. Count its trimmed samples
+    // separately and rescale the total, so rounding never accumulates per AU.
+    std::int64_t sourceTimelineBase100ns_ = 0;
+    std::int64_t sourceTimelineFrames_ = 0;
+    std::uint32_t sourceTimelineRate_ = 0;
     // File position that a restarted stream's zero corresponds to; see RestartFileAt.
     std::int64_t seekBase100ns_ = 0;
     // Consecutive decode calls that neither produced nor consumed anything.

@@ -45,6 +45,11 @@ public:
     void Configure(std::uint32_t sampleRate, const std::vector<float>& channelWeights);
     void Reset() noexcept;
     void Process(const SpatialRenderBuffer& buffer) noexcept;
+    // Drain the interpolation FIR without changing the loudness windows.
+    void FlushTruePeak() noexcept;
+    // Drain the old segment's true peak, then clear filters, partial 100 ms
+    // blocks and M/S windows. Retain global I/LRA statistics and peak holds.
+    void StartSegment() noexcept;
     LoudnessSnapshot Snapshot() const noexcept;
 
 private:
@@ -57,15 +62,32 @@ private:
         std::uint32_t truePeakWrite = 0;
     };
 
+    struct EnergyStats {
+        double sum = 0.0;
+        std::uint64_t count = 0;
+        double Mean() const noexcept { return count ? sum / static_cast<double>(count) : 0.0; }
+    };
+
+    // Fixed binary histogram, quietest first. Only the relative gate's boundary
+    // bin is approximate; all sums use original linear energies, not bin centres.
+    struct EnergyHistory {
+        static constexpr unsigned bins = 4096;
+        static constexpr double binsPerLu = 40.0; // -70 to +32.4 LUFS, overflow in last bin
+        std::vector<EnergyStats> tree;
+        void Add(double energy, float lufs) noexcept;
+        EnergyStats Gated(double ratio) const noexcept;
+        float Percentile(std::uint64_t gatedCount, double fraction) const noexcept;
+    };
+
+    void ResetContinuousState() noexcept;
+    void PushTruePeak(ChannelState& state, float input) noexcept;
     void PushBlock(double energy) noexcept;
-    void UpdateLoudness() noexcept;
 
     std::uint32_t sampleRate_ = 0;
     std::uint32_t blockFrames_ = 0;
     std::uint32_t blockFilled_ = 0;
     double blockEnergy_ = 0.0;
-    std::uint32_t frameSamples_ = 0;
-    float framePeak_ = 0.0f;
+    bool truePeakPending_ = false;
     float frameTruePeak_ = 0.0f;
     float samplePeakHold_ = 0.0f;
     float truePeakHold_ = 0.0f;
@@ -84,8 +106,9 @@ private:
     std::uint32_t momentaryWrite_ = 0;
     std::uint32_t momentaryCount_ = 0;
 
-    std::vector<float> integratedBlocks_; // 400 ms block loudness
-    std::vector<float> shortTermHistory_; // 1 s updates for LRA
+    EnergyHistory integratedBlocks_;
+    EnergyHistory shortTermHistory_;
+    std::uint32_t gatedBlockCount_ = 0;
     std::uint32_t lraTick_ = 0;
 
     float momentaryLufs_ = -120.0f;

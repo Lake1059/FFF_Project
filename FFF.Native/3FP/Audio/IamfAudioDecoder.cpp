@@ -7,6 +7,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 extern "C" {
 #include <libavutil/frame.h>
@@ -314,21 +315,12 @@ void IamfAudioDecoder::CapturePresentations(const void* streamInfo) noexcept {
         presentation.elementCount = stream.mix_presentations[index].num_audio_elements;
         presentations_.push_back(presentation);
     }
-    // A pending selection is authoritative; otherwise keep what libiamf reports
-    // and fall back to the first presentation for the UI's "active" marker.
-    if (pendingPresentationId_ != 0) {
-        if (ApplyPresentation(pendingPresentationId_)) {
-            pendingPresentationId_ = 0;
-        } else {
-            pendingPresentationId_ = 0;
-        }
-    }
-    if (activePresentationId_ == 0) {
-        const auto current = IAMF_decoder_get_mix_presentation_id(
-            static_cast<IAMF_DecoderHandle>(handle_));
-        activePresentationId_ = current >= 0
-            ? static_cast<std::uint32_t>(current) : presentations_.front().id;
-    }
+    // Capture the decoder's actual selection first. ApplyPendingPresentation
+    // then applies an explicit request (including id 0) and reports any failure.
+    const auto current = IAMF_decoder_get_mix_presentation_id(
+        static_cast<IAMF_DecoderHandle>(handle_));
+    activePresentationId_ = current >= 0
+        ? static_cast<std::uint32_t>(current) : presentations_.front().id;
     for (auto& presentation : presentations_)
         presentation.active = presentation.id == activePresentationId_;
 #else
@@ -340,6 +332,7 @@ bool IamfAudioDecoder::ApplyPresentation(const std::uint32_t id) noexcept {
 #if FFF_WITH_LIBIAMF
     if (handle_ == nullptr || !configured_) {
         pendingPresentationId_ = id;
+        pendingPresentationValid_ = true;
         return true;
     }
     const auto found = std::find_if(presentations_.begin(), presentations_.end(),
@@ -363,13 +356,12 @@ bool IamfAudioDecoder::ApplyPresentation(const std::uint32_t id) noexcept {
 }
 
 bool IamfAudioDecoder::ApplyPendingPresentation(std::string& error) noexcept {
-    if (pendingPresentationId_ == 0) return true;
+    if (!pendingPresentationValid_) return true;
     if (!ApplyPresentation(pendingPresentationId_)) {
         error = "libiamf rejected the requested mix presentation.";
-        pendingPresentationId_ = 0;
         return false;
     }
-    pendingPresentationId_ = 0;
+    pendingPresentationValid_ = false;
     return true;
 }
 
@@ -381,7 +373,9 @@ bool IamfAudioDecoder::GetPresentationInfo(const std::uint32_t index,
 }
 
 bool IamfAudioDecoder::SetPresentation(const std::uint32_t id) noexcept {
-    return ApplyPresentation(id);
+    if (!ApplyPresentation(id)) return false;
+    if (configured_) pendingPresentationValid_ = false;
+    return true;
 }
 
 void IamfAudioDecoder::CaptureLoudness() noexcept {
@@ -434,6 +428,16 @@ void IamfAudioDecoder::OnElementTap(const iamf_element_tap_info_t& info) {
     const auto padding = (std::min)(info.second_padding, remaining);
     const auto frames = remaining - padding;
     if (frames == 0) return;
+    // Version 2 provides the complete authored element + sub-mix envelope.
+    // Its indices match the original PCM, including the discarded prefix.
+    const bool authoredGainComplete = info.version >= 2 &&
+        info.size >= sizeof(iamf_element_tap_info_t) &&
+        info.authored_gain_complete != 0 &&
+        info.authored_gain_linear != nullptr &&
+        info.authored_gain_num_samples >= info.num_samples_per_channel &&
+        std::all_of(info.authored_gain_linear + skip,
+            info.authored_gain_linear + skip + frames,
+            [](float gain) { return std::isfinite(gain) && gain >= 0.0f; });
     // Stream info reports num_channels=0 for some IPCM configurations even
     // though the reconstructed element has real PCM. The tap is the reliable
     // source for the content channel count in that case.
@@ -460,7 +464,8 @@ void IamfAudioDecoder::OnElementTap(const iamf_element_tap_info_t& info) {
         element.frames = frames;
         element.layout = static_cast<std::uint32_t>(info.channel_layout);
         element.numObjects = objectBased ? 1u : 0u;
-        element.gainDb = info.gain_db;
+        element.authoredGainComplete = authoredGainComplete;
+        element.gainDb = authoredGainComplete ? 0.0f : info.gain_db;
         const auto positionIndex = objectBased ? object : 0u;
         for (std::uint32_t axis = 0; axis < 3; ++axis)
             element.position[axis] = info.object_position[positionIndex][axis];
@@ -473,6 +478,12 @@ void IamfAudioDecoder::OnElementTap(const iamf_element_tap_info_t& info) {
                 info.planar + static_cast<std::size_t>(sourceChannel) *
                                   info.planar_stride + skip,
                 static_cast<std::size_t>(frames) * sizeof(float));
+            if (authoredGainComplete) {
+                auto* destination = element.pcm.data() +
+                    static_cast<std::size_t>(channel) * frames;
+                for (std::uint32_t sample = 0; sample < frames; ++sample)
+                    destination[sample] *= info.authored_gain_linear[skip + sample];
+            }
         }
         element.planes.resize(element.channels);
         for (std::uint32_t channel = 0; channel < element.channels; ++channel)
@@ -487,14 +498,12 @@ void IamfAudioDecoder::OnElementTap(const iamf_element_tap_info_t& info) {
 #endif
 
 void IamfAudioDecoder::EmitSpatialFrame(const std::int64_t pts100ns,
-    const std::uint32_t frameCount) {
+    const std::uint32_t frameCount, const bool decoderDrain) {
 #if FFF_WITH_LIBIAMF
     if (!spatialSink_) return;
-    // A normal access unit has one tap record per element. libiamf's final drain
-    // can return one extra frame after the last access unit; that frame has no
-    // element record but still consumes time. Emit an empty spatial frame for it
-    // so the caller sees decoded and rendered frames one-to-one instead of
-    // falling back to the library's final PCM for the whole pump.
+    // Source elements precede renderer/limiter delay and need not match the
+    // number or length of post-process PCM frames. A drain without elements is
+    // reported explicitly so a reference renderer can ignore that library tail.
     const auto frames = tapFrames_ != 0 ? tapFrames_ : frameCount;
     if (frames == 0) return;
     if (contentChannels_ <= 0 && tapChannels_ > 0)
@@ -505,6 +514,11 @@ void IamfAudioDecoder::EmitSpatialFrame(const std::int64_t pts100ns,
     frame.sampleRate = tapSampleRate_ != 0 ? tapSampleRate_
                                            : static_cast<std::uint32_t>(sampleRate_);
     frame.frames = frames;
+    frame.presentation.presentationId = activePresentationId_;
+    frame.decoderPostProcessTail = decoderDrain && tapElements_.empty();
+    frame.authoredGainComplete = !tapElements_.empty() &&
+        std::all_of(tapElements_.begin(), tapElements_.end(),
+            [](const TapElementData& element) { return element.authoredGainComplete; });
     frame.elements.reserve(tapElements_.size());
 
     for (const auto& source : tapElements_) {
@@ -532,6 +546,31 @@ void IamfAudioDecoder::EmitSpatialFrame(const std::int64_t pts100ns,
     spatialSink_(frame);
 #else
     (void)pts100ns;
+#endif
+}
+
+void IamfAudioDecoder::EmitFileSpatialFrame(const std::uint32_t frameCount,
+    const bool decoderDrain) {
+#if FFF_WITH_LIBIAMF
+    const auto rate = tapSampleRate_ != 0 ? tapSampleRate_
+        : static_cast<std::uint32_t>(sampleRate_);
+    if (tapFrames_ != 0 && rate != 0 && rate != sourceTimelineRate_) {
+        if (sourceTimelineRate_ != 0)
+            sourceTimelineBase100ns_ += av_rescale(sourceTimelineFrames_,
+                10'000'000, sourceTimelineRate_);
+        sourceTimelineFrames_ = 0;
+        sourceTimelineRate_ = rate;
+    }
+    const auto position = sourceTimelineBase100ns_ +
+        (sourceTimelineRate_ != 0 ? av_rescale(sourceTimelineFrames_,
+            10'000'000, sourceTimelineRate_) : 0);
+    EmitSpatialFrame(position, frameCount, decoderDrain);
+    // second_skip/second_padding have already been removed by OnElementTap.
+    // A post-process-only drain contributes no source time.
+    sourceTimelineFrames_ += tapFrames_;
+#else
+    (void)frameCount;
+    (void)decoderDrain;
 #endif
 }
 
@@ -583,6 +622,8 @@ void IamfAudioDecoder::Close() noexcept {
 #endif
     // The streaming file handle is owned here too, and RestartFile calls Close()
     // before reopening -- leaving it open would leak a handle on every seek.
+    // Keep the file cancellation probe like spatialSink_: restarts must not drop
+    // it. The caller clears it explicitly, or destruction releases its captures.
     if (file_ != nullptr && file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
     file_ = INVALID_HANDLE_VALUE;
     used_ = 0;
@@ -597,6 +638,9 @@ void IamfAudioDecoder::Close() noexcept {
     tapElements_.clear();
     tapFrames_ = 0;
     tapSampleRate_ = 0;
+    sourceTimelineBase100ns_ = 0;
+    sourceTimelineFrames_ = 0;
+    sourceTimelineRate_ = 0;
 }
 
 bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
@@ -669,7 +713,7 @@ bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
     // libiamf reports the frame geometry; the channel count comes from the
     // layout we asked for. Sizing the buffer from the library's max_frame_size
     // is what keeps a 24-channel target from overrunning a stereo-sized buffer.
-    if (const auto* info = IAMF_decoder_get_stream_info(decoder); info != nullptr) {
+    if (auto* info = IAMF_decoder_get_stream_info(decoder); info != nullptr) {
         sampleRate_ = static_cast<int>(info->iamf_stream_info.sampling_rate);
         const auto maxFrame = static_cast<std::size_t>(info->max_frame_size);
         if (soundSystem >= 0) {
@@ -693,18 +737,11 @@ bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
             info->iamf_stream_info.audio_element_count);
         CapturePresentations(info);
         CaptureElementInfo(info);
+        IAMF_decoder_free_stream_info(info);
         CaptureLoudness();
         if (!ApplyPendingPresentation(error)) {
-            // A stale presentation preference must not make a valid stream
-            // unplayable; fall back to the stream default and continue.
-            pendingPresentationId_ = 0;
-            if (presentations_.empty()) {
-                Close();
-                return false;
-            }
-            activePresentationId_ = presentations_.front().id;
-            CaptureElementInfo(info);
-            CaptureLoudness();
+            Close();
+            return false;
         }
         if (channels_ <= 0 || sampleRate_ <= 0 || maxFrame == 0) {
             error = "libiamf reported an unusable output geometry.";
@@ -753,7 +790,7 @@ bool IamfAudioDecoder::Receive(const bool draining,
     }
     (void)draining;
     EmitSpatialFrame(AV_NOPTS_VALUE,
-        produced > 0 ? static_cast<std::uint32_t>(produced) : 0u);
+        produced > 0 ? static_cast<std::uint32_t>(produced) : 0u, true);
     return Deliver(produced, AV_NOPTS_VALUE, sink, error);
 #endif
 }
@@ -844,6 +881,12 @@ bool IamfAudioDecoder::OpenFile(const std::string& pathUtf8, std::string& error)
 #endif
 }
 
+bool IamfAudioDecoder::ConfigureFile(std::string& error) {
+    std::vector<std::pair<AVFrame*, std::int64_t>> unused;
+    bool atEnd = false;
+    return PumpFile(0, unused, atEnd, error);
+}
+
 bool IamfAudioDecoder::RestartFileAt(const std::int64_t position100ns, std::string& error) {
     seekBase100ns_ = std::max<std::int64_t>(0, position100ns);
     return RestartFile(error);
@@ -856,8 +899,31 @@ bool IamfAudioDecoder::RestartFile(std::string& error) {
 #else
     // 完全重建解码器：libiamf 没有随机访问入口，seek 只能重新开始。
     Close();
+    const auto cancelled = [this, &error]() {
+        if (!fileCancellationProbe_ || !fileCancellationProbe_()) return false;
+        error = "IAMF file decode cancelled.";
+        return true;
+    };
+    if (cancelled()) return false;
     if (filePath_.empty()) { error = "No IAMF file is open."; return false; }
-    const auto wide = std::wstring(filePath_.begin(), filePath_.end());
+    if (filePath_.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()) ||
+        filePath_.find('\0') != std::string::npos) {
+        error = "The IAMF file path is not valid UTF-8.";
+        return false;
+    }
+    const auto pathBytes = static_cast<int>(filePath_.size());
+    const int pathChars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+        filePath_.data(), pathBytes, nullptr, 0);
+    if (pathChars <= 0) {
+        error = "The IAMF file path is not valid UTF-8.";
+        return false;
+    }
+    std::wstring wide(static_cast<std::size_t>(pathChars), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            filePath_.data(), pathBytes, wide.data(), pathChars) != pathChars) {
+        error = "Could not convert the IAMF file path from UTF-8.";
+        return false;
+    }
     file_ = CreateFileW(wide.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -902,6 +968,9 @@ bool IamfAudioDecoder::RestartFile(std::string& error) {
     // target, so absolute position = seekBase100ns_ + decoded-so-far. That keeps the
     // labels truthful and makes the filter drop exactly the pre-target part.
     nextPosition100ns_ = seekBase100ns_;
+    sourceTimelineBase100ns_ = seekBase100ns_;
+    sourceTimelineFrames_ = 0;
+    sourceTimelineRate_ = 0;
     stalledRounds_ = 0;
     sampleRate_ = 0;
     bitDepth_ = 16;
@@ -921,13 +990,24 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
     return false;
 #else
     atEnd = false;
+    const auto cancelled = [this, &error]() {
+        if (!fileCancellationProbe_ || !fileCancellationProbe_()) return false;
+        error = "IAMF file decode cancelled.";
+        return true;
+    };
+    if (cancelled()) return false;
     if (handle_ == nullptr || file_ == INVALID_HANDLE_VALUE) {
         error = "The IAMF file decoder is not open.";
         return false;
     }
     auto* decoder = static_cast<IAMF_DecoderHandle>(handle_);
 
-    while (out.size() < maxFrames) {
+    // A zero-frame pump configures descriptors without decoding the first PCM.
+    while (!configured_ || out.size() < maxFrames) {
+        if (cancelled()) return false;
+        // A rejected queued selection stays pending. A later PumpFile call must
+        // report it again rather than accidentally decoding the default mix.
+        if (configured_ && !ApplyPendingPresentation(error)) return false;
         // Two counters, deliberately distinct: `filled_` is how many bytes of the
         // buffer hold data, `used_` is how far into them libiamf has consumed.
         // Conflating them (as an earlier revision did) makes the slice handed to
@@ -944,12 +1024,14 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
             used_ = 0;
         }
         if (!fileEnd_ && filled_ < block_.size()) {
+            if (cancelled()) return false;
             DWORD read = 0;
             const auto want = static_cast<DWORD>(block_.size() - filled_);
             if (ReadFile(file_, block_.data() + filled_, want, &read, nullptr) && read > 0)
                 filled_ += read;
             else
                 fileEnd_ = true;
+            if (cancelled()) return false;
         }
         const std::size_t available = filled_ - used_;
 
@@ -957,18 +1039,30 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         //   少了它，decode/configure 会持续返回"消费 0 字节"，循环永不收敛
         //   —— 实测表现为探针挂死（第一版就是这么挂的）。
         if (fileEnd_ && available == 0) {
+            if (!configured_) {
+                error = "libiamf could not configure from this IAMF stream.";
+                return false;
+            }
             while (out.size() < maxFrames) {
+                if (cancelled()) return false;
                 std::uint32_t drainConsumed = 0;
                 BeginTapFrame();
                 const auto tail = IAMF_decoder_decode(decoder, nullptr, 0,
                     &drainConsumed, pcm_.data());
-                if (tail <= 0) { endOfStream_ = true; break; }
-                EmitSpatialFrame(nextPosition100ns_,
-                    tail > 0 ? static_cast<std::uint32_t>(tail) : 0u);
+                if (cancelled()) return false;
+                if (tail < 0) { endOfStream_ = true; break; }
+                EmitFileSpatialFrame(static_cast<std::uint32_t>(tail), true);
+                if (tail == 0) {
+                    if (tapFrames_ != 0) continue;
+                    endOfStream_ = true;
+                    break;
+                }
                 if (!AppendFrame(tail, nextPosition100ns_, out, error)) return false;
                 if (sampleRate_ > 0)
                     nextPosition100ns_ += av_rescale(tail, 10'000'000, sampleRate_);
+                if (cancelled()) return false;
             }
+            if (cancelled()) return false;
             atEnd = endOfStream_;
             return true;
         }
@@ -977,10 +1071,11 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
             std::uint32_t consumed = 0;
             const auto result = IAMF_decoder_configure(decoder, block_.data(),
                 static_cast<std::uint32_t>(available), &consumed);
+            if (cancelled()) return false;
             if (result == IAMF_OK) {
                 configured_ = true;
                 std::size_t maxFrame = 0;
-                if (const auto* cfgInfo = IAMF_decoder_get_stream_info(decoder); cfgInfo != nullptr) {
+                if (auto* cfgInfo = IAMF_decoder_get_stream_info(decoder); cfgInfo != nullptr) {
                     sampleRate_ = static_cast<int>(cfgInfo->iamf_stream_info.sampling_rate);
                     maxFrame = static_cast<std::size_t>(cfgInfo->max_frame_size);
                     if (channels_ > 0 && maxFrame > 0)
@@ -992,17 +1087,9 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
                         cfgInfo->iamf_stream_info.audio_element_count);
                     CapturePresentations(cfgInfo);
                     CaptureElementInfo(cfgInfo);
+                    IAMF_decoder_free_stream_info(cfgInfo);
                     CaptureLoudness();
-                    if (!ApplyPendingPresentation(error)) {
-                        pendingPresentationId_ = 0;
-                        if (presentations_.empty()) {
-                            error = "libiamf reported no mix presentations.";
-                            return false;
-                        }
-                        activePresentationId_ = presentations_.front().id;
-                        CaptureElementInfo(cfgInfo);
-                        CaptureLoudness();
-                    }
+                    if (!ApplyPendingPresentation(error)) return false;
                 }
                 if (pcm_.empty()) {
                     error = "libiamf reported an unusable output geometry.";
@@ -1029,6 +1116,7 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
             available > 0 ? block_.data() + used_ : nullptr,
             available > 0 ? static_cast<std::int32_t>(available) : 0,
             &consumed, pcm_.data());
+        if (cancelled()) return false;
         // Stall guard. libiamf can accept a stream at configure time and then never
         // produce anything from it -- measured on conv_bedonly.iamf, where configure
         // succeeds after six retries and decode then answers "0 produced, 0
@@ -1043,9 +1131,10 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         } else {
             stalledRounds_ = 0;
         }
+        // A valid source AU can be available before delayed PCM is produced.
+        if (produced >= 0)
+            EmitFileSpatialFrame(static_cast<std::uint32_t>(produced));
         if (produced > 0) {
-            EmitSpatialFrame(nextPosition100ns_,
-                produced > 0 ? static_cast<std::uint32_t>(produced) : 0u);
             if (!AppendFrame(produced, nextPosition100ns_, out, error)) return false;
             if (sampleRate_ > 0)
                 nextPosition100ns_ += av_rescale(produced, 10'000'000, sampleRate_);
@@ -1058,6 +1147,7 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         // Nothing left to consume from a fully-read file means the guard at the top
         // of the loop takes over and drains the delay line.
     }
+    if (cancelled()) return false;
     atEnd = endOfStream_;
     return true;
 #endif

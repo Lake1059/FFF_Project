@@ -121,6 +121,7 @@ bool PlayerSession::ReopenDiscDemux() {
             Fail(FFFResult::DeviceFailure, error, "disc-audio"); return false;
         }
     }
+    if (!programmePreserveScope_) BeginProgrammeGroup();
     discPositionOffset_ = disc_->Menu() ? 0 : disc_->Position();
     snapshot_.position100ns = discPositionOffset_;
     snapshot_.duration100ns = disc_->Duration();
@@ -137,7 +138,7 @@ bool PlayerSession::ReopenDiscDemux() {
     draining_ = demuxEnded_ = audioDecoderDrained_ = externalAudioDrained_ = audioClockFinished_ = discDrained_ = false;
     ResetTempo(discPositionOffset_);
     ResetClock(discPositionOffset_);
-    if (audioRenderer_) audioRenderer_->Reset(discPositionOffset_);
+    if (audioRenderer_) audioRenderer_->Reset(discPositionOffset_, programmePreserveScope_);
     ArmAudioUntilVideoFrame();
     if (playing) playbackPreroll_ = true;
     RebuildMediaInfo(); PublishSnapshot(); PublishDisc();

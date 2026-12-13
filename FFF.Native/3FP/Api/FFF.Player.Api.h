@@ -3,6 +3,11 @@
 #include "3FR/Api/FFF.Native.Api.h"
 #include "3FP/Api/FFF.Player.Spatial.h"
 #include "3FP/Api/FFF.Player.SpatialRender.h"
+#include "3FP/Api/FFF.Player.Monitor.h"
+#include "3FP/Api/FFF.Player.MonitorAnalysis.h"
+#include "3FP/Api/FFF.Player.MonitorHistory.h"
+#include "3FP/Api/FFF.Player.MonitorProcessing.h"
+#include "3FP/Api/FFF.Player.MonitorAcoustics.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -1151,9 +1156,41 @@ FFF3FP_API FFFResult FFF3FP_GetSpatialSpeakerCalibration(FFF3FPHandle player,
 FFF3FP_API FFFResult FFF3FP_SetSpatialSpeakerCalibration(FFF3FPHandle player,
     const FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
 FFF3FP_API FFFResult FFF3FP_ResetSpatialSpeakerCalibration(FFF3FPHandle player) noexcept;
-// Monitor test noise on one speaker. mode 1 = white, 2 = pink. While enabled
-// the programme bus is replaced; calibration trim/delay still apply. It is
-// audible only while the session is producing audio frames.
+FFF3FP_API FFFResult FFF3FP_GetMonitorSnapshot(FFF3FPHandle player, FFF3FPMonitorSnapshot* out) noexcept;
+// Per-reader interval maxima. Start both tokens at zero and retain them across
+// polls on this handle. flags: 1 = gap, 2 = latest block baseline, 4 = no new PCM.
+// A no-new interval has no valid peak; it is not a block of digital silence.
+FFF3FP_API FFFResult FFF3FP_GetMonitorSnapshotSince(FFF3FPHandle player,
+    std::uint64_t* cursor, std::uint32_t* segment, FFF3FPMonitorSnapshot* out,
+    std::uint32_t* flags) noexcept;
+FFF3FP_API FFFResult FFF3FP_ApplyMonitorCommand(FFF3FPHandle player, const FFF3FPMonitorCommand* command) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorAnalysis(FFF3FPHandle player, FFF3FPMonitorAnalysis* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetMonitorAnalysis(FFF3FPHandle player, std::uint32_t enabled) noexcept;
+// Additive monitor extensions; each block uses its independent ABI version.
+// The session validates size/version before reading or publishing caller data.
+FFF3FP_API FFFResult FFF3FP_GetMonitorBypassState(FFF3FPHandle player,
+    FFF3FPMonitorBypassState* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorProgrammeSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorProgrammeSnapshot* out) noexcept;
+// capacity=0 permits entries=nullptr and returns page metadata only; see MonitorHistory.
+FFF3FP_API FFFResult FFF3FP_ReadMonitorHistory(FFF3FPHandle player,
+    FFF3FPMonitorHistoryPage* page, FFF3FPMonitorHistoryEntry* entries) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorProcessingConfig(FFF3FPHandle player,
+    FFF3FPMonitorProcessingConfig* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetMonitorProcessingConfig(FFF3FPHandle player,
+    const FFF3FPMonitorProcessingConfig* config) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorProcessingSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorProcessingSnapshot* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_ApplyMonitorProcessingCommand(FFF3FPHandle player,
+    const FFF3FPMonitorProcessingCommand* command) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorAcousticsConfig(FFF3FPHandle player,
+    FFF3FPMonitorAcousticsConfig* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetMonitorAcousticsConfig(FFF3FPHandle player,
+    const FFF3FPMonitorAcousticsConfig* config) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorAcousticsSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorAcousticsSnapshot* out) noexcept;
+// Physical output only. Requires explicit speaker confirmation and active PCM.
+// Stops unconditionally when enabled=false. Never persisted or queued.
 FFF3FP_API FFFResult FFF3FP_SetSpatialTestSignal(FFF3FPHandle player,
     std::uint32_t speaker, std::uint32_t mode, float levelDb, bool enabled) noexcept;
 // Reports what the unified engine can do on the current endpoint. The reserved

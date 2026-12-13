@@ -1809,6 +1809,12 @@ PlayerSession::PlayerSession(const FFF3FPConfiguration& configuration)
       layeredStillImage_(false),
       hardwareFallbackPending_(false), internalAudioFailurePending_(false),
       internalAudioFailureResult_(FFFResult::Success), internalAudioDecodeErrorCount_(0) {
+    programmeObserver_ = [this](const std::int64_t pts100ns, const std::uint32_t frames,
+        const std::uint32_t rate, const std::uint32_t channels,
+        const FFFPlayer::Spatial::LoudnessSnapshot& value) {
+        AppendProgrammeReference(pts100ns, frames, rate, channels, value);
+    };
+    monitorAcousticsRequestedConfig_ = MonitorAcousticsControl::DefaultConfig(1);
     snapshot_ = {};
     rawOptions_ = DefaultRawOptions();
     snapshot_.size = sizeof(snapshot_); snapshot_.version = SnapshotVersion; snapshot_.state = FFF3FPState::Idle;
@@ -2713,6 +2719,7 @@ void PlayerSession::DrainInternalAudio() noexcept {
     if (!demuxEnded_ || !pendingAudioPackets_.empty() || audioDecoderDrained_ || externalFormat_ != nullptr) return;
     audioDecoderDrained_ = true;
     if (audioDecoder_) DecodePacket(audioDecoder_, nullptr, false, format_);
+    FinalizeProgramme(true);
     if (audioRenderer_ && tempoGraph_) (void)TempoAudio(nullptr, 0);
     if (audioRenderer_ && audioRenderer_->Finish() != FFFResult::Success)
         Fail(FFFResult::FfmpegFailure, "Could not drain audio output.", "audio-drain");
@@ -4511,24 +4518,42 @@ FFFResult PlayerSession::ResetSpatialSpeakerCalibration() noexcept {
 
 FFFResult PlayerSession::SetSpatialTestSignal(const std::uint32_t speaker,
     const std::uint32_t mode, const float levelDb, const bool enabled) noexcept {
-    const auto id = static_cast<FFFPlayer::Spatial::SpeakerId>(speaker);
-    if (id <= FFFPlayer::Spatial::SpeakerId::Unknown ||
-        id > FFFPlayer::Spatial::SpeakerId::LowFrequency2)
+    auto& monitor = audioRuntimeState_.monitor;
+    if (!enabled) { monitor.StopTest(); return FFFResult::Success; }
+    if (!speaker || speaker > 17 || mode < 1 || mode > 2 || !std::isfinite(levelDb))
         return FFFResult::InvalidArgument;
-    if (mode < 1 || mode > 2 || !std::isfinite(levelDb))
-        return FFFResult::InvalidArgument;
+    float trim = 0, delay = 0;
     {
-        std::lock_guard lock(spatialTestSignalMutex_);
-        spatialTestSignal_.speaker = speaker;
-        spatialTestSignal_.mode = mode;
-        spatialTestSignal_.levelDb = levelDb;
-        spatialTestSignal_.enabled = enabled;
+        std::lock_guard lock(spatialSpeakerCalibrationMutex_);
+        for (const auto& c : spatialSpeakerCalibration_) {
+            if (static_cast<std::uint32_t>(c.id) != speaker) continue;
+            if (!c.enabled) return FFFResult::InvalidState;
+            trim = c.trimDb; delay = c.delayMs; break;
+        }
     }
-    const auto queued = Enqueue([this, id, mode, levelDb, enabled] {
-        if (spatialAudioBridge_ != nullptr)
-            spatialAudioBridge_->SetTestSignal(id, mode, levelDb, enabled);
-    });
-    return queued ? FFFResult::Success : FFFResult::InvalidState;
+    return monitor.Test(speaker, mode, levelDb, trim, delay) ? FFFResult::Success : FFFResult::InvalidState;
+}
+FFFResult PlayerSession::ApplyMonitorCommand(const FFF3FPMonitorCommand* command) noexcept {
+    if (!command || command->size < sizeof(*command) || command->version != 1) return FFFResult::InvalidArgument;
+    if (!audioRuntimeState_.monitor.Apply(*command)) return FFFResult::InvalidState;
+    // A paused session only wakes for work. Keep bridge and graph changes on
+    // the worker while CUT and test cancellation stay on the immediate path.
+    if (command->action == 7) Enqueue([this] { SyncMonitorControls(); });
+    if (command->action == 2 || command->action == 3) {
+        if (command->action == 2) programmeResetRevision_.fetch_add(1, std::memory_order_release);
+        Enqueue([this] { SyncProgrammeSubscription(); });
+    }
+    return FFFResult::Success;
+}
+FFFResult PlayerSession::GetMonitorAnalysis(FFF3FPMonitorAnalysis* out) noexcept {
+    if (!out || out->size < sizeof(*out)) return FFFResult::InvalidArgument;
+    return audioRuntimeState_.analyzer.Read(*out) ? FFFResult::Success : FFFResult::InvalidState;
+}
+FFFResult PlayerSession::SetMonitorAnalysis(const std::uint32_t enabled) noexcept {
+    if (enabled > 1) return FFFResult::InvalidArgument;
+    try { audioRuntimeState_.analyzer.SetEnabled(enabled != 0); }
+    catch (...) { return FFFResult::NativeFailure; }
+    return FFFResult::Success;
 }
 
 FFFResult PlayerSession::SetPresentConfig(const bool enableTearing) noexcept {
@@ -5283,8 +5308,20 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
             return false;
         }
     }
+    auto& monitor = audioRuntimeState_.monitor;
+    const auto segment = monitor.Segment();
+    if (monitorSegment_ != segment) {
+        spatialAudioBridge_->ResetProgramme();
+        monitorSegment_ = segment;
+    }
+    spatialAudioBridge_->SetProgrammeEnabled(monitor.Subscribed());
     const auto config = spatialAudioBridge_->Config();
-    if (config.sampleRate == sampleRate && config.outputChannels == channels) {
+    const auto target = monitor.Target();
+    const auto form = audioRuntimeState_.endpointFormFactor.load();
+    const auto policy = binauralPolicy_.load();
+    const bool headphone = channels == 2 && (target == 2 || (target == 0 &&
+        (policy == 1 || (policy == 0 && (form == 3 || form == 5)))));
+    if (config.sampleRate == sampleRate && config.outputChannels == channels && config.headphone == headphone) {
         // A bridge that already matches may have been built before the IAMF
         // loudness was known; keep its normalisation trim in sync.
         float gainDb = 0.0f;
@@ -5293,9 +5330,10 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
             gainDb = spatialIamfInfo_.normalizationGainDb;
         }
         spatialAudioBridge_->SetNormalizationGainDb(gainDb);
+        SyncMonitorControls();
         return true;
     }
-    if (!spatialAudioBridge_->Configure(sampleRate, channels, error)) return false;
+    if (!spatialAudioBridge_->Configure(sampleRate, channels, error, headphone)) return false;
     // The host may have tuned bass/limiter/HRTF before an endpoint existed; the
     // first spatial frame must already use those values instead of the defaults.
     FFFPlayer::Spatial::SpatialRenderConfig tuning;
@@ -5308,14 +5346,6 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
         std::lock_guard lock(spatialSpeakerCalibrationMutex_);
         for (const auto& calibration : spatialSpeakerCalibration_)
             spatialAudioBridge_->SetSpeakerCalibration(calibration);
-    }
-    {
-        std::lock_guard lock(spatialTestSignalMutex_);
-        if (spatialTestSignal_.enabled) {
-            spatialAudioBridge_->SetTestSignal(
-                static_cast<FFFPlayer::Spatial::SpeakerId>(spatialTestSignal_.speaker),
-                spatialTestSignal_.mode, spatialTestSignal_.levelDb, true);
-        }
     }
     {
         float gainDb = 0.0f;
@@ -5333,6 +5363,7 @@ bool PlayerSession::EnsureSpatialAudioBridge(std::string& error) noexcept {
         spatialRenderSampleRate_ = sampleRate;
         spatialRenderOutputChannels_ = channels;
     }
+    SyncMonitorControls();
     return true;
 }
 
@@ -5361,6 +5392,7 @@ void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
         spatialLoudness_ = {};
     }
     if (spatialAudioBridge_ == nullptr) return;
+    RevokeMonitorControls();
     spatialAudioBridge_->Reset();
     spatialAudioBridge_.reset();
 }
@@ -5397,10 +5429,16 @@ FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
     AVFrame* spatialFrame = nullptr;
     if (frame != nullptr) {
         std::string spatialError;
-        if (EnsureSpatialAudioBridge(spatialError) && spatialAudioBridge_->ShouldProcess(frame)) {
-            spatialFrame = spatialAudioBridge_->Process(frame, position, spatialError);
-            PublishSpatialMeter();
-            if (spatialFrame != nullptr) frame = spatialFrame;
+        if (EnsureSpatialAudioBridge(spatialError)) {
+            // The original source PCM is the Programme reference; the bridge's
+            // rendered output is never measured twice.
+            if (audioRuntimeState_.monitor.Subscribed())
+                spatialAudioBridge_->MeasurePcm(frame, position, programmeObserver_);
+            if (spatialAudioBridge_->ShouldProcess(frame)) {
+                spatialFrame = spatialAudioBridge_->Process(frame, position, spatialError);
+                PublishSpatialMeter();
+                if (spatialFrame != nullptr) frame = spatialFrame;
+            }
         }
     }
     auto freeSpatialFrame = [](AVFrame* value) noexcept {
@@ -10480,7 +10518,9 @@ void PlayerSession::PumpIamfAudio() noexcept {
     // frame (rate mismatch, object layout), the normal libiamf PCM stays in use.
     std::vector<std::pair<AVFrame*, std::int64_t>> renderedFrames;
     std::string renderError;
-    if (EnsureSpatialAudioBridge(renderError)) {
+    const bool spatialBatch = EnsureSpatialAudioBridge(renderError);
+    if (spatialBatch) {
+        spatialAudioBridge_->BeginSpatialBatch();
         iamfDecoder_->SetSpatialFrameSink(
             [this, &renderedFrames](const FFFPlayer::Spatial::SpatialFrame& frame) {
                 std::string error;
@@ -10495,6 +10535,7 @@ void PlayerSession::PumpIamfAudio() noexcept {
     bool atEnd = false;
     std::string error;
     if (!iamfDecoder_->PumpFile(MaxFramesPerPump, frames, atEnd, error)) {
+        if (spatialBatch) spatialAudioBridge_->DiscardSpatialBatch();
         iamfDecoder_->SetSpatialFrameSink(nullptr);
         for (auto& entry : renderedFrames) av_frame_free(&entry.first);
         // Decoding can fail *after* the stream looked openable: libiamf reports
@@ -10517,7 +10558,15 @@ void PlayerSession::PumpIamfAudio() noexcept {
         for (auto& entry : frames) av_frame_free(&entry.first);
         frames = std::move(renderedFrames);
         renderedFrames.clear();
+        spatialAudioBridge_->CommitSpatialBatch(programmeObserver_);
         PublishSpatialMeter();
+    } else if (spatialBatch) {
+        spatialAudioBridge_->DiscardSpatialBatch();
+        if (!frames.empty()) {
+            std::scoped_lock lock(spatialElementMeterMutex_, spatialElementLoudnessMutex_);
+            spatialElementMetersCache_.clear();
+            spatialElementLoudnessCache_.clear();
+        }
     }
     for (auto& entry : renderedFrames) av_frame_free(&entry.first);
     // The content layout only becomes known once libiamf has configured, which happens
@@ -10836,7 +10885,8 @@ bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept
                     error.empty() ? "The spatial renderer could not be configured." : error);
                 return true;
             }
-            AVFrame* rendered = spatialAudioBridge_->ProcessSpatialFrame(spatialFrame, error);
+            AVFrame* rendered = spatialAudioBridge_->ProcessSpatialFrame(
+                spatialFrame, error, programmeObserver_);
             PublishSpatialMeter();
             if (rendered == nullptr) {
                 ++snapshot_.decodeErrors;
@@ -13429,7 +13479,8 @@ void PlayerSession::PumpExternalAudio() noexcept {
         }
         externalAudioDrained_ = true;
         DecodePacket(externalAudioDecoder_, nullptr, false, externalFormat_);
-        if (audioRenderer_ && tempoGraph_) (void)TempoAudio(nullptr, 0);
+        FinalizeProgramme(true);
+    if (audioRenderer_ && tempoGraph_) (void)TempoAudio(nullptr, 0);
         if (audioRenderer_ && audioRenderer_->Finish() != FFFResult::Success)
             Fail(FFFResult::FfmpegFailure, "Could not drain external audio output.", "external-audio");
         return;

@@ -48,9 +48,10 @@ LoudnessBiquad MakeHighPass(const double sampleRate) noexcept {
     const auto k = std::tan(kPi * f0 / sampleRate);
     const auto a0 = 1.0 + k / q + k * k;
     LoudnessBiquad filter;
-    filter.b0 = static_cast<float>(1.0 / a0);
-    filter.b1 = static_cast<float>(-2.0 / a0);
-    filter.b2 = static_cast<float>(1.0 / a0);
+    // BS.1770 specifies a unity leading numerator, not a normalised high-pass.
+    filter.b0 = 1.0f;
+    filter.b1 = -2.0f;
+    filter.b2 = 1.0f;
     filter.a1 = static_cast<float>(2.0 * (k * k - 1.0) / a0);
     filter.a2 = static_cast<float>((1.0 - k / q + k * k) / a0);
     return filter;
@@ -83,16 +84,66 @@ std::array<std::array<float, 13>, 4> MakeTruePeakCoefficients() noexcept {
     return coefficients;
 }
 
-std::vector<float> Sorted(const std::vector<float>& values) {
-    auto sorted = values;
-    std::sort(sorted.begin(), sorted.end());
-    return sorted;
+} // namespace
+
+void LoudnessMeter::EnergyHistory::Add(const double energy, const float lufs) noexcept {
+    if (lufs <= -70.0f) return;
+    const auto bin = std::min(bins - 1, static_cast<unsigned>((lufs + 70.0) * binsPerLu));
+    for (auto node = bins + bin; node != 0; node /= 2) {
+        tree[node].sum += energy;
+        ++tree[node].count;
+    }
 }
 
-} // namespace
+LoudnessMeter::EnergyStats LoudnessMeter::EnergyHistory::Gated(const double ratio) const noexcept {
+    const auto threshold = tree[1].Mean() * ratio;
+    const auto gate = EnergyToLufs(threshold);
+    if (gate <= -70.0f) return tree[1];
+    // Sum complete louder subtrees and decide the boundary using its mean.
+    const auto bin = std::min(bins - 1, static_cast<unsigned>((gate + 70.0) * binsPerLu));
+    auto node = bins + bin;
+    EnergyStats result;
+    if (tree[node].Mean() > threshold) result = tree[node];
+    for (; node > 1; node /= 2) {
+        if ((node & 1u) == 0) {
+            result.sum += tree[node + 1].sum;
+            result.count += tree[node + 1].count;
+        }
+    }
+    return result;
+}
+
+float LoudnessMeter::EnergyHistory::Percentile(const std::uint64_t gatedCount,
+    const double fraction) const noexcept {
+    // The gated population is a suffix of the sorted absolute-gated population.
+    auto rank = tree[1].count - gatedCount + static_cast<std::uint64_t>(
+        fraction * static_cast<double>(gatedCount - 1) + 0.5);
+    unsigned node = 1;
+    while (node < bins) {
+        node *= 2;
+        if (rank >= tree[node].count) {
+            rank -= tree[node].count;
+            ++node;
+        }
+    }
+    return EnergyToLufs(tree[node].Mean());
+}
 
 void LoudnessMeter::Configure(const std::uint32_t sampleRate,
     const std::vector<float>& channelWeights) {
+    if (sampleRate == 0) {
+        sampleRate_ = 0;
+        channels_.clear();
+        weights_.clear();
+        Reset();
+        return;
+    }
+    const bool sameWeights = channelWeights.empty()
+        ? weights_.size() == 1 && weights_[0] == 1.0f : weights_ == channelWeights;
+    if (sampleRate == sampleRate_ && sameWeights) return;
+
+    integratedBlocks_.tree.resize(2 * EnergyHistory::bins);
+    shortTermHistory_.tree.resize(2 * EnergyHistory::bins);
     sampleRate_ = sampleRate;
     blockFrames_ = std::max(1u, sampleRate / 10u);
     weights_ = channelWeights;
@@ -104,14 +155,11 @@ void LoudnessMeter::Configure(const std::uint32_t sampleRate,
     Reset();
 }
 
-void LoudnessMeter::Reset() noexcept {
+void LoudnessMeter::ResetContinuousState() noexcept {
     blockFilled_ = 0;
     blockEnergy_ = 0.0;
-    frameSamples_ = 0;
-    framePeak_ = 0.0f;
+    truePeakPending_ = false;
     frameTruePeak_ = 0.0f;
-    samplePeakHold_ = 0.0f;
-    truePeakHold_ = 0.0f;
     for (auto& channel : channels_) channel = ChannelState{};
     energyRing_.fill(0.0);
     energyWrite_ = 0;
@@ -119,13 +167,25 @@ void LoudnessMeter::Reset() noexcept {
     momentaryRing_.fill(0.0);
     momentaryWrite_ = 0;
     momentaryCount_ = 0;
-    integratedBlocks_.clear();
-    shortTermHistory_.clear();
     lraTick_ = 0;
     momentaryLufs_ = kSilenceLufs;
     shortTermLufs_ = kSilenceLufs;
+}
+
+void LoudnessMeter::Reset() noexcept {
+    ResetContinuousState();
+    samplePeakHold_ = 0.0f;
+    truePeakHold_ = 0.0f;
+    std::fill(integratedBlocks_.tree.begin(), integratedBlocks_.tree.end(), EnergyStats{});
+    std::fill(shortTermHistory_.tree.begin(), shortTermHistory_.tree.end(), EnergyStats{});
+    gatedBlockCount_ = 0;
     integratedLufs_ = kSilenceLufs;
     loudnessRangeLu_ = 0.0f;
+}
+
+void LoudnessMeter::StartSegment() noexcept {
+    FlushTruePeak();
+    ResetContinuousState();
 }
 
 void LoudnessMeter::PushBlock(const double energy) noexcept {
@@ -142,79 +202,58 @@ void LoudnessMeter::PushBlock(const double energy) noexcept {
     if (momentaryCount_ == momentaryRing_.size()) {
         double sum = 0.0;
         for (const auto value : momentaryRing_) sum += value;
-        momentaryLufs_ = EnergyToLufs(sum / static_cast<double>(momentaryRing_.size()));
+        const double mean = sum / momentaryRing_.size();
+        momentaryLufs_ = EnergyToLufs(mean);
+        integratedBlocks_.Add(mean, momentaryLufs_);
+        const auto gated = integratedBlocks_.Gated(0.1); // -10 LU
+        integratedLufs_ = EnergyToLufs(gated.Mean());
+        gatedBlockCount_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            gated.count, std::numeric_limits<std::uint32_t>::max()));
     }
 
     if (energyCount_ == energyRing_.size()) {
         double sum = 0.0;
         for (const auto value : energyRing_) sum += value;
-        shortTermLufs_ = EnergyToLufs(sum / static_cast<double>(energyRing_.size()));
-        ++lraTick_;
-        if (lraTick_ >= 10) {
-            lraTick_ = 0;
-            if (shortTermLufs_ > -70.0f) shortTermHistory_.push_back(shortTermLufs_);
+        const double mean = sum / energyRing_.size();
+        shortTermLufs_ = EnergyToLufs(mean);
+        // First complete 3 s window, then every second (EBU Tech 3342).
+        if (lraTick_ == 0) {
+            shortTermHistory_.Add(mean, shortTermLufs_);
+            const auto count = shortTermHistory_.Gated(0.01).count; // -20 LU
+            loudnessRangeLu_ = count < 2 ? 0.0f : shortTermHistory_.Percentile(count, 0.95)
+                - shortTermHistory_.Percentile(count, 0.10);
         }
+        lraTick_ = (lraTick_ + 1) % 10;
     }
-
-    // BS.1770 integrated gating uses a sliding 400 ms window stepped every
-    // 100 ms (75% overlap), not disjoint 400 ms blocks.
-    if (momentaryCount_ == momentaryRing_.size()) {
-        double sum = 0.0;
-        for (const auto value : momentaryRing_) sum += value;
-        const auto lufs = EnergyToLufs(sum / static_cast<double>(momentaryRing_.size()));
-        if (lufs > -70.0f) integratedBlocks_.push_back(lufs);
-    }
-    UpdateLoudness();
 }
 
-void LoudnessMeter::UpdateLoudness() noexcept {
-    if (integratedBlocks_.empty()) {
-        integratedLufs_ = kSilenceLufs;
-    } else {
-        double sum = 0.0;
-        for (const auto value : integratedBlocks_) sum += value;
-        const auto firstGate = static_cast<float>(sum / integratedBlocks_.size()) - 10.0f;
-        const auto threshold = std::max(-70.0f, firstGate);
-        double gatedSum = 0.0;
-        std::uint32_t gatedCount = 0;
-        for (const auto value : integratedBlocks_) {
-            if (value > threshold) {
-                gatedSum += value;
-                ++gatedCount;
-            }
+void LoudnessMeter::PushTruePeak(ChannelState& state, const float input) noexcept {
+    // Phase zero is an integer sample: measure it immediately, without FIR delay.
+    frameTruePeak_ = std::max(frameTruePeak_, std::fabs(input));
+    state.truePeakHistory[state.truePeakWrite] = input;
+    for (std::uint32_t phase = 1; phase < 4; ++phase) {
+        float interpolated = 0.0f;
+        for (std::uint32_t tap = 0; tap < 13; ++tap) {
+            const auto index = (state.truePeakWrite + 13 - tap) % 13;
+            interpolated += truePeakCoefficients_[phase][tap] * state.truePeakHistory[index];
         }
-        integratedLufs_ = gatedCount > 0
-            ? static_cast<float>(gatedSum / gatedCount) : kSilenceLufs;
+        frameTruePeak_ = std::max(frameTruePeak_, std::fabs(interpolated));
     }
+    state.truePeakWrite = (state.truePeakWrite + 1) % 13;
+}
 
-    if (shortTermHistory_.size() < 2) {
-        loudnessRangeLu_ = 0.0f;
-        return;
+void LoudnessMeter::FlushTruePeak() noexcept {
+    if (!truePeakPending_) return;
+    for (auto& channel : channels_) {
+        for (std::size_t i = 1; i < channel.truePeakHistory.size(); ++i)
+            PushTruePeak(channel, 0.0f);
     }
-    double sum = 0.0;
-    for (const auto value : shortTermHistory_) sum += value;
-    const auto relativeGate = static_cast<float>(sum / shortTermHistory_.size()) - 20.0f;
-    const auto gate = std::max(-70.0f, relativeGate);
-    std::vector<float> gated;
-    gated.reserve(shortTermHistory_.size());
-    for (const auto value : shortTermHistory_) {
-        if (value > gate) gated.push_back(value);
-    }
-    if (gated.size() < 2) {
-        loudnessRangeLu_ = 0.0f;
-        return;
-    }
-    const auto sorted = Sorted(gated);
-    const auto lowIndex = static_cast<std::size_t>(
-        std::floor(0.10 * static_cast<double>(sorted.size() - 1)));
-    const auto highIndex = static_cast<std::size_t>(
-        std::floor(0.95 * static_cast<double>(sorted.size() - 1)));
-    loudnessRangeLu_ = std::max(0.0f, sorted[highIndex] - sorted[lowIndex]);
+    truePeakHold_ = std::max(truePeakHold_, frameTruePeak_);
+    truePeakPending_ = false;
 }
 
 void LoudnessMeter::Process(const SpatialRenderBuffer& buffer) noexcept {
     if (sampleRate_ == 0 || blockFrames_ == 0 || buffer.Empty()) return;
-    framePeak_ = 0.0f;
     frameTruePeak_ = 0.0f;
 
     for (std::uint32_t frame = 0; frame < buffer.Frames(); ++frame) {
@@ -222,22 +261,9 @@ void LoudnessMeter::Process(const SpatialRenderBuffer& buffer) noexcept {
             const auto* plane = buffer.Plane(channel);
             if (plane == nullptr) continue;
             const auto input = plane[frame];
-            const auto magnitude = std::fabs(input);
-            framePeak_ = std::max(framePeak_, magnitude);
-            samplePeakHold_ = std::max(samplePeakHold_, magnitude);
-
+            samplePeakHold_ = std::max(samplePeakHold_, std::fabs(input));
             auto& state = channels_[std::min<std::size_t>(channel, channels_.size() - 1)];
-            state.truePeakHistory[state.truePeakWrite] = input;
-            for (std::uint32_t phase = 0; phase < 4; ++phase) {
-                float interpolated = 0.0f;
-                for (std::uint32_t tap = 0; tap < 13; ++tap) {
-                    const auto index = (state.truePeakWrite + 13 - tap) % 13;
-                    interpolated += truePeakCoefficients_[phase][tap] *
-                        state.truePeakHistory[index];
-                }
-                frameTruePeak_ = std::max(frameTruePeak_, std::fabs(interpolated));
-            }
-            state.truePeakWrite = (state.truePeakWrite + 1) % 13;
+            PushTruePeak(state, input);
 
             auto filtered = shelf_.Process(input, state.shelfZ1, state.shelfZ2);
             filtered = highPass_.Process(filtered, state.highPassZ1, state.highPassZ2);
@@ -254,14 +280,14 @@ void LoudnessMeter::Process(const SpatialRenderBuffer& buffer) noexcept {
     }
 
     truePeakHold_ = std::max(truePeakHold_, frameTruePeak_);
-    frameSamples_ += buffer.Frames();
+    truePeakPending_ = true;
 }
 
 LoudnessSnapshot LoudnessMeter::Snapshot() const noexcept {
     LoudnessSnapshot snapshot;
     snapshot.valid = energyCount_ >= momentaryRing_.size();
     snapshot.channelCount = static_cast<std::uint32_t>(channels_.size());
-    snapshot.blockCount = static_cast<std::uint32_t>(integratedBlocks_.size());
+    snapshot.blockCount = gatedBlockCount_;
     snapshot.momentaryLufs = momentaryLufs_;
     snapshot.shortTermLufs = shortTermLufs_;
     snapshot.integratedLufs = integratedLufs_;

@@ -12,6 +12,15 @@
 .PARAMETER Filter
     按源码文件名（不含扩展名）正则过滤，例如 -Filter StepGate。
 
+.PARAMETER Suite
+    按不含扩展名的完整套件名精确选择；可传入多个名称，并与 Filter 取交集。
+
+.PARAMETER List
+    只列出选中套件及依赖，不创建目录、编译或运行测试。
+
+.PARAMETER OutDir
+    独立测试输出目录；默认 FFF.Native.Tests\_out，可用于并行定向验证。
+
 .PARAMETER SkipSeek
     跳过标记为 seek 相关的套件；只影响这些套件，不会整体跳过其它套件。
 
@@ -24,8 +33,11 @@
 #>
 param(
     [string]$Filter = "",
+    [string[]]$Suite = @(),
+    [switch]$List,
     [switch]$SkipSeek,
-    [int]$TimeoutSec = 120
+    [int]$TimeoutSec = 120,
+    [string]$OutDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,7 +49,7 @@ $RepoRoot  = [IO.Path]::GetFullPath((Join-Path $ScriptDir ".."))
 $NativeDir = Join-Path $RepoRoot "FFF.Native"
 $ReleaseDir = Join-Path $NativeDir "x64\Release"
 $LibPath  = Join-Path $ReleaseDir "FFF.Native.lib"
-$OutDir   = Join-Path $TestsDir "_out"
+$OutDir   = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $TestsDir "_out" } else { [IO.Path]::GetFullPath($OutDir) }
 $BuildDir = Join-Path $OutDir "build"
 $TmpDir   = Join-Path $OutDir "tmp"
 $AssetsDir = Join-Path $TestsDir "assets"
@@ -55,6 +67,9 @@ $ffmpegInclude = Join-Path $RepoRoot "third_party\ffmpeg\include"
 $ffmpegLibDir  = Join-Path $RepoRoot "third_party\ffmpeg\lib\x64"
 $ffmpegBin     = Join-Path $RepoRoot "third_party\ffmpeg\bin\x64"
 $vcpkgBin      = Join-Path $RepoRoot "third_party\vcpkg_installed\x64-windows\bin"
+$libiamfRoot   = Join-Path $RepoRoot "third_party\libiamf"
+$libiamfInclude = Join-Path $libiamfRoot "include"
+$libiamfLibDir = Join-Path $libiamfRoot "lib\x64"
 $FfmpegExe     = Join-Path $ffmpegBin "ffmpeg.exe"
 if (-not (Test-Path $FfmpegExe)) {
     $pathFfmpeg = Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue |
@@ -62,14 +77,14 @@ if (-not (Test-Path $FfmpegExe)) {
     if ($pathFfmpeg) { $FfmpegExe = $pathFfmpeg.Source }
 }
 
-foreach ($dir in @($OutDir, $BuildDir, $TmpDir)) {
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+if (-not $List) {
+    foreach ($dir in @($OutDir, $BuildDir, $TmpDir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    # Keep generated fixtures in this run's writable, optionally isolated tree.
+    $env:TEMP = $TmpDir
+    $env:TMP = $TmpDir
 }
-# The matrix may run under an account whose inherited TEMP points at
-# C:\Windows\TEMP, which is not writable for normal users. Pin all generated
-# test files to the repository output tree instead of relying on the caller.
-$env:TEMP = $TmpDir
-$env:TMP = $TmpDir
 
 # ---- 套件登记表 ----
 # Kind: Pure=头文件/纯算法；Native=链接 FFF.Native.lib；Http=需要本地 HTTP 服务；
@@ -79,6 +94,8 @@ $env:TMP = $TmpDir
 # LinkLib: 是否链接 FFF.Native.lib。
 # FfmpegLibs: 链接的 FFmpeg 导入库（相对 third_party\ffmpeg\lib\x64）。
 # SysLibs: 链接的系统库（winhttp/psapi 等）。
+# Libiamf: 直接编译 IAMF 解码器；启用现有 libiamf 及其完整静态依赖，不链接 fdk-aac。
+# Defines: 直接源码编译所需的额外 /D 定义。
 # Extra: 除主 cpp 外一起编译的源文件（相对 FFF.Native 目录）。
 # Args: 命令行参数；占位符 {BaseUrl} {Media} {FixtureDir} {Counter} {Latency} {MediaDir}。
 $Suites = @(
@@ -95,12 +112,29 @@ $Suites = @(
     @{ Name = "PacketCacheTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\IO\PacketCache.cpp"); Args = @() },
     @{ Name = "IoV2Tests";              Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "MembudgetMathTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorLoudnessTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\LoudnessMeter.cpp"); Args = @() },
+    @{ Name = "MonitorAnalysisTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorAnalyzerTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorSessionTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\MonitorSession.cpp"); Args = @() },
+    # Dynamically load this build even when an earlier player is on PATH.
+    @{ Name = "MonitorSessionApiTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @((Join-Path $ReleaseDir "FFF.Native.dll")) },
+    @{ Name = "ProgrammeAcceptanceTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorScanTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; Libiamf = $true; Defines = @("FFFNATIVE_EXPORTS"); FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib", "swresample-7.lib", "avfilter-12.lib"); SysLibs = @(); Extra = @("3FP\Audio\MonitorScan.cpp", "3FP\Audio\IamfAudioDecoder.cpp", "3FP\Audio\FdkAacStub.cpp", "3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
+    @{ Name = "MonitorProgrammeHistoryTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorPlaybackClockTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorPlaybackSubmissionTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorOutputStageTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "MonitorProcessorTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\MonitorProcessor.cpp", "3FP\Audio\MonitorFir.cpp"); Args = @() },
+    @{ Name = "MonitorDevicePipelineTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\MonitorProcessor.cpp", "3FP\Audio\MonitorFir.cpp"); Args = @() },
+    @{ Name = "MonitorAcousticsControlTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\MonitorAcousticsControl.cpp"); Args = @() },
+    @{ Name = "MonitorFirTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\MonitorFir.cpp"); Args = @() },
+    @{ Name = "SofaRendererTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @("avfilter-12.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
     # SpatialAudioTests: codec boundary + ABI headers; no media, links FFF.Native.lib.
     @{ Name = "SpatialAudioTests";      Kind = "Pure";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     # SpatialEngineTests: unified SpatialFrame / BedPolicy / object / snapshot.
-    @{ Name = "SpatialEngineTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp"); Args = @() },
+    @{ Name = "SpatialEngineTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avfilter-12.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
     # SpatialBridgeTests: AVFrame 5.1 -> SpatialFrame -> engine -> AVFrame.
-    @{ Name = "SpatialBridgeTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib", "swresample-7.lib"); SysLibs = @(); Extra = @("3FP\Audio\SpatialAudioBridge.cpp", "3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp"); Args = @() },
+    @{ Name = "SpatialBridgeTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib", "swresample-7.lib", "avfilter-12.lib"); SysLibs = @(); Extra = @("3FP\Audio\SpatialAudioBridge.cpp", "3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
     # LicensedSpatialHostTests: mock module DLL is built by build_spatial_mock.ps1.
     @{ Name = "LicensedSpatialHostTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\LicensedSpatialHost.cpp"); Args = @("SpatialMockModule.dll") },
     # SpatialInputHostTests: same test DLL, v2 input-only element contract.
@@ -173,19 +207,17 @@ $Suites = @(
 )
 
 # ---- 工具发现 ----
+. (Join-Path $RepoRoot "tools\Resolve-Toolchain.ps1")
 function Find-Vcvars {
-    $patterns = @(
-        "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat",
-        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat"
-    )
-    foreach ($p in $patterns) {
-        $hits = @(Resolve-Path $p -ErrorAction SilentlyContinue)
-        if ($hits.Count -gt 0) { return $hits[0].Path }
+    foreach ($vsDirectory in @(Get-VisualStudioCandidateDirectories)) {
+        $candidate = Join-Path $vsDirectory "VC\Auxiliary\Build\vcvars64.bat"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
     }
     return $null
 }
 
-$vcvars = Find-Vcvars
+# -List only inspects suite metadata; discover the compiler after that early exit.
+$vcvars = $null
 # 解析一次 python 绝对路径，子进程直接用该路径，不依赖子 shell 的 PATH。
 $python = $null
 $pyCmd = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -340,6 +372,27 @@ function Invoke-Build {
 
     $includes = "/I`"$NativeDir`""
     if (Test-Path $ffmpegInclude) { $includes += " /I`"$ffmpegInclude`"" }
+    $compileOptions = @()
+    foreach ($define in $Suite.Defines) { $compileOptions += "/D$define" }
+    $iamfLibraries = @()
+    if ($Suite.Libiamf) {
+        foreach ($required in @(
+            (Join-Path $libiamfInclude "IAMF_decoder.h"),
+            (Join-Path $libiamfRoot "oar\include\oar.h"),
+            (Join-Path $libiamfLibDir "iamf.lib"),
+            (Join-Path $libiamfLibDir "oar.lib")
+        )) {
+            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+                return @{ Ok = $false; Reason = "缺少 IAMF 依赖（先跑 tools\准备Libiamf.ps1）：$required" }
+            }
+        }
+        $includes += " /I`"$libiamfInclude`" /I`"$(Join-Path $libiamfRoot 'oar\include')`""
+        # Vendor libraries use the shared release CRT. FdkAacStub.cpp owns the
+        # unlicensed AAC entry points, so never link the bundled fdk-aac.lib.
+        $compileOptions += @("/MD", "/DFFF_WITH_LIBIAMF=1")
+        $iamfLibraries = @(Get-ChildItem -LiteralPath $libiamfLibDir -Filter "*.lib" -Recurse -File |
+            Where-Object { $_.Name -ne "fdk-aac.lib" } | Sort-Object FullName)
+    }
 
     $sources = "`"$source`""
     foreach ($extra in $Suite.Extra) { $sources += " `"$(Join-Path $NativeDir $extra)`"" }
@@ -359,12 +412,13 @@ function Invoke-Build {
         $linkParts.Add("/LIBPATH:`"$ffmpegLibDir`"")
         foreach ($lib in $Suite.FfmpegLibs) { $linkParts.Add($lib) }
     }
+    foreach ($library in $iamfLibraries) { $linkParts.Add('"' + $library.FullName + '"') }
     foreach ($sys in $Suite.SysLibs) { $linkParts.Add($sys) }
 
     $link = ""
     if ($linkParts.Count -gt 0) { $link = " /link " + ($linkParts -join " ") }
 
-    $clLine = "cl /nologo /std:c++20 /EHsc /W4 /WX- /utf-8 $includes $sources /Fe:`"$exe`"$link"
+    $clLine = "cl /nologo /std:c++20 /EHsc /W4 /WX- /utf-8 $($compileOptions -join ' ') $includes $sources /Fe:`"$exe`"$link"
     $batch = @"
 @echo off
 set "PATH=C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem"
@@ -423,8 +477,15 @@ $discovered = Get-ChildItem $TestsDir -Filter "*Tests.cpp" | ForEach-Object { $_
 $registry = @{}
 foreach ($s in $Suites) { $registry[$s.Name] = $s }
 
+$requested = @($Suite | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+$unknown = @($requested | Where-Object { $_ -notin $discovered })
+if ($unknown.Count -gt 0) {
+    Write-Error ("未知测试套件：" + ($unknown -join ", "))
+    exit 1
+}
 $planned = New-Object System.Collections.Generic.List[object]
 foreach ($name in $discovered) {
+    if ($requested.Count -gt 0 -and $name -notin $requested) { continue }
     if ($Filter -and ($name -notmatch $Filter)) { continue }
     if ($registry.ContainsKey($name)) {
         $planned.Add($registry[$name])
@@ -436,11 +497,24 @@ foreach ($name in $discovered) {
 }
 
 if ($planned.Count -eq 0) {
-    Write-Host "没有匹配的测试套件（Filter='$Filter'）。"
+    Write-Host "没有匹配的测试套件（Filter='$Filter'；Suite='$($requested -join ',')'）。"
+    exit 0
+}
+
+if ($List) {
+    foreach ($entry in $planned) {
+        $nativeDependency = if ($entry.LinkLib) { "FFF.Native.lib" } else { "source-only" }
+        $ffmpegDependency = if ($entry.FfmpegLibs.Count) { $entry.FfmpegLibs -join "," } else { "none" }
+        $iamfDependency = if ($entry.Libiamf) { "libiamf + vendor static libs (no fdk-aac)" } else { "none" }
+        $systemDependency = if ($entry.SysLibs.Count) { $entry.SysLibs -join "," } else { "none" }
+        $extraSources = if ($entry.Extra.Count) { $entry.Extra -join "," } else { "none" }
+        Write-Output "$($entry.Name) | Kind=$($entry.Kind) | Native=$nativeDependency | FFmpeg=$ffmpegDependency | IAMF=$iamfDependency | System=$systemDependency | Extra=$extraSources"
+    }
     exit 0
 }
 
 # 预检：工具链缺失直接给明确提示，不静默失败。
+$vcvars = Find-Vcvars
 if (-not $vcvars) {
     Write-Host "BUILD_FAIL: 未找到 vcvars64.bat，无法编译任何套件。"
     foreach ($s in $planned) { $buildFail++ }
@@ -448,16 +522,16 @@ if (-not $vcvars) {
     exit 1
 }
 
-foreach ($suite in $planned) {
-    if ($suite.Seek -and $SkipSeek) {
-        $skip++; $skipReasons.Add("$($suite.Name): -SkipSeek 跳过 seek 相关套件")
-        Write-Host "==> SKIP $($suite.Name)（-SkipSeek）"
+foreach ($suiteEntry in $planned) {
+    if ($suiteEntry.Seek -and $SkipSeek) {
+        $skip++; $skipReasons.Add("$($suiteEntry.Name): -SkipSeek 跳过 seek 相关套件")
+        Write-Host "==> SKIP $($suiteEntry.Name)（-SkipSeek）"
         continue
     }
 
     # 环境前置判定：缺证据则跳过，不伪装通过。
     $skipReason = $null
-    switch ($suite.Kind) {
+    switch ($suiteEntry.Kind) {
         "Http" {
             # 同一服务不可用时，所有 Http 套件一致判 SKIP（exit 3 语义），不允许一部分 SKIP 一部分 FAIL。
             if (-not (Start-HttpServer)) { $skipReason = if ($script:HttpFailReason) { $script:HttpFailReason } else { "HTTP 服务不可用" } }
@@ -471,21 +545,21 @@ foreach ($suite in $planned) {
             elseif (-not (Test-Path $generator)) { $skipReason = "缺少夹具生成器：$generator" }
         }
         "Runner" {
-            if (-not $python) { $skipReason = "缺少 python，无法运行 $($suite.Name) runner" }
+            if (-not $python) { $skipReason = "缺少 python，无法运行 $($suiteEntry.Name) runner" }
             elseif (-not (Test-Path $SeekSkipRunner)) { $skipReason = "缺少 runner：$SeekSkipRunner" }
             elseif (-not (Test-Path $FfmpegExe)) { $skipReason = "缺少 ffmpeg：$FfmpegExe" }
         }
     }
     if ($skipReason) {
-        $skip++; $skipReasons.Add("$($suite.Name): $skipReason")
-        Write-Host "==> SKIP $($suite.Name)（$skipReason）"
+        $skip++; $skipReasons.Add("$($suiteEntry.Name): $skipReason")
+        Write-Host "==> SKIP $($suiteEntry.Name)（$skipReason）"
         continue
     }
 
     # Fixture：生成夹具目录。
     $fixtureDir = ""
-    if ($suite.Kind -eq "Fixture") {
-        $fixtureDir = Join-Path $TmpDir ("fixtures-" + $suite.Name)
+    if ($suiteEntry.Kind -eq "Fixture") {
+        $fixtureDir = Join-Path $TmpDir ("fixtures-" + $suiteEntry.Name)
         New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
         $generator = Join-Path $TestsDir "icc\make_icc_fixtures.py"
         $genProc = Start-Process -FilePath $python -ArgumentList @("`"$generator`"", "--out", "`"$fixtureDir`"") `
@@ -493,17 +567,17 @@ foreach ($suite in $planned) {
             -RedirectStandardError (Join-Path $TmpDir "icc-gen.err.log")
         $genProc.WaitForExit()
         if ($genProc.ExitCode -ne 0) {
-            $skip++; $skipReasons.Add("$($suite.Name): ICC 夹具生成失败（退出码 $($genProc.ExitCode)）")
-            Write-Host "==> SKIP $($suite.Name)（夹具生成失败）"
+            $skip++; $skipReasons.Add("$($suiteEntry.Name): ICC 夹具生成失败（退出码 $($genProc.ExitCode)）")
+            Write-Host "==> SKIP $($suiteEntry.Name)（夹具生成失败）"
             continue
         }
     }
 
     # Runner 套件没有可预先编译的矩阵 exe；runner 自己生成夹具、编译测试并运行。
-    if ($suite.Kind -eq "Runner") {
-        $runnerArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
-        $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
-        Write-Host "==> RUN   $($suite.Name) (runner) $($runnerArgs -join ' ')"
+    if ($suiteEntry.Kind -eq "Runner") {
+        $runnerArgs = Resolve-Args -Suite $suiteEntry -FixtureDir $fixtureDir
+        $runLog = Join-Path $TmpDir ($suiteEntry.Name + ".run.log")
+        Write-Host "==> RUN   $($suiteEntry.Name) (runner) $($runnerArgs -join ' ')"
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $python
         $psi.WorkingDirectory = $TestsDir
@@ -515,13 +589,13 @@ foreach ($suite in $planned) {
         $proc = [System.Diagnostics.Process]::Start($psi)
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
-        $suiteTimeout = if ($suite.TimeoutSec) { [int]$suite.TimeoutSec } else { $TimeoutSec }
+        $suiteTimeout = if ($suiteEntry.TimeoutSec) { [int]$suiteEntry.TimeoutSec } else { $TimeoutSec }
         $exited = $proc.WaitForExit($suiteTimeout * 1000)
         if (-not $exited) {
             try { $proc.Kill() } catch { }
             $proc.WaitForExit()
             $fail++
-            Write-Host "FAIL $($suite.Name): 超时（>${suiteTimeout}s），已终止"
+            Write-Host "FAIL $($suiteEntry.Name): 超时（>${suiteTimeout}s），已终止"
             Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
         } else {
             $runnerOut = $outTask.Result
@@ -533,15 +607,15 @@ foreach ($suite in $planned) {
             $code = $proc.ExitCode
             if ($code -eq 0) {
                 $pass++
-                Write-Host "PASS $($suite.Name)"
+                Write-Host "PASS $($suiteEntry.Name)"
             } elseif ($code -eq 3) {
-                $skip++; $skipReasons.Add("$($suite.Name): 套件自报跳过（退出码 3）")
-                Write-Host "SKIP $($suite.Name)（套件退出码 3）"
+                $skip++; $skipReasons.Add("$($suiteEntry.Name): 套件自报跳过（退出码 3）")
+                Write-Host "SKIP $($suiteEntry.Name)（套件退出码 3）"
             } else {
                 $fail++
                 $detail = ""
                 if (Test-Path $runLog) { $detail = (Get-Content $runLog -Raw -ErrorAction SilentlyContinue) }
-                Write-Host "FAIL $($suite.Name): 退出码 $code`n$detail"
+                Write-Host "FAIL $($suiteEntry.Name): 退出码 $code`n$detail"
             }
             Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
             continue
@@ -549,23 +623,23 @@ foreach ($suite in $planned) {
         continue
     }
 
-    Write-Host "==> BUILD $($suite.Name)"
-    $build = Invoke-Build -Suite $suite
+    Write-Host "==> BUILD $($suiteEntry.Name)"
+    $build = Invoke-Build -Suite $suiteEntry
     if (-not $build.Ok) {
         $buildFail++
-        Write-Host "BUILD_FAIL $($suite.Name): $($build.Reason)"
+        Write-Host "BUILD_FAIL $($suiteEntry.Name): $($build.Reason)"
         continue
     }
 
     $exe = $build.Exe
-    $testArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
+    $testArgs = Resolve-Args -Suite $suiteEntry -FixtureDir $fixtureDir
 
     # 运行时 PATH：Release DLL / FFmpeg / vcpkg 运行库优先。
     $runtimePath = @($ReleaseDir, $ffmpegBin, $vcpkgBin) | Where-Object { Test-Path $_ }
     $env:PATH = ($runtimePath -join ";") + ";" + $env:PATH
 
-    $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
-    Write-Host "==> RUN   $($suite.Name) $($testArgs -join ' ')"
+    $runLog = Join-Path $TmpDir ($suiteEntry.Name + ".run.log")
+    Write-Host "==> RUN   $($suiteEntry.Name) $($testArgs -join ' ')"
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $psi.WorkingDirectory = $OutDir
@@ -579,13 +653,13 @@ foreach ($suite in $planned) {
     $proc = [System.Diagnostics.Process]::Start($psi)
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
-    $suiteTimeout = if ($suite.TimeoutSec) { [int]$suite.TimeoutSec } else { $TimeoutSec }
+    $suiteTimeout = if ($suiteEntry.TimeoutSec) { [int]$suiteEntry.TimeoutSec } else { $TimeoutSec }
     $exited = $proc.WaitForExit($suiteTimeout * 1000)
     if (-not $exited) {
         try { $proc.Kill() } catch { }
         $proc.WaitForExit()
         $fail++
-        Write-Host "FAIL $($suite.Name): 超时（>${suiteTimeout}s），已终止"
+        Write-Host "FAIL $($suiteEntry.Name): 超时（>${suiteTimeout}s），已终止"
         Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII
         continue
     }
@@ -598,14 +672,14 @@ foreach ($suite in $planned) {
     Set-Content -LiteralPath "$runLog.err" -Value $runError -Encoding UTF8
     $code = $proc.ExitCode
     switch ($code) {
-        0  { $pass++; Write-Host "PASS $($suite.Name)" }
-        3  { $skip++; $skipReasons.Add("$($suite.Name): 套件自报跳过（退出码 3）")
-             Write-Host "SKIP $($suite.Name)（套件退出码 3）" }
+        0  { $pass++; Write-Host "PASS $($suiteEntry.Name)" }
+        3  { $skip++; $skipReasons.Add("$($suiteEntry.Name): 套件自报跳过（退出码 3）")
+             Write-Host "SKIP $($suiteEntry.Name)（套件退出码 3）" }
         default {
             $fail++
             $detail = ""
             if (Test-Path $runLog) { $detail = (Get-Content $runLog -Raw -ErrorAction SilentlyContinue) }
-            Write-Host "FAIL $($suite.Name): 退出码 $code`n$detail"
+            Write-Host "FAIL $($suiteEntry.Name): 退出码 $code`n$detail"
         }
     }
     # A latency suite leaves its delay active in the shared origin. Return the

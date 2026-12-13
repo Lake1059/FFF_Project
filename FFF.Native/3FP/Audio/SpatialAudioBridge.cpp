@@ -12,6 +12,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <map>
 
 namespace FFFPlayer::Spatial {
@@ -107,6 +108,13 @@ struct SpatialAudioBridge::Impl {
     std::vector<std::vector<float>> converted;
     std::vector<const float*> planes;
     SpatialFrame frame;
+    SpatialRenderBuffer pcm;
+    std::vector<AVChannel> pcmLayout;
+    std::vector<float> pcmWeights;
+    bool trial = false;
+    bool touchedResamplers = false;
+    std::vector<AVChannel> savedPcmLayout;
+    std::vector<float> savedPcmWeights;
 
     // Per-element resamplers for the IAMF / module path. A fresh SwrContext per
     // frame would discard the filter delay at every boundary (audible clicks on
@@ -140,6 +148,61 @@ struct SpatialAudioBridge::Impl {
         planes.clear();
         elementResamplers.clear();
     }
+
+    void BeginTrial() {
+        DiscardTrial();
+        // A discarded equal-weight channel map must not become the identity of
+        // the next PCM reference. Snapshot the bridge cache with the engine trial.
+        auto layout = pcmLayout;
+        auto weights = pcmWeights;
+        engine.BeginSpatialBatch();
+        savedPcmLayout = std::move(layout);
+        savedPcmWeights = std::move(weights);
+        trial = true;
+        touchedResamplers = false;
+    }
+
+    void CommitTrial(const ProgrammeFrameCallback& onReference = {}) {
+        engine.CommitSpatialBatch(onReference);
+        savedPcmLayout.clear();
+        savedPcmWeights.clear();
+        trial = false;
+        touchedResamplers = false;
+    }
+
+    void DiscardTrial() noexcept {
+        if (!trial) return;
+        engine.DiscardSpatialBatch();
+        pcmLayout.swap(savedPcmLayout);
+        pcmWeights.swap(savedPcmWeights);
+        savedPcmLayout.clear();
+        savedPcmWeights.clear();
+        // Swr cannot be snapshotted. A rejected frame is a discontinuity;
+        // clear every touched converter so rejected PCM cannot reappear.
+        if (touchedResamplers) ResetConverter();
+        trial = false;
+        touchedResamplers = false;
+    }
+
+    // A normal bridge call must adopt only after both output allocation and
+    // source-reference validation succeed. An explicit decoder batch keeps its
+    // existing caller-owned commit/discard boundary instead.
+    struct FrameTrial {
+        Impl& owner;
+        const bool owns;
+        bool accepted = false;
+
+        explicit FrameTrial(Impl& target) : owner(target), owns(!target.trial) {
+            if (owns) owner.BeginTrial();
+        }
+        ~FrameTrial() {
+            if (owns && !accepted) owner.DiscardTrial();
+        }
+        void Accept() {
+            if (owns) owner.CommitTrial();
+            accepted = true;
+        }
+    };
 };
 
 SpatialAudioBridge::SpatialAudioBridge() : impl_(std::make_unique<Impl>()) {}
@@ -147,6 +210,11 @@ SpatialAudioBridge::~SpatialAudioBridge() = default;
 
 bool SpatialAudioBridge::Configure(const std::uint32_t sampleRate,
     const std::uint32_t outputChannels, std::string& error) {
+    return Configure(sampleRate, outputChannels, error, outputChannels == 2);
+}
+
+bool SpatialAudioBridge::Configure(const std::uint32_t sampleRate,
+    const std::uint32_t outputChannels, std::string& error, const bool headphone) {
     if (sampleRate == 0 || outputChannels == 0) {
         error = "SpatialAudioBridge: sample rate and output channels are required";
         return false;
@@ -160,7 +228,7 @@ bool SpatialAudioBridge::Configure(const std::uint32_t sampleRate,
     config.sampleRate = sampleRate;
     config.outputChannels = outputChannels;
     config.outputLayout = layout;
-    config.headphone = outputChannels == 2;
+    config.headphone = headphone;
     if (!impl_->engine.Configure(config, error)) return false;
     bool changed = false;
     {
@@ -212,6 +280,148 @@ bool SpatialAudioBridge::ApplyTuning(const SpatialRenderConfig& tuning,
     return true;
 }
 
+namespace {
+
+// AVFrame audio is native-endian. Convert only the observation copy, without
+// channel remapping, resampling, quantization or writing to shared decoder data.
+template<class T>
+void CopyPcm(const AVFrame& frame, SpatialRenderBuffer& pcm, const bool planar,
+    const double scale, const double bias = 0.0) noexcept {
+    const auto stride = planar ? 1u : pcm.Channels();
+    for (std::uint32_t channel = 0; channel < pcm.Channels(); ++channel) {
+        const auto* source = frame.extended_data[planar ? channel : 0];
+        auto* dest = pcm.Plane(channel);
+        std::size_t offset = planar ? 0 : channel;
+        for (std::uint32_t i = 0; i < pcm.Frames(); ++i, offset += stride) {
+            T sample;
+            std::memcpy(&sample, source + offset * sizeof(T), sizeof(T));
+            dest[i] = static_cast<float>((static_cast<double>(sample) - bias) * scale);
+        }
+    }
+}
+
+float PcmWeight(const AVChannel channel) noexcept {
+    switch (channel) {
+        case AV_CHAN_LOW_FREQUENCY:
+        case AV_CHAN_LOW_FREQUENCY_2: return 0.0f;
+        case AV_CHAN_SIDE_LEFT:
+        case AV_CHAN_SIDE_RIGHT:
+        case AV_CHAN_BACK_LEFT:
+        case AV_CHAN_BACK_RIGHT:
+        case AV_CHAN_BACK_CENTER: return 1.41f;
+        default: return 1.0f;
+    }
+}
+
+} // namespace
+
+bool SpatialAudioBridge::MeasurePcm(const AVFrame* const frame) noexcept {
+    return MeasurePcm(frame, std::numeric_limits<std::int64_t>::min());
+}
+
+bool SpatialAudioBridge::MeasurePcm(const AVFrame* const frame, const std::int64_t sourcePts100ns,
+    const ProgrammeFrameCallback& onReference) noexcept {
+    if (!impl_->engine.ProgrammeEnabled() || !frame || frame->sample_rate <= 0 ||
+        frame->nb_samples <= 0 || !frame->extended_data || frame->ch_layout.nb_channels <= 0 ||
+        av_dict_get(frame->metadata, kSpatialProcessedMetadata, nullptr, 0)) return false;
+    const int channels = frame->ch_layout.nb_channels;
+    const auto format = static_cast<AVSampleFormat>(frame->format);
+    const bool planar = av_sample_fmt_is_planar(format) != 0;
+    if (av_get_bytes_per_sample(format) <= 0) return false;
+    for (int i = 0; i < (planar ? channels : 1); ++i)
+        if (!frame->extended_data[i]) return false;
+    try {
+        auto& pcm = impl_->pcm;
+        pcm.Resize(static_cast<std::uint32_t>(channels), static_cast<std::uint32_t>(frame->nb_samples));
+        switch (av_get_packed_sample_fmt(format)) {
+            case AV_SAMPLE_FMT_U8: CopyPcm<std::uint8_t>(*frame, pcm, planar, 0x1p-7, 128); break;
+            case AV_SAMPLE_FMT_S16: CopyPcm<std::int16_t>(*frame, pcm, planar, 0x1p-15); break;
+            case AV_SAMPLE_FMT_S32: CopyPcm<std::int32_t>(*frame, pcm, planar, 0x1p-31); break;
+            case AV_SAMPLE_FMT_S64: CopyPcm<std::int64_t>(*frame, pcm, planar, 0x1p-63); break;
+            case AV_SAMPLE_FMT_FLT: CopyPcm<float>(*frame, pcm, planar, 1.0); break;
+            case AV_SAMPLE_FMT_DBL: CopyPcm<double>(*frame, pcm, planar, 1.0); break;
+            default: return false;
+        }
+        const auto count = static_cast<std::size_t>(channels);
+        bool changed = impl_->pcmLayout.size() != count;
+        impl_->pcmLayout.resize(count);
+        impl_->pcmWeights.resize(count);
+        // Do not invent a mask for unspecified input. Track channel identity,
+        // not just weights: switching between two equal-weight maps still splits.
+        for (unsigned i = 0; i < count; ++i) {
+            const auto channel = av_channel_layout_channel_from_index(&frame->ch_layout, i);
+            changed |= impl_->pcmLayout[i] != channel;
+            impl_->pcmLayout[i] = channel;
+            impl_->pcmWeights[i] = PcmWeight(channel);
+        }
+        return impl_->engine.MeasurePcm(pcm, static_cast<std::uint32_t>(frame->sample_rate),
+            impl_->pcmWeights, changed, sourcePts100ns, onReference);
+    } catch (...) {
+        // An optional meter must not break transparent playback.
+        ResetProgramme();
+        return false;
+    }
+}
+
+void SpatialAudioBridge::SetProgrammeEnabled(const bool enabled) noexcept {
+    impl_->engine.SetProgrammeEnabled(enabled);
+}
+
+LoudnessSnapshot SpatialAudioBridge::ProgrammeMeters() const {
+    return impl_->engine.ProgrammeMeters();
+}
+
+std::uint32_t SpatialAudioBridge::ProgrammeChannels() const {
+    return ProgrammeMeters().channelCount;
+}
+
+std::uint32_t SpatialAudioBridge::ProgrammeSampleRate() const {
+    return impl_->engine.ProgrammeSampleRate();
+}
+
+std::uint64_t SpatialAudioBridge::ProgrammeRevision() const noexcept {
+    return impl_->engine.ProgrammeRevision();
+}
+
+std::uint64_t SpatialAudioBridge::ProgrammeEpoch() const noexcept {
+    return impl_->engine.ProgrammeEpoch();
+}
+
+bool SpatialAudioBridge::TakeProgrammeTail(LoudnessSnapshot& tail,
+    std::uint64_t& sourceRevision) noexcept {
+    return impl_->engine.TakeProgrammeTail(tail, sourceRevision);
+}
+
+bool SpatialAudioBridge::TakeProgrammeTail(LoudnessSnapshot& tail) noexcept {
+    return impl_->engine.TakeProgrammeTail(tail);
+}
+
+void SpatialAudioBridge::ResetProgramme() noexcept {
+    impl_->engine.ResetProgramme();
+    impl_->pcmLayout.clear();
+    impl_->pcmWeights.clear();
+}
+
+void SpatialAudioBridge::FlushTruePeak() noexcept {
+    impl_->engine.FlushTruePeak();
+}
+
+void SpatialAudioBridge::BeginSpatialBatch() {
+    impl_->BeginTrial();
+}
+
+void SpatialAudioBridge::CommitSpatialBatch() {
+    CommitSpatialBatch({});
+}
+
+void SpatialAudioBridge::CommitSpatialBatch(const ProgrammeFrameCallback& onReference) {
+    impl_->CommitTrial(onReference);
+}
+
+void SpatialAudioBridge::DiscardSpatialBatch() noexcept {
+    impl_->DiscardTrial();
+}
+
 bool SpatialAudioBridge::ShouldProcess(const AVFrame* const frame) const noexcept {
     if (frame == nullptr || frame->nb_samples <= 0) return false;
     if (impl_->config.sampleRate == 0 || impl_->config.outputChannels == 0) return false;
@@ -229,6 +439,7 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
         return nullptr;
     }
 
+    Impl::FrameTrial trial(*impl_);
     const auto channels = frame->ch_layout.nb_channels;
     ChannelLayoutGuard layoutGuard;
     const AVChannelLayout* sourceLayout = layoutGuard.Resolve(frame);
@@ -298,6 +509,7 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
             output[static_cast<std::size_t>(channel)] = reinterpret_cast<std::uint8_t*>(
                 impl_->converted[static_cast<std::size_t>(channel)].data());
         }
+        impl_->touchedResamplers = true;
         const auto produced = swr_convert(impl_->swr, output.data(), capacity,
             const_cast<const std::uint8_t**>(frame->extended_data), frame->nb_samples);
         if (produced < 0) {
@@ -333,7 +545,8 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
     spatialFrame.elements.push_back(std::move(bed));
 
     SpatialRenderBuffer rendered;
-    if (!impl_->engine.Process(spatialFrame, rendered, error)) return nullptr;
+    // The original PCM tap owns programme measurement, never the downmix.
+    if (!impl_->engine.Process(spatialFrame, rendered, error, false)) return nullptr;
 
     AVFrame* output = av_frame_alloc();
     if (output == nullptr) {
@@ -355,16 +568,46 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
     }
     av_dict_set(&output->metadata, kSpatialProcessedMetadata, "1", 0);
     output->pts = AV_NOPTS_VALUE;
+    trial.Accept();
     return output;
 }
 
 AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
-    std::string& error) noexcept {
+    std::string& error, const ProgrammeFrameCallback& onReference) noexcept {
     if (impl_->config.sampleRate == 0 || impl_->config.outputChannels == 0) {
         error = "SpatialAudioBridge: not configured";
         return nullptr;
     }
 
+    // Validate the source before touching endpoint resamplers or monitor DSP.
+    // Resampling can turn a short source element into a valid endpoint-sized
+    // block; rejecting its Programme reference afterward would already have
+    // advanced listening histories and published an unaccepted scene.
+    if (!frame.elements.empty()) {
+        if (frame.sampleRate == 0) {
+            error = "SpatialAudioBridge: spatial frame has no sample rate";
+            return nullptr;
+        }
+        for (const auto& element : frame.elements) {
+            if (element.frames < frame.frames) {
+                error = "SpatialAudioBridge: spatial element is shorter than the source frame";
+                return nullptr;
+            }
+            if (!frame.frames) continue;
+            if (!element.planar || !element.channels) {
+                error = "SpatialAudioBridge: spatial element has no source PCM";
+                return nullptr;
+            }
+            for (std::uint32_t channel = 0; channel < element.channels; ++channel) {
+                if (!element.planar[channel]) {
+                    error = "SpatialAudioBridge: spatial element has a missing source plane";
+                    return nullptr;
+                }
+            }
+        }
+    }
+
+    Impl::FrameTrial trial(*impl_);
     // IAMF and licensed modules can hand us 44.1 kHz content while the endpoint
     // runs at 48 kHz. Resample each element before the engine so the spatial
     // path does not silently fall back to libiamf's final bed on that mismatch.
@@ -409,10 +652,11 @@ AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
             // another element's filter state.
             const auto key = (static_cast<std::uint64_t>(source.id) << 32) |
                 static_cast<std::uint64_t>(index & 0xffffffffu);
+            impl_->touchedResamplers = true;
             auto& state = impl_->elementResamplers[key];
             const bool recreate = state.converter == nullptr ||
                 state.channels != static_cast<int>(source.channels) ||
-                state.inputRate != frame.sampleRate ||
+                state.inputRate != static_cast<int>(frame.sampleRate) ||
                 state.outputRate != static_cast<int>(impl_->config.sampleRate);
             if (recreate) {
                 if (state.converter != nullptr) swr_free(&state.converter);
@@ -492,7 +736,7 @@ AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
     }
 
     SpatialRenderBuffer rendered;
-    if (!impl_->engine.Process(*input, rendered, error)) return nullptr;
+    if (!impl_->engine.Process(*input, rendered, error, false)) return nullptr;
 
     AVFrame* output = av_frame_alloc();
     if (output == nullptr) {
@@ -514,12 +758,53 @@ AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
     }
     av_dict_set(&output->metadata, kSpatialProcessedMetadata, "1", 0);
     output->pts = AV_NOPTS_VALUE;
+    // Adopt the original source only after a listening frame can be returned.
+    // In a trial the source PCM is copied now, while coverage/meter/history are
+    // advanced only by CommitSpatialBatch. Endpoint Swr delay is never source time.
+    if (!impl_->engine.MeasureSpatialProgramme(frame, error, onReference)) {
+        av_frame_free(&output);
+        return nullptr;
+    }
+    trial.Accept();
     return output;
 }
 
-void SpatialAudioBridge::Reset() noexcept {
-    impl_->engine.Reset();
+bool SpatialAudioBridge::PrepareSofa(const std::wstring& absoluteFile, std::string& error) {
+    return impl_->engine.PrepareSofa(absoluteFile, error);
+}
+
+void SpatialAudioBridge::DisableSofa() noexcept {
+    impl_->engine.DisableSofa();
+}
+
+SofaNodeStatus SpatialAudioBridge::SofaStatus() const {
+    return impl_->engine.SofaStatus();
+}
+
+bool SpatialAudioBridge::SetMonitorRotation(const float yawDegrees, const float pitchDegrees,
+    const float rollDegrees, std::string& error) {
+    return impl_->engine.SetMonitorRotation(yawDegrees, pitchDegrees, rollDegrees, error);
+}
+
+ListenerState SpatialAudioBridge::MonitorRotation() const {
+    return impl_->engine.MonitorRotation();
+}
+
+void SpatialAudioBridge::SetDeviceProcessingEnabled(const bool enabled) noexcept {
+    impl_->engine.SetDeviceProcessingEnabled(enabled);
+}
+
+void SpatialAudioBridge::Reset(const bool preserveProgramme) noexcept {
+    // Recovery can interrupt an unadopted decoder pump. Restore its source-map
+    // cache before preserving Programme, otherwise the first replay could look
+    // like an accepted layout change and erase the coverage watermark.
+    impl_->DiscardTrial();
+    impl_->engine.Reset(preserveProgramme);
     impl_->ResetConverter();
+    if (!preserveProgramme) {
+        impl_->pcmLayout.clear();
+        impl_->pcmWeights.clear();
+    }
 }
 
 SpatialScene SpatialAudioBridge::Snapshot() const {
@@ -537,6 +822,10 @@ SpatialMeter SpatialAudioBridge::Meters() const {
 
 std::vector<SpatialElementMeter> SpatialAudioBridge::ElementMeters() const {
     return impl_->engine.ElementMeters();
+}
+
+void SpatialAudioBridge::SetElementLoudnessEnabled(const bool enabled) noexcept {
+    impl_->engine.SetElementLoudnessEnabled(enabled);
 }
 
 std::vector<SpatialElementLoudness> SpatialAudioBridge::ElementLoudness() const {

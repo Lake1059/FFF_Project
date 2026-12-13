@@ -1,8 +1,10 @@
 #include "pch.h"
 
 #include "3FP/Spatial/SpatialEngine.h"
+#include "3FP/Spatial/SofaRenderer.h"
 
 #include <cmath>
+#include <limits>
 
 namespace FFFPlayer::Spatial {
 namespace {
@@ -70,6 +72,38 @@ Vec3 Normalized(const Vec3 value) noexcept {
     return {value.x / length, value.y / length, value.z / length};
 }
 
+bool Rotated(const ListenerState& listener) noexcept {
+    return listener.yawDegrees != 0.0f || listener.pitchDegrees != 0.0f ||
+        listener.rollDegrees != 0.0f;
+}
+
+Vec3 WorldToListener(Vec3 value, const ListenerState& listener) noexcept {
+    const auto yaw = listener.yawDegrees * (kPi / 180.0f);
+    const auto pitch = listener.pitchDegrees * (kPi / 180.0f);
+    const auto roll = listener.rollDegrees * (kPi / 180.0f);
+    // +yaw turns right; +pitch looks up; +roll lowers the right ear.
+    auto x = std::cos(yaw) * value.x - std::sin(yaw) * value.z;
+    auto z = std::sin(yaw) * value.x + std::cos(yaw) * value.z;
+    auto y = std::cos(pitch) * value.y - std::sin(pitch) * z;
+    z = std::sin(pitch) * value.y + std::cos(pitch) * z;
+    value.x = std::cos(roll) * x - std::sin(roll) * y;
+    value.y = std::sin(roll) * x + std::cos(roll) * y;
+    value.z = z;
+    return value;
+}
+
+Vec3 ListenerToWorld(Vec3 value, const ListenerState& listener) noexcept {
+    const auto yaw = listener.yawDegrees * (kPi / 180.0f);
+    const auto pitch = listener.pitchDegrees * (kPi / 180.0f);
+    const auto roll = listener.rollDegrees * (kPi / 180.0f);
+    const auto x = std::cos(roll) * value.x + std::sin(roll) * value.y;
+    const auto y = -std::sin(roll) * value.x + std::cos(roll) * value.y;
+    const auto up = std::cos(pitch) * y + std::sin(pitch) * value.z;
+    const auto forward = -std::sin(pitch) * y + std::cos(pitch) * value.z;
+    return {std::cos(yaw) * x + std::sin(yaw) * forward, up,
+        -std::sin(yaw) * x + std::cos(yaw) * forward};
+}
+
 int FindSpeaker(const LayoutDefinition& layout, const SpeakerId id) noexcept {
     if (id == SpeakerId::Unknown) return -1;
     for (std::uint32_t index = 0; index < layout.channels; ++index) {
@@ -95,7 +129,8 @@ bool IsTopSpeaker(const SpeakerId id) noexcept {
 }
 
 void AddChannel(SpatialRenderBuffer& output, const std::uint32_t target,
-    const float* source, const std::uint32_t frames, const float gain) noexcept {    if (target >= output.Channels() || source == nullptr || gain == 0.0f) return;
+    const float* source, const std::uint32_t frames, const float gain) noexcept {
+    if (target >= output.Channels() || source == nullptr || gain == 0.0f) return;
     auto* destination = output.Plane(target);
     if (destination == nullptr) return;
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
@@ -162,6 +197,38 @@ int FindNearest(const LayoutDefinition& target, const SpeakerId speaker) noexcep
         }
     }
     return best;
+}
+
+bool PanDirection(SpatialRenderBuffer& output, const LayoutDefinition& target,
+    const float* source, const std::uint32_t frames, const Vec3 direction,
+    const float gain, const float exponent) noexcept {
+    std::array<float, 24> weights{};
+    float sum = 0.0f;
+    int nearest = -1;
+    float nearestDot = -2.0f;
+    for (std::uint32_t channel = 0; channel < target.channels && channel < weights.size(); ++channel) {
+        const auto speaker = target.speakers[channel];
+        if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
+        const auto position = SpeakerPosition(speaker);
+        const auto dot = direction.x * position.x + direction.y * position.y + direction.z * position.z;
+        if (dot > nearestDot) {
+            nearestDot = dot;
+            nearest = static_cast<int>(channel);
+        }
+        if (dot <= 0.0f) continue;
+        weights[channel] = std::pow(dot, exponent);
+        sum += weights[channel];
+    }
+    if (sum <= 1.0e-6f) {
+        if (nearest < 0) return false;
+        weights[static_cast<std::size_t>(nearest)] = 1.0f;
+        sum = 1.0f;
+    }
+    for (std::uint32_t channel = 0; channel < target.channels && channel < weights.size(); ++channel) {
+        if (weights[channel] > 0.0f)
+            AddChannel(output, channel, source, frames, gain * weights[channel] / sum);
+    }
+    return true;
 }
 
 void AddPairs(SpatialRenderBuffer& output, const LayoutDefinition& target,
@@ -304,8 +371,204 @@ struct SpatialEngine::BinauralState {
     }
 };
 
-SpatialEngine::SpatialEngine() : binaural_(std::make_unique<BinauralState>()) {}
+// Keep uncommitted PCM, not copies of the entire loudness histories. The pump
+// bounds this queue. No snapshot or FIR/gating state advances until adoption.
+struct SpatialEngine::SpatialBatch {
+    struct Reference {
+        SpatialRenderBuffer pcm;
+        ProgrammeReferenceKind kind = ProgrammeReferenceKind::None;
+        LayoutId layout;
+        PresentationState presentation;
+        std::int64_t pts100ns = 0;
+        std::uint32_t sampleRate = 0;
+        std::vector<float> weights;
+        std::vector<SpeakerId> channelMap;
+        bool layoutChanged = false;
+        ProgrammeFrameCallback onReference;
+    };
+    std::vector<Reference> references;
+    std::vector<std::pair<std::uint32_t, SpatialRenderBuffer>> elements;
+    std::vector<SpatialRenderBuffer> outputs;
+    std::vector<SpatialElementMeter> elementMeters;
+    SpatialMeter meter;
+    SpatialScene scene;
+    bool hasScene = false;
+    bool hasElements = false;
+    // Stateful listening nodes must also roll back after partial failure.
+    BinauralState binaural;
+    std::vector<float> bass;
+    std::vector<std::vector<float>> delays;
+    std::vector<std::uint32_t> writes, lengths;
+    std::vector<std::array<float, 7>> pink;
+    std::uint32_t rng = 0;
+    float envelope = 0;
+    bool sofaTouched = false;
+    bool hasSofaStatus = false;
+    SofaNodeStatus sofaStatus;
+};
+
+void SpatialEngine::BeginSpatialBatch() {
+    DiscardSpatialBatch();
+    auto trial = std::make_unique<SpatialBatch>();
+    trial->binaural = *binaural_;
+    trial->bass = bassLowState_;
+    trial->delays = speakerDelayLines_;
+    trial->writes = speakerDelayWrite_;
+    trial->lengths = speakerDelayLength_;
+    trial->pink = pinkState_;
+    trial->rng = testRngState_;
+    trial->envelope = limiterEnvelope_;
+    batch_ = std::move(trial);
+}
+
+void SpatialEngine::DiscardSpatialBatch() noexcept {
+    auto trial = std::move(batch_);
+    if (!trial) return;
+    *binaural_ = std::move(trial->binaural);
+    bassLowState_ = std::move(trial->bass);
+    speakerDelayLines_ = std::move(trial->delays);
+    speakerDelayWrite_ = std::move(trial->writes);
+    speakerDelayLength_ = std::move(trial->lengths);
+    pinkState_ = std::move(trial->pink);
+    testRngState_ = trial->rng;
+    limiterEnvelope_ = trial->envelope;
+    // FFmpeg's convolution graph cannot be snapshotted. Never resume history
+    // advanced by PCM the decoder ultimately rejected; use fallback until the
+    // worker prepares a fresh graph at the next explicit retry boundary.
+    if (trial->sofaTouched)
+        InvalidateSofa("SOFA trial discarded; reprepare required");
+}
+
+void SpatialEngine::CommitSpatialBatch() {
+    CommitSpatialBatch({});
+}
+
+void SpatialEngine::CommitSpatialBatch(const ProgrammeFrameCallback& onReference) {
+    auto trial = std::move(batch_);
+    if (!trial) return;
+    for (const auto& reference : trial->references) {
+        CaptureProgramme(reference.pcm, reference.kind, reference.layout, reference.presentation,
+            reference.pts100ns, reference.sampleRate, reference.weights,
+            reference.layoutChanged, onReference ? onReference : reference.onReference,
+            reference.channelMap);
+    }
+    for (const auto& entry : trial->elements) {
+        SpatialElement element;
+        element.id = entry.first;
+        CaptureElementLoudness(element, entry.second);
+    }
+    for (const auto& output : trial->outputs) CaptureLoudness(output);
+    if (trial->hasElements) PublishElementMeters(std::move(trial->elementMeters));
+    if (trial->hasSofaStatus) {
+        std::lock_guard lock(sofaStatusMutex_);
+        sofaStatus_ = std::move(trial->sofaStatus);
+    }
+    if (trial->hasScene) {
+        std::scoped_lock lock(meterMutex_, sceneMutex_);
+        trial->meter.clipCount += meter_.clipCount;
+        meter_ = trial->meter;
+        scene_ = std::move(trial->scene);
+    }
+}
+
+SpatialEngine::SpatialEngine() : binaural_(std::make_unique<BinauralState>()),
+    sofa_(std::make_unique<SofaRenderer>()) {}
 SpatialEngine::~SpatialEngine() = default;
+
+bool SpatialEngine::PrepareSofa(const std::wstring& absoluteFile, std::string& error) {
+    error.clear();
+    bool prepared = false;
+    if (!config_.headphone || config_.outputChannels != 2 || config_.sampleRate == 0)
+        error = "SOFA requires a configured headphone endpoint";
+    else prepared = sofa_->Prepare(absoluteFile, config_.sampleRate, error);
+    std::lock_guard lock(sofaStatusMutex_);
+    sofaStatus_.requested = true;
+    sofaStatus_.ready = sofa_->Ready(); // only the serial worker reads this graph snapshot
+    sofaStatus_.reprepareRequired = !sofaStatus_.ready;
+    if (prepared) {
+        sofaStatus_.active = false;
+        sofaStatus_.sampleRate = config_.sampleRate;
+        sofaStatus_.reason = "SOFA prepared; awaiting adopted binaural block";
+    } else {
+        if (!sofaStatus_.ready) sofaStatus_.active = false;
+        sofaStatus_.reason = error;
+    }
+    return prepared;
+}
+
+void SpatialEngine::DisableSofa() noexcept {
+    sofa_->Disable();
+    std::lock_guard lock(sofaStatusMutex_);
+    sofaStatus_ = {};
+}
+
+SofaNodeStatus SpatialEngine::SofaStatus() const {
+    std::lock_guard lock(sofaStatusMutex_);
+    return sofaStatus_;
+}
+
+void SpatialEngine::InvalidateSofa(const char* reason) noexcept {
+    sofa_->Disable();
+    std::lock_guard lock(sofaStatusMutex_);
+    sofaStatus_.ready = false;
+    sofaStatus_.active = false;
+    sofaStatus_.reprepareRequired = sofaStatus_.requested;
+    if (sofaStatus_.requested) sofaStatus_.reason = reason;
+}
+
+void SpatialEngine::PublishSofaBlockStatus(const bool active, const char* reason) {
+    auto status = batch_ && batch_->hasSofaStatus ? batch_->sofaStatus : SofaStatus();
+    if (!status.requested) return;
+    status.active = active;
+    // Only the serial spatial worker calls this method. UI snapshots never
+    // inspect the renderer; a failed graph stops being ready immediately.
+    status.ready = sofa_->Ready();
+    status.reprepareRequired = !status.ready;
+    if (active) {
+        status.reason = "SOFA active";
+    } else if (reason) {
+        status.reason = reason;
+    }
+    if (batch_) {
+        batch_->sofaStatus = std::move(status);
+        batch_->hasSofaStatus = true;
+    } else {
+        std::lock_guard lock(sofaStatusMutex_);
+        sofaStatus_ = std::move(status);
+    }
+}
+
+bool SpatialEngine::SetMonitorRotation(const float yawDegrees, const float pitchDegrees,
+    const float rollDegrees, std::string& error) {
+    if (!std::isfinite(yawDegrees) || !std::isfinite(pitchDegrees) || !std::isfinite(rollDegrees) ||
+        std::fabs(yawDegrees) > 180.0f || std::fabs(pitchDegrees) > 180.0f || std::fabs(rollDegrees) > 180.0f) {
+        error = "Listener rotation requires finite degrees in [-180, 180]";
+        return false;
+    }
+    std::lock_guard lock(listenerMutex_);
+    monitorListener_.yawDegrees = yawDegrees;
+    monitorListener_.pitchDegrees = pitchDegrees;
+    monitorListener_.rollDegrees = rollDegrees;
+    monitorListener_.headTracking = false;
+    error.clear();
+    return true;
+}
+
+ListenerState SpatialEngine::MonitorRotation() const {
+    std::lock_guard lock(listenerMutex_);
+    return monitorListener_;
+}
+
+void SpatialEngine::SetDeviceProcessingEnabled(const bool enabled) noexcept {
+    if (deviceProcessingEnabled_ == enabled) return;
+    deviceProcessingEnabled_ = enabled;
+    // Discard tails when ownership changes, so a later bypass cannot resurrect
+    // bass or delay state produced before the physical processor was installed.
+    bassLowState_.clear();
+    speakerDelayLines_.clear();
+    speakerDelayWrite_.clear();
+    speakerDelayLength_.clear();
+}
 
 LayoutId SpatialEngine::RenderLayout() const noexcept {
     // Headphones render through a fixed 7.1.4 virtual bus, then BinauralNode.
@@ -332,7 +595,7 @@ bool SpatialEngine::Configure(const SpatialRenderConfig& config, std::string& er
         config_.outputChannels != config.outputChannels ||
         config_.outputLayout != layout ||
         config_.headphone != config.headphone) {
-        Reset();
+        ResetMonitor();
     }
     config_ = config;
     config_.outputLayout = layout;
@@ -342,7 +605,28 @@ bool SpatialEngine::Configure(const SpatialRenderConfig& config, std::string& er
 }
 
 bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& output,
-    std::string& error) {
+    std::string& error, const bool measureProgramme) {
+    // Direct callers get the same adoption boundary as a decoder pump. In
+    // particular, a later element/reference rejection must not publish the
+    // earlier elements' meter histories. An explicit outer batch owns adoption.
+    if (batch_) return ProcessFrame(frame, output, error, measureProgramme);
+    BeginSpatialBatch();
+    try {
+        if (!ProcessFrame(frame, output, error, measureProgramme)) {
+            DiscardSpatialBatch();
+            return false;
+        }
+        CommitSpatialBatch();
+        return true;
+    } catch (...) {
+        DiscardSpatialBatch();
+        throw;
+    }
+}
+
+bool SpatialEngine::ProcessFrame(const SpatialFrame& frame, SpatialRenderBuffer& output,
+    std::string& error, const bool measureProgramme) {
+    const bool reference = measureProgramme && programmeEnabled_;
     if (config_.sampleRate == 0 || config_.outputChannels == 0) {
         error = "SpatialEngine: not configured";
         return false;
@@ -357,6 +641,13 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     // It must produce silence for A/V sync, but it must not overwrite the last
     // real scene/meter snapshot with zeros while queued audio is still playing.
     if (frame.elements.empty()) return true;
+    // A rejected trial must not read past a short element while computing peaks.
+    for (const auto& element : frame.elements) {
+        if (element.frames < frame.frames) {
+            error = "SpatialEngine: element is shorter than the frame";
+            return false;
+        }
+    }
     const auto inputPeak = FrameInputPeak(frame);
     if (frame.frames == 0) {
         CaptureMeter(frame, output, inputPeak, 0.0f, 0.0f);
@@ -366,7 +657,13 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
 
     if (frame.preSpatialized != PreSpatializedMode::None) {
         if (!RenderPreSpatialized(frame, output, error)) return false;
-        ApplySpeakerCalibration(output);
+        if (reference && !MeasureSpatialProgramme(frame, error)) return false;
+        if (frame.preSpatialized != PreSpatializedMode::Binaural && !config_.headphone &&
+            !deviceProcessingEnabled_) {
+            if (config_.bassManagement) ApplyBassManagement(output);
+            ApplySpeakerCalibration(output);
+        }
+        PublishSofaBlockStatus(false, "Pre-spatialized input bypasses SOFA and rotation");
         ApplyMasterGain(output);
         ApplyMonoMonitor(output);
         const auto limiterGain = config_.limiter ? ApplyLimiter(output) : 0.0f;
@@ -387,17 +684,36 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     elementBus_.Resize(renderChannels, frame.frames);
     std::vector<SpatialElementMeter> elementMeters;
     elementMeters.reserve(frame.elements.size());
+    const auto listener = MonitorRotation();
     for (const auto& element : frame.elements) {
+        float monitorGain = element.gainDb;
+        {
+            std::lock_guard lock(gainMutex_);
+            const auto found = gainOverrides_.find(element.id);
+            if (found != gainOverrides_.end()) monitorGain = found->second;
+        }
         elementBus_.Clear();
-        if (!RenderElement(element, elementBus_, error)) return false;
+        if (monitorGain == element.gainDb) {
+            if (!RenderElement(element, elementBus_, error, config_, listener)) return false;
+        } else {
+            auto adjusted = element;
+            adjusted.gainDb = monitorGain;
+            if (!RenderElement(adjusted, elementBus_, error, config_, listener)) return false;
+        }
         CaptureElementMeter(element, elementBus_, elementMeters);
         CaptureElementLoudness(element, elementBus_);
         if (IsElementAudible(element.id)) AddBuffer(bus_, elementBus_);
     }
+    if (reference && !MeasureSpatialProgramme(frame, error)) return false;
     PublishElementMeters(std::move(elementMeters));
     const auto testing = ApplyTestSignal(bus_);
-    ApplySpeakerCalibration(bus_);
-    if (!testing && config_.bassManagement) ApplyBassManagement(bus_);
+    // Physical speaker DSP belongs after spatial placement. A headphone virtual
+    // bus is never a set of physical speakers; the device node owns this stage
+    // when enabled so bass, trim and relative delay are each applied once.
+    if (!config_.headphone && !deviceProcessingEnabled_) {
+        if (!testing && config_.bassManagement) ApplyBassManagement(bus_);
+        ApplySpeakerCalibration(bus_);
+    }
 
     float lfePeak = 0.0f;
     const auto busLayout = GetLayout(renderLayout);
@@ -413,6 +729,7 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     if (config_.headphone) {
         if (!RenderBinaural(bus_, output, error)) return false;
     } else {
+        PublishSofaBlockStatus(false, "Speaker endpoint bypasses SOFA");
         if (bus_.Channels() != output.Channels()) {
             error = "SpatialEngine: speaker bus/output channel mismatch";
             return false;
@@ -430,7 +747,14 @@ bool SpatialEngine::Process(const SpatialFrame& frame, SpatialRenderBuffer& outp
     return true;
 }
 
-void SpatialEngine::Reset() noexcept {
+void SpatialEngine::Reset(const bool preserveProgramme) noexcept {
+    ResetMonitor();
+    if (!preserveProgramme) ResetProgramme();
+}
+
+void SpatialEngine::ResetMonitor() noexcept {
+    batch_.reset();
+    InvalidateSofa("Spatial reset or endpoint change; worker reprepare required");
     bus_ = {};
     elementBus_ = {};
     bassLowState_.clear();
@@ -453,7 +777,7 @@ void SpatialEngine::Reset() noexcept {
         std::lock_guard lock(elementMeterMutex_);
         elementMeters_.clear();
     }
-    {
+    if (elementLoudnessEnabled_.load(std::memory_order_relaxed)) {
         std::lock_guard lock(elementLoudnessMutex_);
         elementLoudness_.clear();
     }
@@ -472,6 +796,8 @@ void SpatialEngine::Reset() noexcept {
 }
 
 void SpatialEngine::Flush() noexcept {
+    DiscardSpatialBatch();
+    InvalidateSofa("Spatial discontinuity; worker reprepare required");
     std::fill(bassLowState_.begin(), bassLowState_.end(), 0.0f);
     for (auto& line : speakerDelayLines_) std::fill(line.begin(), line.end(), 0.0f);
     std::fill(speakerDelayWrite_.begin(), speakerDelayWrite_.end(), 0U);
@@ -512,7 +838,7 @@ void SpatialEngine::ResetMeters() noexcept {
         std::lock_guard lock(elementMeterMutex_);
         elementMeters_.clear();
     }
-    {
+    if (elementLoudnessEnabled_.load(std::memory_order_relaxed)) {
         std::lock_guard lock(elementLoudnessMutex_);
         elementLoudness_.clear();
     }
@@ -652,8 +978,20 @@ std::vector<SpatialElementMeter> SpatialEngine::ElementMeters() const {
     return elementMeters_;
 }
 
-std::vector<SpatialElementLoudness> SpatialEngine::ElementLoudness() const {
+void SpatialEngine::SetElementLoudnessEnabled(const bool enabled) noexcept {
+    if (elementLoudnessEnabled_.load(std::memory_order_relaxed) == enabled) return;
+    // Never adopt element PCM captured under an earlier subscription. The
+    // worker serializes this transition with render/commit operations.
+    if (batch_) batch_->elements.clear();
     std::lock_guard lock(elementLoudnessMutex_);
+    elementLoudness_.clear();
+    elementLoudnessEnabled_.store(enabled, std::memory_order_relaxed);
+}
+
+std::vector<SpatialElementLoudness> SpatialEngine::ElementLoudness() const {
+    if (!elementLoudnessEnabled_.load(std::memory_order_relaxed)) return {};
+    std::lock_guard lock(elementLoudnessMutex_);
+    if (!elementLoudnessEnabled_.load(std::memory_order_relaxed)) return {};
     std::vector<SpatialElementLoudness> out;
     out.reserve(elementLoudness_.size());
     for (const auto& entry : elementLoudness_) {
@@ -676,7 +1014,324 @@ LoudnessSnapshot SpatialEngine::LoudnessMeters() const {
     return loudnessSnapshot_;
 }
 
+namespace {
+
+// Keep 100 ns timestamp rounding independent of endpoint resampler geometry.
+// Splitting whole seconds also avoids subtracting two large signed PTS values.
+std::int64_t SourceSampleOffset(const std::int64_t pts, const std::int64_t origin,
+    const std::uint32_t rate) noexcept {
+    constexpr std::int64_t ticks = 10'000'000;
+    const auto seconds = pts / ticks - origin / ticks;
+    const auto remainder = pts % ticks - origin % ticks;
+    const auto maximum = std::numeric_limits<std::int64_t>::max();
+    const auto minimum = std::numeric_limits<std::int64_t>::min();
+    if (seconds > maximum / rate) return maximum;
+    if (seconds < minimum / rate) return minimum;
+    const auto whole = seconds * rate;
+    const auto numerator = remainder * rate;
+    const auto fraction = (numerator + (numerator >= 0 ? ticks / 2 : -ticks / 2)) / ticks;
+    if (fraction > 0 && whole > maximum - fraction) return maximum;
+    if (fraction < 0 && whole < minimum - fraction) return minimum;
+    return whole + fraction;
+}
+
+std::int64_t AdvanceSourcePts(const std::int64_t pts, const std::uint32_t frames,
+    const std::uint32_t rate) noexcept {
+    const auto ticks = (static_cast<std::int64_t>(frames) * 10'000'000 + rate / 2) / rate;
+    const auto maximum = std::numeric_limits<std::int64_t>::max();
+    return pts > maximum - ticks ? maximum : pts + ticks;
+}
+
+} // namespace
+
+bool SpatialEngine::RenderProgrammeReference(const SpatialFrame& frame,
+    SpatialRenderBuffer& reference, std::string& error, const bool requireAuthoredGainComplete) {
+    error.clear();
+    if (frame.decoderPostProcessTail && frame.elements.empty()) {
+        reference.Resize(0, 0);
+        return true;
+    }
+    if (requireAuthoredGainComplete && !frame.authoredGainComplete) {
+        error = "SpatialEngine: programme reference requires complete authored element and submix gain";
+        return false;
+    }
+    if (frame.sampleRate == 0) {
+        error = "SpatialEngine: programme source has no sample rate";
+        return false;
+    }
+    if (frame.elements.empty() || !frame.frames) {
+        reference.Resize(0, 0);
+        if (requireAuthoredGainComplete) {
+            error = "SpatialEngine: strict programme reference has no source PCM";
+            return false;
+        }
+        return true; // Decoder timing placeholders do not become programme PCM.
+    }
+    for (const auto& element : frame.elements) {
+        if (element.frames < frame.frames) {
+            error = "SpatialEngine: programme element is shorter than the source frame";
+            return false;
+        }
+        if (requireAuthoredGainComplete) {
+            if (!element.planar || !element.channels) {
+                error = "SpatialEngine: strict programme element has no source PCM";
+                return false;
+            }
+            for (std::uint32_t channel = 0; channel < element.channels; ++channel) {
+                if (!element.planar[channel]) {
+                    error = "SpatialEngine: strict programme element has a missing source plane";
+                    return false;
+                }
+            }
+        }
+    }
+    if (frame.preSpatialized != PreSpatializedMode::None) {
+        const auto& element = frame.elements.front();
+        const auto channels = frame.preSpatialized == PreSpatializedMode::Binaural ? 2u : element.channels;
+        if (!element.planar || !channels || element.channels < channels) {
+            error = "SpatialEngine: pre-spatialized programme has no source PCM";
+            return false;
+        }
+        reference.Resize(channels, frame.frames);
+        reference.Clear();
+        // The producer already authored/spatialized these samples. Preserve its
+        // source channel order and do not repeat element gain or map gain.
+        for (std::uint32_t channel = 0; channel < channels; ++channel)
+            AddChannel(reference, channel, element.planar[channel], frame.frames, 1.0f);
+        return true;
+    }
+    SpatialRenderConfig config;
+    config.sampleRate = frame.sampleRate;
+    config.outputLayout = LayoutId::Layout7_1_4;
+    config.outputChannels = GetLayout(config.outputLayout).channels;
+    reference.Resize(config.outputChannels, frame.frames);
+    reference.Clear();
+    for (const auto& element : frame.elements) {
+        auto authored = element;
+        authored.bedPolicy = BedPolicy::Auto;
+        if (!RenderElement(authored, reference, error, config)) return false;
+    }
+    return true;
+}
+
+bool SpatialEngine::MeasureSpatialProgramme(const SpatialFrame& frame, std::string& error,
+    const ProgrammeFrameCallback& onReference) {
+    if (!programmeEnabled_ || frame.elements.empty() || frame.frames == 0) return true;
+    if (!RenderProgrammeReference(frame, programmeBus_, error)) return false;
+    if (frame.preSpatialized != PreSpatializedMode::None) {
+        const auto& element = frame.elements.front();
+        const bool binaural = frame.preSpatialized == PreSpatializedMode::Binaural;
+        const auto channels = programmeBus_.Channels();
+        const auto layout = binaural ? LayoutId::Stereo : element.layout;
+        std::vector<SpeakerId> channelMap(channels, SpeakerId::Unknown);
+        const auto& definition = GetLayout(layout);
+        if (definition.channels == channels)
+            std::copy_n(definition.speakers.begin(), channels, channelMap.begin());
+        if (!binaural) {
+            for (const auto& entry : element.channelMap)
+                if (entry.srcChannel < channels) channelMap[entry.srcChannel] = entry.speaker;
+        }
+        std::vector<float> weights(channels, 1.0f);
+        for (std::uint32_t channel = 0; channel < channels; ++channel) {
+            if (channelMap[channel] == SpeakerId::LowFrequency ||
+                channelMap[channel] == SpeakerId::LowFrequency2) weights[channel] = 0.0f;
+            else if (channelMap[channel] == SpeakerId::SideLeft ||
+                channelMap[channel] == SpeakerId::SideRight ||
+                channelMap[channel] == SpeakerId::BackLeft ||
+                channelMap[channel] == SpeakerId::BackRight ||
+                channelMap[channel] == SpeakerId::BackCenter) weights[channel] = 1.41f;
+        }
+        return CaptureProgramme(programmeBus_, ProgrammeReferenceKind::Spatial, layout, frame.presentation, frame.pts,
+            frame.sampleRate, weights, false, onReference, channelMap);
+    }
+    return CaptureProgramme(programmeBus_, ProgrammeReferenceKind::Spatial, LayoutId::Layout7_1_4, frame.presentation,
+        frame.pts, frame.sampleRate,
+        LoudnessWeights(LayoutId::Layout7_1_4, programmeBus_.Channels(), false), false, onReference);
+}
+
+bool SpatialEngine::CaptureProgramme(const SpatialRenderBuffer& buffer,
+    const ProgrammeReferenceKind kind, const LayoutId layout,
+    const PresentationState& presentation, const std::int64_t pts100ns,
+    const std::uint32_t sampleRate, const std::vector<float>& weights,
+    const bool layoutChanged, const ProgrammeFrameCallback& onReference,
+    const std::vector<SpeakerId>& channelMap) {
+    if (!programmeEnabled_ || buffer.Empty() || !sampleRate) return false;
+    if (batch_) {
+        batch_->references.push_back({buffer, kind, layout, presentation, pts100ns, sampleRate,
+            weights, channelMap, layoutChanged, onReference});
+        return true;
+    }
+    const bool timed = pts100ns != std::numeric_limits<std::int64_t>::min();
+    const bool timingChanged = programmeSourceRate_ && timed != programmeTimed_;
+    if (layoutChanged || timingChanged || programmeKind_ != kind ||
+        programmeSourceRate_ != sampleRate || programmeLayout_ != layout ||
+        programmeWeights_ != weights || programmeChannelMap_ != channelMap ||
+        presentation.presentationId != programmePresentation_.presentationId ||
+        presentation.programId != programmePresentation_.programId) {
+        if (programmeSourceRate_ && programmeTimed_) {
+            programme_.FlushTruePeak();
+            programmeTail_ = programme_.Snapshot();
+            programmeTailRevision_ = programmeRevision_;
+            programmeHasTail_ = true;
+        }
+        // Unknown source time cannot inherit a timed source's integration,
+        // LRA, peak hold or replay coverage. A later known time starts an
+        // independent logical group, leaving this accepted block intact.
+        if (timingChanged && timed) ++programmeEpoch_;
+        programme_.Reset();
+        ++programmeRevision_;
+        programmeHasCoverage_ = false;
+        programmeOriginPts_ = 0;
+        programmeCoveredEnd_ = 0;
+        programmeTimed_ = timed;
+        programmeKind_ = kind;
+        programmeLayout_ = layout;
+        programmePresentation_ = presentation;
+        programmeSourceRate_ = sampleRate;
+        programmeWeights_ = weights;
+        programmeChannelMap_ = channelMap;
+    }
+    programme_.Configure(sampleRate, weights);
+    std::int64_t start = 0;
+    std::uint32_t prefix = 0;
+    if (timed && programmeHasCoverage_) {
+        start = SourceSampleOffset(pts100ns, programmeOriginPts_, sampleRate);
+        if (start < programmeCoveredEnd_) {
+            // Use unsigned subtraction so even extreme negative PTS cannot overflow.
+            const auto overlap = static_cast<std::uint64_t>(programmeCoveredEnd_) -
+                static_cast<std::uint64_t>(start);
+            if (overlap >= buffer.Frames()) return true;
+            prefix = static_cast<std::uint32_t>(overlap);
+        } else if (start > programmeCoveredEnd_) {
+            // Publish the old cutoff's FIR tail before clearing continuous state.
+            // History consumes it before appending the first post-gap reference.
+            programme_.FlushTruePeak();
+            programmeTail_ = programme_.Snapshot();
+            programmeTailRevision_ = programmeRevision_;
+            programmeHasTail_ = true;
+            programme_.StartSegment();
+        }
+    } else if (timed) {
+        programmeOriginPts_ = pts100ns;
+    }
+    SpatialRenderBuffer tail;
+    const SpatialRenderBuffer* measured = &buffer;
+    if (prefix) {
+        tail.Resize(buffer.Channels(), buffer.Frames() - prefix);
+        for (std::uint32_t channel = 0; channel < buffer.Channels(); ++channel)
+            std::copy_n(buffer.Plane(channel) + prefix, tail.Frames(), tail.Plane(channel));
+        measured = &tail;
+    }
+    programme_.Process(*measured);
+    if (timed) {
+        programmeHasCoverage_ = true;
+        const auto maximum = std::numeric_limits<std::int64_t>::max();
+        programmeCoveredEnd_ = start > maximum - buffer.Frames()
+            ? maximum : start + buffer.Frames();
+    }
+    const auto snapshot = programme_.Snapshot();
+    {
+        std::lock_guard lock(programmeMutex_);
+        programmeRate_ = sampleRate;
+        programmeSnapshot_ = snapshot;
+    }
+    if (onReference) {
+        // The source block is already accepted. An optional history observer
+        // cannot roll it back, interrupt later batch references, or break audio.
+        try {
+            onReference(timed ? AdvanceSourcePts(pts100ns, prefix, sampleRate) : pts100ns,
+                measured->Frames(), sampleRate, measured->Channels(), snapshot);
+        } catch (...) {}
+    }
+    return true;
+}
+
+void SpatialEngine::MeasurePcm(const SpatialRenderBuffer& pcm, const std::uint32_t rate,
+    const std::vector<float>& weights, const bool layoutChanged) {
+    MeasurePcm(pcm, rate, weights, layoutChanged, std::numeric_limits<std::int64_t>::min());
+}
+
+bool SpatialEngine::MeasurePcm(const SpatialRenderBuffer& pcm, const std::uint32_t rate,
+    const std::vector<float>& weights, const bool layoutChanged, const std::int64_t sourcePts100ns,
+    const ProgrammeFrameCallback& onReference) {
+    return CaptureProgramme(pcm, ProgrammeReferenceKind::Pcm, LayoutId::Unknown, {},
+        sourcePts100ns, rate, weights, layoutChanged, onReference);
+}
+
+void SpatialEngine::SetProgrammeEnabled(const bool enabled) noexcept {
+    if (programmeEnabled_ == enabled) return;
+    programmeEnabled_ = enabled;
+    ResetProgramme();
+}
+
+LoudnessSnapshot SpatialEngine::ProgrammeMeters() const {
+    std::lock_guard lock(programmeMutex_);
+    return programmeSnapshot_;
+}
+
+std::uint32_t SpatialEngine::ProgrammeSampleRate() const {
+    std::lock_guard lock(programmeMutex_);
+    return programmeRate_;
+}
+
+bool SpatialEngine::TakeProgrammeTail(LoudnessSnapshot& tail,
+    std::uint64_t& sourceRevision) noexcept {
+    if (!programmeHasTail_) return false;
+    tail = programmeTail_;
+    sourceRevision = programmeTailRevision_;
+    programmeHasTail_ = false;
+    return true;
+}
+
+bool SpatialEngine::TakeProgrammeTail(LoudnessSnapshot& tail) noexcept {
+    std::uint64_t sourceRevision = 0;
+    return TakeProgrammeTail(tail, sourceRevision);
+}
+
+void SpatialEngine::ResetProgramme() noexcept {
+    if (batch_) batch_->references.clear();
+    programme_.Reset();
+    programmeTail_ = {};
+    programmeTailRevision_ = 0;
+    programmeHasTail_ = false;
+    ++programmeRevision_;
+    ++programmeEpoch_;
+    programmeTimed_ = false;
+    programmeKind_ = ProgrammeReferenceKind::None;
+    programmeLayout_ = LayoutId::Unknown;
+    programmePresentation_ = {};
+    programmeSourceRate_ = 0;
+    programmeWeights_.clear();
+    programmeChannelMap_.clear();
+    programmeHasCoverage_ = false;
+    programmeOriginPts_ = 0;
+    programmeCoveredEnd_ = 0;
+    std::lock_guard lock(programmeMutex_);
+    programmeRate_ = 0;
+    programmeSnapshot_ = {};
+}
+
+void SpatialEngine::FlushTruePeak() noexcept {
+    {
+        std::lock_guard lock(programmeMutex_);
+        if (programmeRate_) {
+            programme_.FlushTruePeak();
+            programmeSnapshot_ = programme_.Snapshot();
+        }
+    }
+    {
+        std::lock_guard lock(loudnessMutex_);
+        loudness_.FlushTruePeak();
+        loudnessSnapshot_ = loudness_.Snapshot();
+    }
+    if (elementLoudnessEnabled_.load(std::memory_order_relaxed)) {
+        std::lock_guard lock(elementLoudnessMutex_);
+        for (auto& entry : elementLoudness_) entry.second.meter.FlushTruePeak();
+    }
+}
+
 void SpatialEngine::ResetLoudness() noexcept {
+    ResetProgramme();
     loudness_.Reset();
     std::lock_guard lock(loudnessMutex_);
     loudnessSnapshot_ = {};
@@ -730,20 +1385,15 @@ bool SpatialEngine::RenderPreSpatialized(const SpatialFrame& frame,
 }
 
 bool SpatialEngine::RenderElement(const SpatialElement& element,
-    SpatialRenderBuffer& output, std::string& error) noexcept {
-    SpatialElement adjusted = element;
-    {
-        std::lock_guard lock(gainMutex_);
-        const auto found = gainOverrides_.find(element.id);
-        if (found != gainOverrides_.end()) adjusted.gainDb = found->second;
-    }
-    switch (adjusted.type) {
+    SpatialRenderBuffer& output, std::string& error, const SpatialRenderConfig& target,
+    const ListenerState& listener) noexcept {
+    switch (element.type) {
         case ElementType::Bed:
-            return RenderBed(adjusted, output, error);
+            return RenderBed(element, output, error, target, listener);
         case ElementType::Object:
-            return RenderObject(adjusted, output, error);
+            return RenderObject(element, output, error, target, listener);
         case ElementType::Hoa:
-            return RenderHoa(adjusted, output, error);
+            return RenderHoa(element, output, error, target, listener);
         case ElementType::Binaural:
             error = "SpatialEngine: binaural element must be marked pre-spatialized";
             return false;
@@ -754,7 +1404,7 @@ bool SpatialEngine::RenderElement(const SpatialElement& element,
 }
 
 bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer& output,
-    std::string& error) noexcept {
+    std::string& error, const SpatialRenderConfig& config, const ListenerState& listener) noexcept {
     if (element.planar == nullptr || element.channels == 0) {
         error = "SpatialEngine: bed element has no PCM";
         return false;
@@ -766,18 +1416,17 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
 
     const auto sourceLayout = element.layout == LayoutId::Unknown
         ? LayoutForChannels(element.channels) : element.layout;
-    const auto target = GetLayout(RenderLayout());
+    const auto& target = GetLayout(config.headphone ? LayoutId::Layout7_1_4 : config.outputLayout);
     auto policy = element.bedPolicy;
-    if (policy == BedPolicy::Auto && config_.bedPolicy != BedPolicy::Auto)
-        policy = config_.bedPolicy;
+    if (policy == BedPolicy::Auto) policy = config.bedPolicy;
     if (policy == BedPolicy::Auto) {
-        if (sourceLayout == RenderLayout()) policy = BedPolicy::Direct;
+        if (sourceLayout == target.id) policy = BedPolicy::Direct;
         else if (target.channels < element.channels) policy = BedPolicy::Downmix;
         else if (target.channels > element.channels) policy = BedPolicy::Upmix;
         else policy = BedPolicy::Direct;
     }
     if (policy == BedPolicy::Binauralize) {
-        if (!config_.headphone) {
+        if (!config.headphone) {
             error = "SpatialEngine: BedPolicy::Binauralize requires a headphone output";
             return false;
         }
@@ -786,7 +1435,7 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
     }
 
     if (policy == BedPolicy::Off) {
-        if (config_.headphone || element.channels != output.Channels()) {
+        if (config.headphone || element.channels != output.Channels()) {
             error = "SpatialEngine: BedPolicy::Off requires identical speaker channels";
             return false;
         }
@@ -819,6 +1468,12 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
             }
         }
         const auto speaker = channel < sourceSpeakers.size() ? sourceSpeakers[channel] : SpeakerId::Unknown;
+        if (Rotated(listener) && speaker != SpeakerId::Unknown &&
+            speaker != SpeakerId::LowFrequency && speaker != SpeakerId::LowFrequency2) {
+            PanDirection(output, target, source, output.Frames(),
+                WorldToListener(Normalized(SpeakerPosition(speaker)), listener), gain, 8.0f);
+            continue;
+        }
         const auto targetIndex = FindSpeaker(target, speaker);
         if (targetIndex >= 0) {
             AddChannel(output, static_cast<std::uint32_t>(targetIndex), source, output.Frames(), gain);
@@ -835,7 +1490,7 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
 }
 
 bool SpatialEngine::RenderObject(const SpatialElement& element, SpatialRenderBuffer& output,
-    std::string& error) noexcept {
+    std::string& error, const SpatialRenderConfig& config, const ListenerState& listener) noexcept {
     if (element.planar == nullptr || element.channels == 0 || element.planar[0] == nullptr) {
         error = "SpatialEngine: object element has no PCM";
         return false;
@@ -844,51 +1499,28 @@ bool SpatialEngine::RenderObject(const SpatialElement& element, SpatialRenderBuf
         error = "SpatialEngine: object element is shorter than the frame";
         return false;
     }
-    const auto target = GetLayout(RenderLayout());
+    const auto& target = GetLayout(config.headphone ? LayoutId::Layout7_1_4 : config.outputLayout);
     if (target.channels == 0) {
         error = "SpatialEngine: object output layout is unknown";
         return false;
     }
 
-    auto direction = Normalized(element.position);
-    const auto width = std::clamp(element.width * config_.objectWidthScale, 0.0f, 1.0f);
+    const auto direction = WorldToListener(Normalized(element.position), listener);
+    const auto width = std::clamp(element.width * config.objectWidthScale, 0.0f, 1.0f);
     const auto divergence = std::clamp(
-        element.divergence * config_.objectDivergenceScale, 0.0f, 1.0f);
+        element.divergence * config.objectDivergenceScale, 0.0f, 1.0f);
     const auto spread = std::clamp(divergence + width * 0.5f, 0.0f, 1.0f);
     const auto exponent = 8.0f - 6.0f * spread;
-    std::array<float, 24> weights{};
-    float sum = 0.0f;
-    for (std::uint32_t channel = 0; channel < target.channels && channel < weights.size(); ++channel) {
-        const auto speaker = target.speakers[channel];
-        if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
-        const auto position = SpeakerPosition(speaker);
-        const auto dot = direction.x * position.x + direction.y * position.y + direction.z * position.z;
-        if (dot <= 0.0f) continue;
-        const auto weight = std::pow(dot, exponent);
-        weights[channel] = weight;
-        sum += weight;
-    }
-    if (sum <= 1.0e-6f) {
-        // Degenerate direction: use the nearest non-LFE speaker.
-        const auto nearest = FindNearest(target, SpeakerId::FrontCenter);
-        if (nearest < 0) {
-            error = "SpatialEngine: no speaker can receive the object";
-            return false;
-        }
-        weights[static_cast<std::size_t>(nearest)] = 1.0f;
-        sum = 1.0f;
-    }
-
-    const auto gain = DbToLinear(element.gainDb) / sum;
-    for (std::uint32_t channel = 0; channel < target.channels && channel < weights.size(); ++channel) {
-        if (weights[channel] <= 0.0f) continue;
-        AddChannel(output, channel, element.planar[0], output.Frames(), weights[channel] * gain);
+    if (!PanDirection(output, target, element.planar[0], output.Frames(), direction,
+        DbToLinear(element.gainDb), exponent)) {
+        error = "SpatialEngine: no speaker can receive the object";
+        return false;
     }
     return true;
 }
 
 bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer& output,
-    std::string& error) noexcept {
+    std::string& error, const SpatialRenderConfig& config, const ListenerState& listener) noexcept {
     if (element.planar == nullptr || element.channels == 0) {
         error = "SpatialEngine: HOA element has no PCM";
         return false;
@@ -899,7 +1531,7 @@ bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer
     }
     auto order = element.hoaOrder;
     if (order == 0) order = HoaOrderForChannels(element.channels);
-    order = std::min(order, std::min(config_.hoaMaxOrder, 2u));
+    order = std::min(order, std::min(config.hoaMaxOrder, 2u));
     if (order > 2) {
         error = "SpatialEngine: HOA order above 2 is not implemented";
         return false;
@@ -914,7 +1546,7 @@ bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer
         return false;
     }
 
-    const auto target = GetLayout(RenderLayout());
+    const auto& target = GetLayout(config.headphone ? LayoutId::Layout7_1_4 : config.outputLayout);
     if (target.channels == 0) {
         error = "SpatialEngine: HOA output layout is unknown";
         return false;
@@ -923,7 +1555,9 @@ bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer
     for (std::uint32_t channel = 0; channel < target.channels && channel < basis.size(); ++channel) {
         const auto speaker = target.speakers[channel];
         if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
-        HoaBasis(Normalized(SpeakerPosition(speaker)), order,
+        // Decode the authored HOA field at the world direction corresponding
+        // to each listener-space virtual speaker (the inverse placement).
+        HoaBasis(ListenerToWorld(Normalized(SpeakerPosition(speaker)), listener), order,
             element.hoaNormalization, basis[channel].data());
     }
 
@@ -961,6 +1595,16 @@ bool SpatialEngine::RenderBinaural(const SpatialRenderBuffer& bus,
         error = "SpatialEngine: binaural bus does not match the virtual layout";
         return false;
     }
+    const bool sofaReady = sofa_->Ready();
+    if (batch_ && sofaReady) batch_->sofaTouched = true;
+    if (sofaReady && sofa_->Process(bus, RenderLayout(), config_.sampleRate, output)) {
+        // Parametric tails no longer describe the adopted stream. A later
+        // graph failure starts a clean fallback rather than replaying old tails.
+        if (binaural_->sampleRate != 0) binaural_->Reset(0, 0);
+        PublishSofaBlockStatus(true);
+        return true;
+    }
+    PublishSofaBlockStatus(false, sofaReady ? sofa_->LastError() : nullptr);
     binaural_->Ensure(config_.sampleRate, bus.Channels());
 
     const auto headWidth = std::clamp(config_.hrtfHeadWidthScale, 0.5f, 2.0f);
@@ -1202,15 +1846,14 @@ void SpatialEngine::CaptureMeter(const SpatialFrame& frame, const SpatialRenderB
     meter.outputRms = samples > 0.0 ? static_cast<float>(std::sqrt(sumSquares / samples)) : 0.0f;
     meter.clipCount = clipCount;
 
+    if (batch_) {
+        meter.clipCount += batch_->meter.clipCount;
+        batch_->meter = meter;
+        return;
+    }
     std::lock_guard lock(meterMutex_);
-    meter_.inputPeak = meter.inputPeak;
-    meter_.outputPeak = meter.outputPeak;
-    meter_.outputRms = meter.outputRms;
-    meter_.limiterGainDb = meter.limiterGainDb;
-    meter_.lfePeak = meter.lfePeak;
-    meter_.channelPeak = meter.channelPeak;
-    meter_.channelCount = meter.channelCount;
-    meter_.clipCount += meter.clipCount;
+    meter.clipCount += meter_.clipCount;
+    meter_ = meter;
     (void)frame;
 }
 
@@ -1252,13 +1895,23 @@ void SpatialEngine::CaptureElementMeter(const SpatialElement& element,
 }
 
 void SpatialEngine::PublishElementMeters(std::vector<SpatialElementMeter> meters) noexcept {
+    if (batch_) {
+        batch_->elementMeters = std::move(meters);
+        batch_->hasElements = true;
+        return;
+    }
     std::lock_guard lock(elementMeterMutex_);
     elementMeters_ = std::move(meters);
 }
 
 void SpatialEngine::CaptureElementLoudness(const SpatialElement& element,
     const SpatialRenderBuffer& buffer) noexcept {
-    if (config_.sampleRate == 0 || buffer.Empty()) return;
+    if (!elementLoudnessEnabled_.load(std::memory_order_relaxed) ||
+        config_.sampleRate == 0 || buffer.Empty()) return;
+    if (batch_) {
+        batch_->elements.emplace_back(element.id, buffer);
+        return;
+    }
     std::lock_guard lock(elementLoudnessMutex_);
     auto& state = elementLoudness_[element.id];
     if (state.sampleRate != config_.sampleRate || state.channels != buffer.Channels()) {
@@ -1271,6 +1924,10 @@ void SpatialEngine::CaptureElementLoudness(const SpatialElement& element,
 }
 
 void SpatialEngine::CaptureLoudness(const SpatialRenderBuffer& output) noexcept {
+    if (batch_) {
+        batch_->outputs.push_back(output);
+        return;
+    }
     loudness_.Process(output);
     const auto snapshot = loudness_.Snapshot();
     std::lock_guard lock(loudnessMutex_);
@@ -1339,14 +1996,20 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
     scene.capabilities.hoa = true;
     scene.capabilities.binaural = config_.headphone;
     scene.capabilities.hrtfPersonalization = config_.headphone;
+    scene.capabilities.headTracking = false; // no sensor node is connected
     scene.capabilities.bedUpmix = true;
     scene.capabilities.bassManagement = true;
     scene.capabilities.loudness = true;
     scene.capabilities.limiter = true;
     scene.capabilities.preSpatialized = scene.preSpatialized;
-    // Room, loudness and head tracking are deliberately false until their
-    // nodes exist; the GUI must not offer dead controls.
+    // Room correction and optional sensor input are separate device nodes;
+    // manual listener rotation uses its own versioned monitor interface.
 
+    if (batch_) {
+        batch_->scene = std::move(scene);
+        batch_->hasScene = true;
+        return;
+    }
     std::lock_guard lock(sceneMutex_);
     scene_ = std::move(scene);
 }

@@ -5,6 +5,10 @@
 #include "3FP/Api/FFF.Player.AudioPassthrough.h"
 #include "3FP/Audio/AsrAudioTap.h"
 #include "3FP/Audio/RealtimeLoudness.h"
+#include "3FP/Audio/MonitorSession.h"
+#include "3FP/Audio/MonitorAnalyzer.h"
+#include "3FP/Audio/MonitorDevicePipeline.h"
+#include "3FP/Audio/MonitorPlaybackClock.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -15,6 +19,7 @@ extern "C" {
 #include <array>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -38,6 +43,8 @@ struct PlayerAudioRuntimeState final {
     // internal storage, not the API contract.
     static constexpr std::uint32_t MaximumChannels = 24;
 
+    MonitorSession monitor;
+    MonitorAnalyzer analyzer;
     PlayerAudioRuntimeState() noexcept { ClearAll(); }
 
     void SetChannels(const std::uint32_t channels) noexcept {
@@ -118,6 +125,62 @@ struct PlayerAudioRuntimeState final {
     std::atomic<std::uint32_t> endpointFormFactor{0};
     std::atomic<std::uint32_t> endpointChannels{0};
     std::atomic<std::uint32_t> plugInstalled{0};
+    // Device-consumed graph, never the worker's ahead-of-playback preparation.
+    // IDs are opaque processor addresses; readers use Session-owned pins under
+    // its mutex and may never dereference an ID. Only common latency belongs in
+    // the Session A/V ledger, once; this renderer's media clock stays unadjusted.
+    // Publish only after ReleaseBuffer succeeds. Reading a processor directly
+    // would expose DSP state already advanced by an unsubmitted packet.
+    void PublishMonitorProcessingSnapshot(const FFF3FPMonitorProcessingSnapshot* snapshot,
+        const std::uint64_t id, const std::uint32_t commonFrames,
+        const std::int64_t common100ns, const std::uint64_t gainEpoch) noexcept {
+        std::array<std::uint32_t, sizeof(FFF3FPMonitorProcessingSnapshot) / sizeof(std::uint32_t)> words{};
+        if (snapshot) std::memcpy(words.data(), snapshot, sizeof(*snapshot));
+        monitorProcessingPublication.fetch_add(1, std::memory_order_seq_cst);
+        for (std::size_t index = 0; index < words.size(); ++index)
+            monitorProcessingSnapshot[index].store(words[index], std::memory_order_seq_cst);
+        monitorProcessingLatencyFrames.store(commonFrames, std::memory_order_seq_cst);
+        monitorProcessingLatency100ns.store(common100ns, std::memory_order_seq_cst);
+        monitorProcessingGainEpoch.store(gainEpoch, std::memory_order_seq_cst);
+        monitorProcessingActiveId.store(id, std::memory_order_seq_cst);
+        monitorProcessingPublication.fetch_add(1, std::memory_order_seq_cst);
+    }
+    // API readers retry; the serialized worker/device producer never retries.
+    // All actual fields come from the same successful endpoint submission.
+    bool ReadMonitorProcessingRuntime(FFF3FPMonitorProcessingSnapshot& snapshot,
+        std::uint64_t& id, std::uint32_t& commonFrames, std::int64_t& common100ns,
+        std::uint64_t& gainEpoch) const noexcept {
+        std::array<std::uint32_t, sizeof(FFF3FPMonitorProcessingSnapshot) / sizeof(std::uint32_t)> words{};
+        for (;;) {
+            const auto before = monitorProcessingPublication.load(std::memory_order_seq_cst);
+            if (before & 1u) continue;
+            for (std::size_t index = 0; index < words.size(); ++index)
+                words[index] = monitorProcessingSnapshot[index].load(std::memory_order_seq_cst);
+            id = monitorProcessingActiveId.load(std::memory_order_seq_cst);
+            commonFrames = monitorProcessingLatencyFrames.load(std::memory_order_seq_cst);
+            common100ns = monitorProcessingLatency100ns.load(std::memory_order_seq_cst);
+            gainEpoch = monitorProcessingGainEpoch.load(std::memory_order_seq_cst);
+            if (before == monitorProcessingPublication.load(std::memory_order_seq_cst)) break;
+        }
+        std::memcpy(&snapshot, words.data(), sizeof(snapshot));
+        return snapshot.size == sizeof(snapshot);
+    }
+    bool ReadMonitorProcessingSnapshot(FFF3FPMonitorProcessingSnapshot& snapshot) const noexcept {
+        std::uint64_t id = 0, gainEpoch = 0;
+        std::uint32_t commonFrames = 0;
+        std::int64_t common100ns = 0;
+        return ReadMonitorProcessingRuntime(snapshot, id, commonFrames, common100ns, gainEpoch);
+    }
+    std::atomic<std::uint32_t> monitorProcessingPublication{0};
+    std::array<std::atomic<std::uint32_t>, sizeof(FFF3FPMonitorProcessingSnapshot) / sizeof(std::uint32_t)>
+        monitorProcessingSnapshot{};
+    std::atomic<std::uint64_t> monitorProcessingActiveId{0};
+    std::atomic<std::uint32_t> monitorProcessingLatencyFrames{0};
+    std::atomic<std::int64_t> monitorProcessingLatency100ns{0};
+    std::atomic<std::uint64_t> monitorProcessingGainEpoch{0};
+    // Finish may still have an unsubmitted FIR/delay tail after queue_ empties.
+    // True only after that tail AND the endpoint's submitted frames have drained.
+    std::atomic<bool> monitorProcessingDrained{true};
 };
 
 // Bed-route rule (product decision 2026-11-12, supersedes the old "headphone
@@ -149,10 +212,21 @@ public:
         std::int64_t timestampResolution100ns = 0) noexcept;
     FFFResult Finish() noexcept;
     void SetPaused(bool paused) noexcept;
-    void Reset(std::int64_t position100ns) noexcept;
+    void Reset(std::int64_t position100ns, bool preserveProgramme = false) noexcept;
     void SetVolume(float volume, bool muted) noexcept;
     void SetLoudness(bool enabled, int targetLufs, int rangeLu) noexcept;
     void SetMonoAudio(bool enabled) noexcept;
+    // Worker only, before queueing the next PCM. Preparation does not mutate
+    // graphs already captured by older chunks. nullptr restores the legacy path.
+    bool SetMonitorProcessing(std::shared_ptr<MonitorProcessor> processor) noexcept;
+    // Worker request; the device fixes one value for the complete next packet,
+    // including already queued PCM, latency boundaries and audition.
+    void SetMonitorProcessingBypass(bool bypassed) noexcept;
+    bool ApplyMonitorProcessingCommand(const FFF3FPMonitorProcessingCommand& command) noexcept;
+    void CollectMonitorProcessing() noexcept; // worker: reclaim retired graph pins
+    // Capture upstream gain/normalization/limiter changes in the next PCM epoch.
+    // Reset/Notify/Process on the graph itself are exclusively device producer calls.
+    void NotifyMonitorExternalGainChange() noexcept;
     // A-02: dynamic pool ceiling for resident decoded-PCM bytes. Unlike the old
     // hard cap, exceeding the ceiling never rejects a decoded frame: the pool
     // compacts the oldest queued PCM into logical silence (timeline preserved) and
@@ -184,6 +258,12 @@ public:
     // Raw EndpointFormFactor read when this instance opened its device.
     std::uint32_t EndpointFormFactor() const noexcept;
     std::int64_t Position100ns() const noexcept;
+    std::int64_t Position100ns(std::int64_t& commonLatency100ns) const noexcept;
+    // One clock sample and its safe interpolation limit, each with the latency
+    // of the PCM covering that position. No second lookup across a graph seam.
+    void ReadPlaybackClock(std::int64_t& position100ns, std::int64_t& commonLatency100ns,
+        std::int64_t& linearLimit100ns, std::int64_t& linearLimitLatency100ns,
+        std::int64_t* epochOrigin100ns = nullptr) const noexcept;
     /// True once the endpoint has started and the media clock is advancing. A
     /// session must not treat Position100ns() as the clock before this, or an
     /// endpoint that is slow to open freezes video at the resume position.
@@ -191,6 +271,7 @@ public:
         return clockRunning_.load(std::memory_order_acquire);
     }
     std::int64_t TimelineLimit100ns() const noexcept;
+    std::int64_t TimelineLimit100ns(std::int64_t& commonLatency100ns) const noexcept;
     std::int64_t Buffered100ns() const noexcept;
     std::uint64_t UnderrunCount() const noexcept;
     // The buffer duration WASAPI actually granted at Initialize time (both modes,
@@ -202,6 +283,7 @@ public:
     std::uint64_t DroppedOverlapFrames() const noexcept;
     std::uint32_t OutputSampleRate() const noexcept;
     std::uint16_t OutputChannels() const noexcept;
+    std::uint32_t OutputChannelMask() const noexcept;
     std::uint16_t OutputBitsPerSample() const noexcept;
     std::uint16_t OutputValidBitsPerSample() const noexcept;
     bool OutputIsFloat() const noexcept;
@@ -281,9 +363,18 @@ private:
         std::vector<std::uint8_t> bytes;
         std::size_t offset = 0;
         std::size_t silenceBytes = 0;
+        MonitorDevicePipeline::GraphRef processing;
+        MonitorOutputStage::Metadata output;
+        std::uint32_t processingSegment = 1;
+        bool processingCounted = false;
     };
     void RenderThread() noexcept;
-    void ApplyGain(std::vector<std::uint8_t>& converted) noexcept;
+    void ApplyLoudness(std::vector<std::uint8_t>& converted) noexcept;
+    MonitorOutputStage::Metadata CaptureOutputStage(std::size_t frames) noexcept;
+    void PublishMonitorProcessing() noexcept; // mutex_ held; device producer only
+    void ClearMonitorProcessingRuntime() noexcept;
+    void UpdateProcessingDrained(bool endpointEmpty) noexcept; // mutex_ held; device only
+    std::uint32_t QueuedProcessingTailFrames() const noexcept; // mutex_ held
     FFFResult EnsureResampler(const AVFrame* frame, const BedRoute route) noexcept;
     // The same swr allocation the non-seam path builds, but kept in its own slot so
     // a plug that bails out mid-stream can fold exactly the way today's code folds
@@ -332,6 +423,15 @@ private:
     // Chunked SPSC queue avoids vector compaction and represents long edit gaps
     // as logical silence instead of allocating several seconds of zero-filled PCM.
     std::deque<AudioChunk> queue_;
+    MonitorDevicePipeline processing_; // queue mutex protects capture/producer/collection
+    bool processingBypassRequested_ = false; // mutex_; worker writes, device samples
+    // Last genuine queued PCM, retained on worker for resampler-drain ownership.
+    MonitorDevicePipeline::GraphRef lastQueuedProcessing_;
+    MonitorOutputStage::Metadata lastQueuedOutput_{};
+    std::uint32_t lastQueuedSegment_ = 1;
+    std::uint32_t processingSegment_ = 1;
+    std::uint64_t processingGainEpoch_ = 1; // worker-owned, captured into chunks
+    std::size_t processingQueuedChunks_ = 0; // mutex_; keeps test signals excluded
     std::deque<std::vector<std::uint8_t>> reusableBuffers_;
     // Logical timeline bytes (PCM + silence); drives Buffered100ns and the
     // water-level policy.
@@ -431,6 +531,7 @@ private:
     std::vector<float> plugRightScratch_;
     std::size_t bedPlaneStrideFrames_ = 0;
     std::uint32_t outputSampleRate_;
+    std::uint32_t outputChannelMask_ = 0;
     std::int64_t deviceBufferDuration100ns_ = 0;
     std::uint16_t outputChannels_;
     std::uint16_t outputBlockAlign_;
@@ -438,6 +539,9 @@ private:
     std::uint16_t outputValidBitsPerSample_;
     bool outputFloat_;
     RealtimeLoudness loudness_;
+    bool loudnessEnabled_ = false; // worker-owned control cache for gain epochs
+    int loudnessTargetLufs_ = -18;
+    int loudnessRangeLu_ = 7;
     std::atomic<float> volume_;
     std::atomic<bool> muted_;
     std::atomic<bool> running_;
@@ -459,6 +563,16 @@ private:
     std::int64_t clockSampleQpc100ns_;
     std::int64_t clockLimitPosition100ns_;
     std::uint64_t clockEpoch_;
+    // The latency selector never round-trips endpoint frames through 100 ns.
+    // Readers interpolate these samples and select one graph under clockMutex_.
+    MonitorPlaybackClock processingClock_;
+    std::uint64_t clockSampleFrames_ = 0;
+    std::uint64_t clockSubmittedFrames_ = 0;
+    std::uint64_t clockProgrammeEndFrames_ = 0;
+    std::uint32_t clockLastRealCommonFrames_ = 0;
+    std::uint32_t clockOutputRate_ = 0;
+    std::int64_t clockAnchor100ns_ = 0;
+    bool clockProgrammeEnded_ = false;
     std::atomic<std::uint64_t> pendingMediaFrames_;
     std::atomic<std::uint64_t> playedMediaFrames_;
     // Count once per starvation episode after media has actually arrived;

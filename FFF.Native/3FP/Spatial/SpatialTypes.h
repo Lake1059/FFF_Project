@@ -7,8 +7,8 @@
 
 namespace FFFPlayer::Spatial {
 
-// Right-handed listener space: x = right, y = up, z = forward. Positions are
-// normalized to the unit sphere unless noted otherwise.
+// Listener space: x = right, y = up, z = forward. Positions are normalized to
+// the unit sphere unless noted otherwise; rotations are defined explicitly below.
 struct Vec3 {
     float x = 0.0f;
     float y = 0.0f;
@@ -131,10 +131,27 @@ struct SpatialElement {
 };
 
 struct ListenerState {
-    // Yaw/pitch in degrees; the engine treats the listener as the origin.
+    // Listener pose in degrees: +yaw turns the head right, +pitch looks up,
+    // +roll tilts the right ear toward the right shoulder. World-to-listener
+    // applies inverse yaw, then inverse pitch, then inverse roll. For example,
+    // +90 yaw puts a world-front source on the listener's left. Manual pose is
+    // a monitor operation; it never changes the authored Programme reference.
     float yawDegrees = 0.0f;
     float pitchDegrees = 0.0f;
-    bool headTracking = false;
+    bool headTracking = false; // no sensor node is connected
+    float rollDegrees = 0.0f;
+};
+
+// Internal C++ status only; no existing exported v2 ABI structure is extended.
+// active describes the last adopted block, ready a prepared graph. A graph
+// touched by a discarded IAMF trial cannot be resumed without a new Prepare.
+struct SofaNodeStatus {
+    bool requested = false;
+    bool ready = false;
+    bool active = false;
+    bool reprepareRequired = false;
+    std::uint32_t sampleRate = 0;
+    std::string reason = "SOFA disabled; using parametric binaural renderer";
 };
 
 struct PresentationState {
@@ -151,6 +168,13 @@ struct SpatialFrame {
     std::vector<SpatialElement> elements;
     ListenerState listener;
     PresentationState presentation;
+    // The producer applied complete per-sample element + submix authored gain
+    // to PCM. Required by strict IAMF programme scans; legacy modules default
+    // false and remain accepted by the ordinary live reference entry point.
+    bool authoredGainComplete = false;
+    // Decoder EOF output contains only postprocessor tail and no element taps.
+    // Strict Programme consumers may explicitly ignore this empty source frame.
+    bool decoderPostProcessTail = false;
 };
 
 struct SpeakerInfo {
@@ -257,8 +281,8 @@ struct SpatialRenderConfig {
     std::uint32_t outputChannels = 0;
     bool headphone = false;
     float masterGainDb = 0.0f;
-    // Monitor calibration, keyed by speaker. Applied to the speaker bus before
-    // bass management so a disabled or delayed speaker also changes its send.
+    // Physical speaker calibration, keyed by speaker. Applied after bass
+    // routing, and bypassed for headphones or an already binaural input.
     std::vector<SpeakerCalibration> speakerCalibration;
     // Host routing / decode policy. Auto keeps the per-frame metadata choice.
     BedPolicy bedPolicy = BedPolicy::Auto;
@@ -266,7 +290,7 @@ struct SpatialRenderConfig {
     bool monoMonitor = false;
     float objectWidthScale = 1.0f;
     float objectDivergenceScale = 1.0f;
-    // Built-in parametric HRTF fallback until a SOFA/profile node is wired.
+    // Built-in parametric HRTF fallback when the optional SOFA node is unavailable.
     float hrtfHeadWidthScale = 1.0f;
     float hrtfEarHeight = 0.0f;
     float hrtfItdScale = 1.0f;

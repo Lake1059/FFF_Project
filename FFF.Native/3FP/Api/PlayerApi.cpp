@@ -606,6 +606,73 @@ FFFResult FFF3FP_ResetSpatialSpeakerCalibration(const FFF3FPHandle player) noexc
     return player ? static_cast<PlayerSession*>(player)->ResetSpatialSpeakerCalibration()
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetMonitorSnapshot(FFF3FPHandle player, FFF3FPMonitorSnapshot* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorSnapshot(out) : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorSnapshotSince(FFF3FPHandle player, std::uint64_t* cursor,
+    std::uint32_t* segment, FFF3FPMonitorSnapshot* out, std::uint32_t* flags) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorSnapshotSince(cursor, segment, out, flags)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_ApplyMonitorCommand(FFF3FPHandle player, const FFF3FPMonitorCommand* command) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->ApplyMonitorCommand(command) : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorAnalysis(FFF3FPHandle player, FFF3FPMonitorAnalysis* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorAnalysis(out) : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetMonitorAnalysis(FFF3FPHandle player, std::uint32_t enabled) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetMonitorAnalysis(enabled) : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorBypassState(FFF3FPHandle player,
+    FFF3FPMonitorBypassState* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorBypassState(out)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorProgrammeSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorProgrammeSnapshot* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorProgrammeSnapshot(out)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_ReadMonitorHistory(FFF3FPHandle player,
+    FFF3FPMonitorHistoryPage* page, FFF3FPMonitorHistoryEntry* entries) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->ReadMonitorHistory(page, entries)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorProcessingConfig(FFF3FPHandle player,
+    FFF3FPMonitorProcessingConfig* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorProcessingConfig(out)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetMonitorProcessingConfig(FFF3FPHandle player,
+    const FFF3FPMonitorProcessingConfig* config) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetMonitorProcessingConfig(config)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorProcessingSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorProcessingSnapshot* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorProcessingSnapshot(out)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_ApplyMonitorProcessingCommand(FFF3FPHandle player,
+    const FFF3FPMonitorProcessingCommand* command) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->ApplyMonitorProcessingCommand(command)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorAcousticsConfig(FFF3FPHandle player,
+    FFF3FPMonitorAcousticsConfig* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorAcousticsConfig(out)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_SetMonitorAcousticsConfig(FFF3FPHandle player,
+    const FFF3FPMonitorAcousticsConfig* config) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->SetMonitorAcousticsConfig(config)
+                  : FFFResult::InvalidArgument;
+}
+FFFResult FFF3FP_GetMonitorAcousticsSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorAcousticsSnapshot* out) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->GetMonitorAcousticsSnapshot(out)
+                  : FFFResult::InvalidArgument;
+}
 FFFResult FFF3FP_SetSpatialTestSignal(const FFF3FPHandle player,
     const std::uint32_t speaker, const std::uint32_t mode, const float levelDb,
     const bool enabled) noexcept {

@@ -26,6 +26,10 @@
 #include "3FP/Audio/LicensedSpatialHost.h"
 #include "3FP/Audio/SpatialInputHost.h"
 #include "3FP/Audio/SpatialAudioBridge.h"
+#include "3FP/Audio/MonitorProgrammeHistory.h"
+#include "3FP/Audio/MonitorProgrammeAcceptance.h"
+#include "3FP/Audio/MonitorProcessor.h"
+#include "3FP/Audio/MonitorAcousticsControl.h"
 #include "3FP/Render/VideoRenderer.h"
 #include "Shared/Ffmpeg/SharedFileInput.h"
 #include "3FP/Disc/DiscInput.h"
@@ -171,6 +175,23 @@ public:
     /// Kernel-native render tuning (bass management / limiter / parametric
     /// HRTF). Session-level preference: it survives Close/Open and is applied
     /// to the next audio endpoint before the first spatial frame.
+    FFFResult GetMonitorSnapshot(FFF3FPMonitorSnapshot* out) noexcept;
+    FFFResult GetMonitorSnapshotSince(std::uint64_t* cursor, std::uint32_t* segment,
+        FFF3FPMonitorSnapshot* out, std::uint32_t* flags) noexcept;
+    FFFResult GetMonitorProgrammeSnapshot(FFF3FPMonitorProgrammeSnapshot* out) noexcept;
+    FFFResult ReadMonitorHistory(FFF3FPMonitorHistoryPage* page,
+        FFF3FPMonitorHistoryEntry* entries) noexcept;
+    FFFResult GetMonitorBypassState(FFF3FPMonitorBypassState* out) noexcept;
+    FFFResult GetMonitorProcessingConfig(FFF3FPMonitorProcessingConfig* out) noexcept;
+    FFFResult SetMonitorProcessingConfig(const FFF3FPMonitorProcessingConfig* config) noexcept;
+    FFFResult GetMonitorProcessingSnapshot(FFF3FPMonitorProcessingSnapshot* out) noexcept;
+    FFFResult ApplyMonitorProcessingCommand(const FFF3FPMonitorProcessingCommand* command) noexcept;
+    FFFResult GetMonitorAcousticsConfig(FFF3FPMonitorAcousticsConfig* out) noexcept;
+    FFFResult SetMonitorAcousticsConfig(const FFF3FPMonitorAcousticsConfig* config) noexcept;
+    FFFResult GetMonitorAcousticsSnapshot(FFF3FPMonitorAcousticsSnapshot* out) noexcept;
+    FFFResult ApplyMonitorCommand(const FFF3FPMonitorCommand* command) noexcept;
+    FFFResult GetMonitorAnalysis(FFF3FPMonitorAnalysis* out) noexcept;
+    FFFResult SetMonitorAnalysis(std::uint32_t enabled) noexcept;
     FFFResult GetSpatialRenderConfig(FFF3FPSpatialRenderConfig* config) noexcept;
     FFFResult SetSpatialRenderConfig(const FFF3FPSpatialRenderConfig* config) noexcept;
     FFFResult GetSpatialRenderCapabilities(
@@ -924,14 +945,51 @@ private:
     FFFPlayer::Spatial::SpatialRenderConfig spatialRenderTuning_{};
     mutable std::mutex spatialSpeakerCalibrationMutex_;
     std::vector<FFFPlayer::Spatial::SpeakerCalibration> spatialSpeakerCalibration_;
-    struct SpatialTestSignalState {
-        std::uint32_t speaker = 0;
-        std::uint32_t mode = 1;
-        float levelDb = -20.0f;
-        bool enabled = false;
-    };
-    mutable std::mutex spatialTestSignalMutex_;
-    SpatialTestSignalState spatialTestSignal_{};
+    mutable std::mutex programmeMutex_;
+    MonitorProgrammeHistory programmeHistory_{1};
+    std::uint32_t programmeGeneration_ = 1;
+    std::uint64_t programmeSegment_ = 1;
+    std::uint64_t programmeGroupFirstSegment_ = 1;
+    std::uint64_t programmeBridgeRevision_ = 0;
+    std::uint64_t programmeBridgeEpoch_ = 0;
+    MonitorProgrammeAcceptance programmeAcceptance_;
+    bool programmeSubscribed_ = false;
+    bool programmePreserveScope_ = false;
+    std::atomic<std::uint64_t> programmeResetRevision_{0};
+    std::uint64_t programmeResetWorkerRevision_ = 0;
+    std::uint32_t monitorSegment_ = 0;
+    FFFPlayer::Spatial::ProgrammeFrameCallback programmeObserver_;
+    std::int64_t ReadProgrammeClock() const noexcept;
+    void SyncProgrammeSubscription() noexcept;
+    void BeginProgrammeGroup(bool clearHistory = false) noexcept;
+    void SplitProgrammeSegment() noexcept;
+    void AppendProgrammeReference(std::int64_t pts100ns, std::uint32_t frames,
+        std::uint32_t rate, std::uint32_t channels,
+        const FFFPlayer::Spatial::LoudnessSnapshot& value) noexcept;
+    void FinalizeProgramme(bool terminal = false) noexcept;
+    void SyncMonitorControls() noexcept;
+    void PublishMonitorControls() noexcept;
+    void RevokeMonitorControls() noexcept;
+    std::mutex monitorControlMutex_;
+    FFF3FPMonitorProcessingConfig monitorProcessingConfig_ = MonitorProcessor::DefaultConfig(1);
+    FFF3FPMonitorProcessingSnapshot monitorProcessingSnapshot_{};
+    std::uint32_t monitorProcessingPreparing_{}, monitorProcessingFailed_{};
+    std::uint32_t monitorProcessingRequested_{};
+    bool monitorAcousticsRetryAttempted_{};
+    bool monitorProcessingEnabled_{};
+    bool monitorProcessingHeadphone_{};
+    bool monitorProcessingDynamicLoudness_{};
+    bool monitorProcessingBypassed_{}; // worker's last bypass handoff to the renderer
+    std::uint32_t monitorProcessingWorkerGeneration_{}, monitorProcessingInstalledRequest_{};
+    std::shared_ptr<MonitorProcessor> monitorProcessingPrepared_;
+    FFFPlayer::Spatial::SpatialAudioBridge* monitorProcessingBridge_{};
+    std::uint64_t monitorProcessingUpstreamSignature_{};
+    bool monitorProcessingUpstreamValid_{};
+    MonitorAcousticsControl monitorAcoustics_{1};
+    FFF3FPMonitorAcousticsConfig monitorAcousticsAppliedConfig_ = MonitorAcousticsControl::DefaultConfig();
+    FFF3FPMonitorAcousticsConfig monitorAcousticsRequestedConfig_{};
+    std::uint32_t monitorAcousticsWorkerRequest_{};
+    FFFPlayer::Spatial::SpatialAudioBridge* monitorAcousticsBridge_{};
     bool spatialRenderHeadphone_ = false;
     bool spatialRenderEndpointReady_ = false;
     std::uint32_t spatialRenderSampleRate_ = 0;

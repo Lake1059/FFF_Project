@@ -131,6 +131,10 @@ Friend Module 声航界面冒烟
             图.Save(路径, ImageFormat.Png)
             图.Dispose()
             Console.WriteLine($"声航界面截图：{路径}")
+            窗口.Close()
+            Application.DoEvents()
+            Thread.Sleep(50)
+            Application.DoEvents()
         End Using
 
         Dim 模块场景 As New 声航场景 With {.路由 = 声航路由.模块授权}
@@ -153,6 +157,10 @@ Friend Module 声航界面冒烟
                 Console.WriteLine("FAIL 模块授权态没有显示只读场景源")
                 失败 += 1
             End If
+            模块窗口.Close()
+            Application.DoEvents()
+            Thread.Sleep(50)
+            Application.DoEvents()
         End Using
 
         Dim 锁定场景 As New 声航场景 With {.路由 = 声航路由.锁定}
@@ -171,6 +179,10 @@ Friend Module 声航界面冒烟
                 Console.WriteLine("FAIL 锁定态不应伪造场景源")
                 失败 += 1
             End If
+            锁定窗口.Close()
+            Application.DoEvents()
+            Thread.Sleep(50)
+            Application.DoEvents()
         End Using
 
         ' 渲染页：能力位控制可用性，提交走注入的写入委托，不依赖原生会话。
@@ -312,8 +324,14 @@ Friend Module 声航界面冒烟
             监听图.Save(监听路径, ImageFormat.Png)
             监听图.Dispose()
             Console.WriteLine($"场景监听截图：{监听路径}")
+            监听窗口.Close()
+            Application.DoEvents()
+            Thread.Sleep(50)
+            Application.DoEvents()
         End Using
+        Console.WriteLine("UI阶段: 监听窗口已释放")
 
+        Console.WriteLine("UI阶段: 构造渲染窗口")
         Using 渲染窗口 As New Form声航(Function() Nothing,
             Sub(标识, 增益) 失败 += 1, 假渲染)
             渲染窗口.StartPosition = FormStartPosition.Manual
@@ -449,9 +467,15 @@ Friend Module 声航界面冒烟
                 Console.WriteLine($"FAIL 渲染页滚动截图：{ex.Message}")
                 失败 += 1
             End Try
+            渲染窗口.Close()
+            Application.DoEvents()
+            Thread.Sleep(50)
+            Application.DoEvents()
         End Using
+        Console.WriteLine("UI阶段: 渲染窗口已释放")
 
         Dim 无能力 As 声航渲染接口 = Nothing
+        Console.WriteLine("UI阶段: 构造旧窗口")
         Using 旧窗口 As New Form声航(Function() Nothing, Sub(标识, 增益) 失败 += 1, 无能力)
             旧窗口.StartPosition = FormStartPosition.Manual
             旧窗口.Location = New Point(-32000, -32000)
@@ -464,6 +488,10 @@ Friend Module 声航界面冒烟
                 Console.WriteLine("FAIL 渲染页：没有渲染接口时不应允许调参")
                 失败 += 1
             End If
+            旧窗口.Close()
+            Application.DoEvents()
+            Thread.Sleep(50)
+            Application.DoEvents()
         End Using
 
         If 失败 = 0 Then

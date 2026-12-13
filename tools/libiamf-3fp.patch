@@ -1,8 +1,8 @@
 diff --git a/code/include/IAMF_decoder.h b/code/include/IAMF_decoder.h
-index 2e954e1..19878b5 100644
+index 2e954e1..87c34ac 100644
 --- a/code/include/IAMF_decoder.h
 +++ b/code/include/IAMF_decoder.h
-@@ -47,6 +47,85 @@ typedef struct IamfElementPresentationInfo {
+@@ -47,6 +47,98 @@ typedef struct IamfElementPresentationInfo {
    iamf_element_gain_offset_range_t *gain_offset_range; /**< Gain offset range */
  } iamf_element_presentation_info_t;
  
@@ -23,7 +23,7 @@ index 2e954e1..19878b5 100644
 + */
 +typedef struct IAMF_ElementTapInfo {
 +  uint32_t size;        /**< sizeof(IAMF_ElementTapInfo) */
-+  uint32_t version;     /**< Payload version, currently 1 */
++  uint32_t version;     /**< Payload version, currently 2 */
 +  uint32_t element_id;  /**< Audio element identifier */
 +  uint32_t sub_mix_index; /**< Sub-mix index inside the mix presentation */
 +
@@ -48,6 +48,19 @@ index 2e954e1..19878b5 100644
 +  uint32_t second_skip;    /**< Samples to skip at the start of the block */
 +  uint32_t second_padding; /**< Samples to pad at the end of the block */
 +  uint32_t reserved;       /**< Reserved, must be zero */
++
++  /** Version 2 append-only extension. This callback-owned array has one linear
++   * amplitude multiplier per source sample (including second_skip/padding),
++   * shared by all channels. It combines this element's authored mix gain and
++   * its own sub-mix output gain, evaluated at the original parameter time.
++   * Decoder loudness normalization, limiter and user gain offsets are excluded.
++   * Apply once to PCM and then use 0 dB element gain. The array and PCM have
++   * identical sample indices. NULL/count 0/complete 0 means unavailable; do not
++   * substitute the legacy frame-start gain when a full reference is required.
++   */
++  const float *authored_gain_linear;
++  uint32_t authored_gain_num_samples;
++  uint32_t authored_gain_complete; /**< 1 only when both gains are complete */
 +} iamf_element_tap_info_t;
 +
 +/**
@@ -88,7 +101,7 @@ index 2e954e1..19878b5 100644
  /**
   * @brief Mix presentation information structure.
   *
-@@ -370,6 +449,40 @@ int IAMF_decoder_set_audio_element_gain_offset(IAMF_DecoderHandle handle,
+@@ -370,6 +462,40 @@ int IAMF_decoder_set_audio_element_gain_offset(IAMF_DecoderHandle handle,
  int IAMF_decoder_get_audio_element_gain_offset(IAMF_DecoderHandle handle,
                                                 uint32_t id, float *gain);
  
@@ -253,7 +266,7 @@ index 7e8b7ae..a57a8eb 100644
  
  typedef struct IAMF_Decoder iamf_decoder_t;
 diff --git a/code/src/iamf_dec/iamf_presentation.c b/code/src/iamf_dec/iamf_presentation.c
-index 5db351d..ff5aece 100644
+index 5db351d..d82a004 100644
 --- a/code/src/iamf_dec/iamf_presentation.c
 +++ b/code/src/iamf_dec/iamf_presentation.c
 @@ -72,6 +72,13 @@ typedef struct IamfPresentationElement {
@@ -623,10 +636,116 @@ index 5db351d..ff5aece 100644
  int iamf_presentation_add_audio_block(iamf_presentation_t* self,
                                        iamf_audio_block_t* audio_block) {
    int ret = IAMF_OK;
-@@ -1547,6 +1709,44 @@ int iamf_presentation_add_audio_block(iamf_presentation_t* self,
+@@ -1547,6 +1709,156 @@ int iamf_presentation_add_audio_block(iamf_presentation_t* self,
    return ret;
  }
  
++/* Evaluate the authored gain in parameter time. The database owns the queued
++ * subblocks; inspecting them here does not consume the renderer's automation. */
++static int iamf_presentation_priv_tap_gain_db(parameter_block_t* block,
++                                             double sample_time,
++                                             uint32_t sampling_rate,
++                                             float* gain_db) {
++  if (!block || !block->base || !sampling_rate ||
++      !block->base->parameter_rate || !gain_db)
++    return 0;
++  mix_gain_parameter_base_t* base =
++      (mix_gain_parameter_base_t*)block->base;
++  *gain_db = base->default_mix_gain_db;
++  if (block->elapsed < 0 || block->elapsed > (int)block->duration ||
++      !deque_length(block->subblocks))
++    return isfinite(*gain_db);
++
++  double time = block->elapsed + sample_time *
++      block->base->parameter_rate / sampling_rate;
++  for (int i = 0; i < deque_length(block->subblocks); ++i) {
++    mix_gain_parameter_subblock_t* sub =
++        (mix_gain_parameter_subblock_t*)def_value_wrap_optional_ptr(
++            deque_at(block->subblocks, i));
++    if (!sub || !sub->base.subblock_duration) return 0;
++    const double duration = sub->base.subblock_duration;
++    if (time >= duration) {
++      time -= duration;
++      continue;
++    }
++    if (time < 0.0) return 0;
++    const double start = sub->gain_db.data.start;
++    const double end = sub->gain_db.data.end;
++    double value = start;
++    if (sub->gain_db.animation_type == ck_iamf_animation_type_linear) {
++      value = start + (end - start) * time / duration;
++    } else if (sub->gain_db.animation_type == ck_iamf_animation_type_bezier) {
++      const double control = sub->gain_db.data.control;
++      const double relative = sub->gain_db.data.control_relative_time;
++      if (!isfinite(relative) || relative < 0.0 || relative > 1.0) return 0;
++      const double control_time = floor(relative * duration + 0.5) / duration;
++      const double x = time / duration;
++      const double discriminant = control_time * control_time +
++          (1.0 - 2.0 * control_time) * x;
++      if (discriminant < 0.0) return 0;
++      const double denominator = control_time + sqrt(discriminant);
++      const double t = x == 0.0 ? 0.0 : x / denominator;
++      const double one_minus_t = 1.0 - t;
++      value = one_minus_t * one_minus_t * start +
++          2.0 * one_minus_t * t * control + t * t * end;
++    } else if (sub->gain_db.animation_type != ck_iamf_animation_type_step) {
++      return 0;
++    }
++    *gain_db = (float)value;
++    return isfinite(*gain_db);
++  }
++  /* No parameter block covers this time: IAMF uses its authored default. */
++  return isfinite(*gain_db);
++}
++
++static float* iamf_presentation_priv_tap_authored_gain(
++    iamf_presentation_t* self, iamf_presentation_element_t* element,
++    uint32_t* complete) {
++  *complete = 0;
++  iamf_mix_presentation_obu_t* mpo =
++      iamf_database_get_mix_presentation_obu(self->database, self->id);
++  if (!mpo || !mpo->sub_mixes ||
++      element->sub_mix_index >= (uint32_t)array_size(mpo->sub_mixes))
++    return 0;
++  obu_sub_mix_t* sub_mix = def_value_wrap_optional_ptr(
++      array_at(mpo->sub_mixes, element->sub_mix_index));
++  if (!sub_mix) return 0;
++  parameter_block_t* element_gain = iamf_database_get_parameter_block(
++      self->database, element->mix_gain_id);
++  parameter_block_t* output_gain = iamf_database_get_parameter_block(
++      self->database, sub_mix->output_mix_gain.base.parameter_id);
++  if (!element_gain || !output_gain) return 0;
++
++  const uint32_t count = element->block->num_samples_per_channel;
++  const uint32_t skip = element->block->second_skip;
++  const uint32_t padding = element->block->second_padding;
++  if (!count || skip > count || padding > count - skip) return 0;
++  const float gain_offset_db = element->enable_gain_offset
++      ? element->gain_offset.offset : 0.0f;
++  if (!isfinite(gain_offset_db)) return 0;
++  float* gains = def_mallocz(float, count);
++  if (!gains) return 0;
++  for (uint32_t i = 0; i < count; ++i) gains[i] = 1.0f;
++  for (uint32_t i = skip; i < count - padding; ++i) {
++    float element_db, output_db;
++    if (!iamf_presentation_priv_tap_gain_db(
++            element_gain, i - skip, element->sampling_rate, &element_db) ||
++        !iamf_presentation_priv_tap_gain_db(
++            output_gain, i - skip, element->sampling_rate, &output_db)) {
++      free(gains);
++      return 0;
++    }
++    gains[i] = powf(10.0f,
++        (element_db + output_db + gain_offset_db) / 20.0f);
++    if (!isfinite(gains[i])) {
++      free(gains);
++      return 0;
++    }
++  }
++  *complete = 1;
++  return gains;
++}
++
 +static void iamf_presentation_priv_tap_element(
 +    iamf_presentation_t* self, iamf_presentation_element_t* element) {
 +  if (!self->element_tap_callback || !element || !element->block) return;
@@ -634,7 +753,7 @@ index 5db351d..ff5aece 100644
 +  iamf_element_tap_info_t info;
 +  memset(&info, 0, sizeof(info));
 +  info.size = sizeof(info);
-+  info.version = 1;
++  info.version = 2;
 +  info.element_id = element->element_id;
 +  info.sub_mix_index = element->sub_mix_index;
 +  info.element_type = (IAMF_AudioElementType)element->scheme;
@@ -662,13 +781,19 @@ index 5db351d..ff5aece 100644
 +  info.second_skip = element->block->second_skip;
 +  info.second_padding = element->block->second_padding;
 +
++  float* authored_gain = iamf_presentation_priv_tap_authored_gain(
++      self, element, &info.authored_gain_complete);
++  info.authored_gain_linear = authored_gain;
++  info.authored_gain_num_samples = authored_gain
++      ? element->block->num_samples_per_channel : 0;
 +  self->element_tap_callback(self->element_tap_user_data, &info);
++  free(authored_gain);
 +}
 +
  iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
    fraction_t num_samples_frac;
    uint32_t num_output_samples = 0;
-@@ -1607,6 +1807,8 @@ iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
+@@ -1607,6 +1919,8 @@ iamf_audio_block_t* iamf_presentation_process(iamf_presentation_t* self) {
  
      iamf_presentation_priv_update_element_positions(self, element);
  
