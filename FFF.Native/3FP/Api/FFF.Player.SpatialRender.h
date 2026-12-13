@@ -62,6 +62,30 @@ enum FFF3FPSpatialSpeakerId : std::uint32_t {
     FFF3FP_SPEAKER_LFE2 = 22,
 };
 
+// One speaker in a layout, in render order. `position` is the same unit-sphere
+// point the engine pans against; `azimuthDegrees`/`elevationDegrees` are the
+// derived angles so a host never has to re-invent the geometry table.
+struct FFF3FPSpatialSpeakerLayoutEntry {
+    std::uint32_t speaker;       // FFF3FPSpatialSpeakerId
+    std::uint32_t top;           // 1 for a height speaker
+    float position[3];           // x right, y up, z forward
+    float azimuthDegrees;        // 0 = front, +90 = right
+    float elevationDegrees;      // 0 = ear plane, +90 = above
+    char name[8];                // short ASCII name, e.g. "TFL"
+    std::uint32_t reserved;
+};
+
+// A read-only snapshot of one channel-count layout. Ask for the programme bed
+// layout or the endpoint layout; the table is static and session-independent.
+#define FFF3FP_SPATIAL_SPEAKER_LAYOUT_VERSION 1u
+struct FFF3FPSpatialSpeakerLayout {
+    std::uint32_t size;
+    std::uint32_t version;
+    std::uint32_t channels;
+    std::uint32_t reserved;
+    FFF3FPSpatialSpeakerLayoutEntry speakers[FFF3FP_SPATIAL_MAX_SPEAKERS];
+};
+
 struct FFF3FPSpatialRenderConfig {
     std::uint32_t size;
     std::uint32_t version;
@@ -150,6 +174,10 @@ struct FFF3FPSpatialSpeakerCalibration {
 
 static_assert(sizeof(FFF3FPSpatialSpeakerCalibration) == 36,
     "spatial speaker calibration ABI size changed");
+static_assert(sizeof(FFF3FPSpatialSpeakerLayoutEntry) == 40,
+    "spatial speaker layout entry ABI size changed");
+static_assert(sizeof(FFF3FPSpatialSpeakerLayout) == 976,
+    "spatial speaker layout ABI size changed");
 
 static_assert(sizeof(FFF3FPSpatialRenderConfig) == 80,
     "spatial render config ABI size changed");static_assert(sizeof(FFF3FPSpatialRenderCapabilities) == 80,

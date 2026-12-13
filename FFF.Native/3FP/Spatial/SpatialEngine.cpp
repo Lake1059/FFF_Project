@@ -112,22 +112,6 @@ int FindSpeaker(const LayoutDefinition& layout, const SpeakerId id) noexcept {
     return -1;
 }
 
-bool IsTopSpeaker(const SpeakerId id) noexcept {
-    switch (id) {
-        case SpeakerId::TopFrontLeft:
-        case SpeakerId::TopFrontCenter:
-        case SpeakerId::TopFrontRight:
-        case SpeakerId::TopBackLeft:
-        case SpeakerId::TopBackCenter:
-        case SpeakerId::TopBackRight:
-        case SpeakerId::TopSideLeft:
-        case SpeakerId::TopSideRight:
-            return true;
-        default:
-            return false;
-    }
-}
-
 void AddChannel(SpatialRenderBuffer& output, const std::uint32_t target,
     const float* source, const std::uint32_t frames, const float gain) noexcept {
     if (target >= output.Channels() || source == nullptr || gain == 0.0f) return;
@@ -183,13 +167,13 @@ void AddToSpeaker(SpatialRenderBuffer& output, const LayoutDefinition& target,
 }
 
 int FindNearest(const LayoutDefinition& target, const SpeakerId speaker) noexcept {
-    const auto wanted = SpeakerPosition(speaker);
+    const auto wanted = SpeakerPosition(speaker, target.id);
     int best = -1;
     float bestDot = -2.0f;
     for (std::uint32_t index = 0; index < target.channels; ++index) {
         const auto candidate = target.speakers[index];
         if (candidate == SpeakerId::LowFrequency || candidate == SpeakerId::LowFrequency2) continue;
-        const auto position = SpeakerPosition(candidate);
+        const auto position = SpeakerPosition(candidate, target.id);
         const auto dot = wanted.x * position.x + wanted.y * position.y + wanted.z * position.z;
         if (dot > bestDot) {
             bestDot = dot;
@@ -209,7 +193,7 @@ bool PanDirection(SpatialRenderBuffer& output, const LayoutDefinition& target,
     for (std::uint32_t channel = 0; channel < target.channels && channel < weights.size(); ++channel) {
         const auto speaker = target.speakers[channel];
         if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
-        const auto position = SpeakerPosition(speaker);
+        const auto position = SpeakerPosition(speaker, target.id);
         const auto dot = direction.x * position.x + direction.y * position.y + direction.z * position.z;
         if (dot > nearestDot) {
             nearestDot = dot;
@@ -1471,7 +1455,7 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
         if (Rotated(listener) && speaker != SpeakerId::Unknown &&
             speaker != SpeakerId::LowFrequency && speaker != SpeakerId::LowFrequency2) {
             PanDirection(output, target, source, output.Frames(),
-                WorldToListener(Normalized(SpeakerPosition(speaker)), listener), gain, 8.0f);
+                WorldToListener(Normalized(SpeakerPosition(speaker, target.id)), listener), gain, 8.0f);
             continue;
         }
         const auto targetIndex = FindSpeaker(target, speaker);
@@ -1557,7 +1541,7 @@ bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer
         if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
         // Decode the authored HOA field at the world direction corresponding
         // to each listener-space virtual speaker (the inverse placement).
-        HoaBasis(ListenerToWorld(Normalized(SpeakerPosition(speaker)), listener), order,
+        HoaBasis(ListenerToWorld(Normalized(SpeakerPosition(speaker, target.id)), listener), order,
             element.hoaNormalization, basis[channel].data());
     }
 
@@ -1627,7 +1611,7 @@ bool SpatialEngine::RenderBinaural(const SpatialRenderBuffer& bus,
             continue;
         }
 
-        const auto direction = Normalized(SpeakerPosition(speaker));
+        const auto direction = Normalized(SpeakerPosition(speaker, target.id));
         const auto azimuth = std::atan2(direction.x, direction.z);
         const auto elevation = std::asin(std::clamp(direction.y, -1.0f, 1.0f));
         const auto lateral = std::clamp(std::sin(azimuth) * std::cos(elevation), -1.0f, 1.0f);
@@ -1965,7 +1949,7 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
     for (std::uint32_t channel = 0; channel < layout.channels; ++channel) {
         SpeakerInfo speaker;
         speaker.id = layout.speakers[channel];
-        speaker.position = SpeakerPosition(speaker.id);
+        speaker.position = SpeakerPosition(speaker.id, layout.id);
         scene.speakers.push_back(speaker);
     }
 

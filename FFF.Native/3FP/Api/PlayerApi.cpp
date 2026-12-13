@@ -685,6 +685,41 @@ FFFResult FFF3FP_GetSpatialRenderCapabilities(const FFF3FPHandle player,
     return player ? static_cast<PlayerSession*>(player)->GetSpatialRenderCapabilities(capabilities)
                   : FFFResult::InvalidArgument;
 }
+FFFResult FFF3FP_GetSpatialSpeakerLayout(const std::uint32_t channels,
+    FFF3FPSpatialSpeakerLayout* const layout) noexcept {
+    if (layout == nullptr) return FFFResult::InvalidArgument;
+    if (layout->size != 0 && layout->size < sizeof(FFF3FPSpatialSpeakerLayout))
+        return FFFResult::InvalidArgument;
+    const auto layoutId = FFFPlayer::Spatial::LayoutForChannels(channels);
+    if (layoutId == FFFPlayer::Spatial::LayoutId::Unknown) return FFFResult::InvalidArgument;
+    const auto& definition = FFFPlayer::Spatial::GetLayout(layoutId);
+    if (definition.channels != channels) return FFFResult::InvalidArgument;
+
+    FFF3FPSpatialSpeakerLayout out{};
+    out.size = sizeof(out);
+    out.version = FFF3FP_SPATIAL_SPEAKER_LAYOUT_VERSION;
+    out.channels = channels;
+    constexpr float pi = 3.14159265f;
+    for (std::uint32_t index = 0; index < definition.channels; ++index) {
+        const auto speaker = definition.speakers[index];
+        const auto position = FFFPlayer::Spatial::SpeakerPosition(speaker, layoutId);
+        auto& entry = out.speakers[index];
+        entry.speaker = static_cast<std::uint32_t>(speaker);
+        entry.top = FFFPlayer::Spatial::IsTopSpeaker(speaker) ? 1u : 0u;
+        entry.position[0] = position.x;
+        entry.position[1] = position.y;
+        entry.position[2] = position.z;
+        entry.azimuthDegrees = std::atan2(position.x, position.z) * 180.0f / pi;
+        const auto y = position.y < -1.0f ? -1.0f : (position.y > 1.0f ? 1.0f : position.y);
+        entry.elevationDegrees = std::asin(y) * 180.0f / pi;
+        const auto* name = FFFPlayer::Spatial::SpeakerName(speaker);
+        for (std::size_t i = 0; i + 1 < sizeof(entry.name) && name[i] != '\0'; ++i)
+            entry.name[i] = name[i];
+        entry.name[sizeof(entry.name) - 1] = '\0';
+    }
+    *layout = out;
+    return FFFResult::Success;
+}
 FFFResult FFF3FP_GetSpatialRenderMeter(const FFF3FPHandle player,
     FFF3FPSpatialRenderMeter* const meter) noexcept {
     return player ? static_cast<PlayerSession*>(player)->GetSpatialRenderMeter(meter)

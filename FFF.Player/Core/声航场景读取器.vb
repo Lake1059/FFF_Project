@@ -41,9 +41,21 @@ Friend NotInheritable Class 声航源
     End Property
 End Class
 
+Friend NotInheritable Class 声航扬声器
+    Public 标识 As UInteger
+    Public 名称 As String = "CH"
+    Public 位置X As Single
+    Public 位置Y As Single
+    Public 位置Z As Single
+    Public 方位角 As Single
+    Public 仰角 As Single
+    Public 高度层 As Boolean
+End Class
+
 Friend NotInheritable Class 声航场景
     Public 路由 As 声航路由
     Public ReadOnly 源列表 As New List(Of 声航源)()
+    Public ReadOnly 扬声器列表 As New List(Of 声航扬声器)()
     Public 头部追踪 As Boolean
 
     Friend ReadOnly Property 可编辑IAMF增益 As Boolean
@@ -63,6 +75,9 @@ Friend NotInheritable Class 声航场景读取器
     Private Const 源起始偏移 As Integer = 16
     Private Const 源字节数 As Integer = 60
     Private Const 尾部偏移 As Integer = 3856
+    Private Const 扬声器布局字节数 As Integer = 976
+    Private Const 扬声器项起始偏移 As Integer = 16
+    Private Const 扬声器项字节数 As Integer = 40
 
     <StructLayout(LayoutKind.Sequential)>
     Private Structure 原生空间源
@@ -89,6 +104,20 @@ Friend NotInheritable Class 声航场景读取器
         Public 听者仰角 As Single
         Public 听者距离 As Single
         Public 头部追踪 As UInteger
+    End Structure
+
+    ' FFF3FPSpatialSpeakerLayoutEntry: 40 字节，name 为 8 字节 ASCII。
+    <StructLayout(LayoutKind.Sequential, CharSet:=CharSet.Ansi)>
+    Private Structure 原生空间扬声器布局项
+        Public 标识 As UInteger
+        Public 高度层 As UInteger
+        Public 位置X As Single
+        Public 位置Y As Single
+        Public 位置Z As Single
+        Public 方位角 As Single
+        Public 仰角 As Single
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=8)> Public 名称 As String
+        Public 保留 As UInteger
     End Structure
 
     Private ReadOnly 句柄提供器 As Func(Of 播放器原生句柄)
@@ -120,7 +149,21 @@ Friend NotInheritable Class 声航场景读取器
             Dim 结果 = 播放器原生接口.读取空间场景(句柄.DangerousGetHandle(), 缓冲区)
             If 结果 <> 原生播放器结果.成功 Then Return Nothing
             If Marshal.ReadInt32(缓冲区, 0) < 场景字节数 Then Return Nothing
-            Return 解析(缓冲区)
+            Dim 场景 = 解析(缓冲区)
+            ' 场景里的声床声道数就是节目布局；由 native 直接给出扬声器
+            ' 名称、方位/仰角和单位球位置，UI 不再自己编一套表。
+            Dim 声床声道数 As UInteger = 0
+            For Each 源 In 场景.源列表
+                If 源.类型 = 声航源类型.声床 AndAlso 源.声道数 > 0UI Then
+                    声床声道数 = 源.声道数
+                    Exit For
+                End If
+            Next
+            If 声床声道数 > 0UI Then
+                Dim 扬声器 = 读取扬声器布局(声床声道数)
+                If 扬声器 IsNot Nothing Then 场景.扬声器列表.AddRange(扬声器)
+            End If
+            Return 场景
         Catch ex As ObjectDisposedException
             Return Nothing
         Catch ex As Exception
@@ -128,6 +171,44 @@ Friend NotInheritable Class 声航场景读取器
         Finally
             If 缓冲区 <> IntPtr.Zero Then Marshal.FreeHGlobal(缓冲区)
             If 已加引用 Then 句柄.DangerousRelease()
+        End Try
+    End Function
+
+    ''' <summary>读取 native 的静态布局表；旧内核或非法声道数返回 Nothing。</summary>
+    Friend Function 读取扬声器布局(声道数 As UInteger) As List(Of 声航扬声器)
+        If 声道数 = 0UI OrElse Not 播放器原生接口.支持空间扬声器布局 Then Return Nothing
+        Dim 缓冲区 As IntPtr = IntPtr.Zero
+        Try
+            缓冲区 = Marshal.AllocHGlobal(扬声器布局字节数)
+            Marshal.WriteInt32(缓冲区, 0, 扬声器布局字节数)
+            Marshal.WriteInt32(缓冲区, 4, 1)
+            Marshal.WriteInt32(缓冲区, 8, CInt(声道数))
+            Marshal.WriteInt32(缓冲区, 12, 0)
+            If 播放器原生接口.读取空间扬声器布局(声道数, 缓冲区) <> 原生播放器结果.成功 Then
+                Return Nothing
+            End If
+            If Marshal.ReadInt32(缓冲区, 0) < 扬声器布局字节数 Then Return Nothing
+            Dim 数量 = Math.Clamp(Marshal.ReadInt32(缓冲区, 8), 0, 24)
+            Dim 结果 As New List(Of 声航扬声器)(数量)
+            For 索引 = 0 To 数量 - 1
+                Dim 原生 = Marshal.PtrToStructure(Of 原生空间扬声器布局项)(
+                    IntPtr.Add(缓冲区, 扬声器项起始偏移 + 索引 * 扬声器项字节数))
+                结果.Add(New 声航扬声器 With {
+                    .标识 = 原生.标识,
+                    .名称 = If(String.IsNullOrWhiteSpace(原生.名称), $"CH{索引 + 1}", 原生.名称),
+                    .位置X = 原生.位置X,
+                    .位置Y = 原生.位置Y,
+                    .位置Z = 原生.位置Z,
+                    .方位角 = 原生.方位角,
+                    .仰角 = 原生.仰角,
+                    .高度层 = 原生.高度层 <> 0UI
+                })
+            Next
+            Return 结果
+        Catch ex As Exception
+            Return Nothing
+        Finally
+            If 缓冲区 <> IntPtr.Zero Then Marshal.FreeHGlobal(缓冲区)
         End Try
     End Function
 

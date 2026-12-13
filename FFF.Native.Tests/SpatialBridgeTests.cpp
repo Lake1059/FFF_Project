@@ -502,6 +502,79 @@ void TestElementLoudnessSubscriptionForwarding() {
         "bridge reset meters cannot recreate unsubscribed detail");
 }
 
+void TestTenChannelLayoutLabels() {
+    using namespace FFFPlayer::Spatial;
+    SpatialAudioBridge bridge;
+    std::string error;
+    Check(bridge.Configure(48000, 10, error, false),
+        "configure 5.1.4 speaker bridge");
+    std::vector<float> mono(32, 0.5f);
+    const float* pointers[] = {mono.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 32;
+    SpatialElement object;
+    object.id = 78;
+    object.type = ElementType::Object;
+    object.layout = LayoutId::Mono;
+    object.channels = 1;
+    object.frames = frame.frames;
+    object.planar = pointers;
+    object.position = {0, 0, 1};
+    frame.elements.push_back(object);
+    auto* output = bridge.ProcessSpatialFrame(frame, error);
+    Check(output != nullptr, "bridge renders a 10-channel frame");
+    if (output != nullptr) {
+        Check(output->ch_layout.nb_channels == 10, "bridge output stays 10 channels");
+        Check(av_channel_layout_channel_from_index(&output->ch_layout, 4) == AV_CHAN_BACK_LEFT &&
+            av_channel_layout_channel_from_index(&output->ch_layout, 5) == AV_CHAN_BACK_RIGHT,
+            "bridge labels 5.1.4 bed as BL/BR, not FFmpeg's SL/SR");
+        Check(av_channel_layout_channel_from_index(&output->ch_layout, 6) == AV_CHAN_TOP_FRONT_LEFT,
+            "bridge labels 5.1.4 plane 6 as TFL");
+        av_frame_free(&output);
+    }
+    bridge.Reset();
+}
+
+void TestTwelveChannelTopOutput() {
+    using namespace FFFPlayer::Spatial;
+    SpatialAudioBridge bridge;
+    std::string error;
+    Check(bridge.Configure(48000, 12, error, false),
+        "configure 7.1.4 speaker bridge");
+
+    std::vector<float> mono(64, 1.0f);
+    const float* pointers[] = {mono.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 64;
+    SpatialElement object;
+    object.id = 77;
+    object.type = ElementType::Object;
+    object.layout = LayoutId::Mono;
+    object.channels = 1;
+    object.frames = frame.frames;
+    object.planar = pointers;
+    object.position = {-0.5f, 0.70710678f, 0.5f}; // TFL
+    frame.elements.push_back(object);
+
+    auto* output = bridge.ProcessSpatialFrame(frame, error);
+    Check(output != nullptr, "bridge renders a 12-channel top object");
+    if (output != nullptr) {
+        Check(output->ch_layout.nb_channels == 12, "bridge output stays 12 channels");
+        Check(av_channel_layout_channel_from_index(&output->ch_layout, 8) ==
+            AV_CHAN_TOP_FRONT_LEFT,
+            "bridge labels 7.1.4 plane 8 as TFL, not FFmpeg's 5.1.6 TFC");
+        Check(reinterpret_cast<const float*>(output->extended_data[8])[0] > 0.5f,
+            "bridge TFL slot carries the top object");
+        Check(reinterpret_cast<const float*>(output->extended_data[8])[0] >
+            reinterpret_cast<const float*>(output->extended_data[0])[0],
+            "bridge TFL dominates FL");
+        av_frame_free(&output);
+    }
+    bridge.Reset();
+}
+
 void TestListeningNodeForwarding() {
     using namespace FFFPlayer::Spatial;
     SpatialAudioBridge bridge;
@@ -598,6 +671,8 @@ int main() {
     TestStandaloneSpatialReferenceAdoption();
     TestProgrammeTimingAndKindForwarding();
     TestElementLoudnessSubscriptionForwarding();
+    TestTenChannelLayoutLabels();
+    TestTwelveChannelTopOutput();
     TestListeningNodeForwarding();
     using namespace FFFPlayer::Spatial;
 

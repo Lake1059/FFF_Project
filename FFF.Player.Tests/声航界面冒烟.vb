@@ -58,6 +58,21 @@ Friend Module 声航界面冒烟
             Console.WriteLine($"FAIL 原生空间元素响度大小 {Marshal.SizeOf(Of 原生空间元素响度)()} != 40")
             失败 += 1
         End If
+        ' 布局表必须由 native 导出；UI 只按名称/角度消费，不再另建一套几何。
+        Dim 布局读取器 As New 声航场景读取器(Function() DirectCast(Nothing, 播放器原生句柄))
+        Dim 原生714 = 布局读取器.读取扬声器布局(12UI)
+        If 原生714 Is Nothing OrElse 原生714.Count <> 12 OrElse
+            原生714(8).名称 <> "TFL" OrElse Not 原生714(8).高度层 OrElse
+            Math.Abs(原生714(8).仰角 - 45.0F) > 0.1F Then
+            Console.WriteLine($"FAIL native 7.1.4 布局读取 {If(原生714 Is Nothing, -1, 原生714.Count)}")
+            失败 += 1
+        End If
+        Dim 原生51 = 布局读取器.读取扬声器布局(6UI)
+        If 原生51 Is Nothing OrElse 原生51.Count <> 6 OrElse
+            Math.Abs(原生51(4).方位角 + 115.0F) > 0.1F Then
+            Console.WriteLine("FAIL native 5.1 布局读取")
+            失败 += 1
+        End If
         If Marshal.SizeOf(Of 原生Iamf呈现)() <> 32 Then
             Console.WriteLine($"FAIL 原生Iamf呈现大小 {Marshal.SizeOf(Of 原生Iamf呈现)()} != 32")
             失败 += 1
@@ -181,6 +196,36 @@ Friend Module 声航界面冒烟
             .标识 = 12UI, .类型 = 声航源类型.对象, .声道数 = 1UI,
             .方位角 = 120.0F, .仰角 = 12.0F, .增益Db = -6.0F, .极坐标 = True
         })
+        If 原生714 IsNot Nothing Then 场景714.扬声器列表.AddRange(原生714)
+        ' 布局几何必须与 native SpeakerPosition(id, layout) 一致：
+        ' 7.1.4 后环绕 135°、顶环 45°；5.1 后环绕 115°。
+        Dim 快照714 As New 声航监听快照 With {.programmeChannels = 12UI, .channels = 2UI}
+        Dim 槽714 = 声航扬声器布局.生成(0UI, 12, 场景714, 快照714)
+        If 槽714.Count <> 12 Then
+            Console.WriteLine($"FAIL 7.1.4 布局槽数 {槽714.Count} != 12")
+            失败 += 1
+        Else
+            If 槽714(4).名称 <> "BL" OrElse Math.Abs(槽714(4).角度 + 135.0F) > 0.1F Then
+                Console.WriteLine($"FAIL 7.1.4 BL={槽714(4).名称} {槽714(4).角度}")
+                失败 += 1
+            End If
+            If 槽714(8).名称 <> "TFL" OrElse Math.Abs(槽714(8).角度 + 45.0F) > 0.1F OrElse
+                Not 槽714(8).高度层 Then
+                Console.WriteLine($"FAIL 7.1.4 TFL={槽714(8).名称} {槽714(8).角度}")
+                失败 += 1
+            End If
+        End If
+        Dim 场景51 As New 声航场景 With {.路由 = 声航路由.内核原生}
+        场景51.源列表.Add(New 声航源 With {
+            .标识 = 20UI, .类型 = 声航源类型.声床, .声道数 = 6UI, .极坐标 = True
+        })
+        If 原生51 IsNot Nothing Then 场景51.扬声器列表.AddRange(原生51)
+        Dim 快照51 As New 声航监听快照 With {.programmeChannels = 6UI, .channels = 2UI}
+        Dim 槽51 = 声航扬声器布局.生成(&H3FUI, 6, 场景51, 快照51)
+        If 槽51.Count <> 6 OrElse Math.Abs(槽51(4).角度 + 115.0F) > 0.1F Then
+            Console.WriteLine($"FAIL 5.1 BL 几何 {槽51.Count} {If(槽51.Count > 4, 槽51(4).角度, 0)}")
+            失败 += 1
+        End If
         Using 窗口714 As New Form声航(Function() 场景714, Sub(标识, 增益) 失败 += 1)
             窗口714.StartPosition = FormStartPosition.Manual
             窗口714.Location = New Point(-32000, -32000)

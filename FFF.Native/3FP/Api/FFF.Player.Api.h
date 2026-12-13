@@ -1197,6 +1197,13 @@ FFF3FP_API FFFResult FFF3FP_SetSpatialTestSignal(FFF3FPHandle player,
 // room/loudness/head-tracking bits stay zero until their nodes exist.
 FFF3FP_API FFFResult FFF3FP_GetSpatialRenderCapabilities(FFF3FPHandle player,
     FFF3FPSpatialRenderCapabilities* capabilities) noexcept;
+// Static layout geometry for a channel count. This is the same table the
+// engine pans against, exposed so a host does not maintain a second speaker
+// table. `channels` must resolve through LayoutForChannels (1, 2, 3, 4, 5, 6,
+// 7, 8, 9, 10, 12 or 16 in this build); `layout->size` may be zero or at least
+// sizeof(FFF3FPSpatialSpeakerLayout).
+FFF3FP_API FFFResult FFF3FP_GetSpatialSpeakerLayout(std::uint32_t channels,
+    FFF3FPSpatialSpeakerLayout* layout) noexcept;
 // Last rendered frame's meter snapshot. Updated by the session worker after each
 // spatial Process(), so it is safe to poll from the UI thread. `meter->size` must
 // be zero or at least sizeof(FFF3FPSpatialRenderMeter). Reset zeroes the snapshot

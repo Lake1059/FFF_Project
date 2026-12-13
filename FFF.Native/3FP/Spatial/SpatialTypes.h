@@ -350,6 +350,10 @@ const LayoutDefinition& GetLayout(LayoutId id) noexcept;
 LayoutId LayoutForChannels(std::uint32_t channels) noexcept;
 const char* LayoutName(LayoutId id) noexcept;
 const char* SpeakerName(SpeakerId id) noexcept;
-Vec3 SpeakerPosition(SpeakerId id) noexcept;
+bool IsTopSpeaker(SpeakerId id) noexcept;
+// Unit-sphere position of one speaker in a given bed layout. The layout matters
+// for back speakers: 5.x uses a 115-degree surround pair (Dolby/Windows 5.1),
+// while 7.1 and immersive beds keep the discrete 135-degree back pair.
+Vec3 SpeakerPosition(SpeakerId id, LayoutId layout = LayoutId::Unknown) noexcept;
 
 } // namespace FFFPlayer::Spatial

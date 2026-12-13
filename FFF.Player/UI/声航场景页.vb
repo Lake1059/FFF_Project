@@ -95,6 +95,7 @@ Friend NotInheritable Class 声航布局槽位
     Public 索引 As Integer
     Public 名称 As String = "CH"
     Public 角度 As Single
+    Public 仰角 As Single
     Public 半径比例 As Single = 0.92F
     Public 高度层 As Boolean
     Public 低音 As Boolean
@@ -125,13 +126,39 @@ Friend Module 声航扬声器布局
         If 数量 <= 0 Then 数量 = 节目数
         If 数量 <= 0 Then Return 结果
 
+        ' native 提供布局表时直接采用它的名称、角度与高度标志；
+        ' 下面的掩码/数量分支只服务旧内核或离线场景。
+        If 场景 IsNot Nothing AndAlso 场景.扬声器列表.Count = 数量 Then
+            For Each 扬声器 In 场景.扬声器列表
+                Dim 项 As New 声航布局槽位 With {
+                    .索引 = 结果.Count,
+                    .名称 = 扬声器.名称,
+                    .角度 = 扬声器.方位角,
+                    .仰角 = 扬声器.仰角,
+                    .高度层 = 扬声器.高度层,
+                    .半径比例 = CSng(Math.Sqrt(
+                        CDbl(扬声器.位置X) * 扬声器.位置X +
+                        CDbl(扬声器.位置Z) * 扬声器.位置Z))
+                }
+                项.低音 = String.Equals(项.名称, "LFE", StringComparison.OrdinalIgnoreCase) OrElse
+                    String.Equals(项.名称, "LFE2", StringComparison.OrdinalIgnoreCase)
+                If 项.低音 Then 项.半径比例 = 1.02F
+                结果.Add(项)
+            Next
+            Return 结果
+        End If
+
         Dim 使用掩码 = 掩码 <> 0UI AndAlso BitOperations.PopCount(掩码) = 数量
         If 使用掩码 Then
+            ' 有独立侧声道（SL/SR）时按 7.1 的 135° 后环绕摆放；
+            ' 只有 BL/BR 的 5.x 布局使用 115°。这样与 native
+            ' SpeakerPosition(id, layout) 的分布局几何一致。
+            Dim 有侧声道 = (掩码 And (&H200UI Or &H400UI)) <> 0UI
             Dim 剩余 = 掩码
             Dim 索引 = 0
             While 剩余 <> 0UI AndAlso 索引 < 数量
                 Dim 位 = 剩余 And (剩余 Xor (剩余 - 1UI))
-                结果.Add(位槽(位, 索引))
+                结果.Add(位槽(位, 索引, 有侧声道))
                 剩余 = 剩余 And (剩余 - 1UI)
                 索引 += 1
             End While
@@ -145,27 +172,27 @@ Friend Module 声航扬声器布局
         Return 结果
     End Function
 
-    Private Function 位槽(位 As UInteger, 索引 As Integer) As 声航布局槽位
+    Private Function 位槽(位 As UInteger, 索引 As Integer, 有侧声道 As Boolean) As 声航布局槽位
         Dim 项 As New 声航布局槽位 With {.索引 = 索引, .位 = 位}
         Select Case 位
-            Case 1UI : 项.名称 = "FL" : 项.角度 = -30.0F
-            Case 2UI : 项.名称 = "FR" : 项.角度 = 30.0F
-            Case 4UI : 项.名称 = "FC" : 项.角度 = 0.0F : 项.半径比例 = 0.80F
+            Case 1UI : 项.名称 = "FL" : 项.角度 = -30.0F : 项.半径比例 = 0.866F
+            Case 2UI : 项.名称 = "FR" : 项.角度 = 30.0F : 项.半径比例 = 0.866F
+            Case 4UI : 项.名称 = "FC" : 项.角度 = 0.0F : 项.半径比例 = 1.0F
             Case 8UI : 项.名称 = "LFE" : 项.角度 = 180.0F : 项.半径比例 = 1.02F : 项.低音 = True
-            Case &H10UI : 项.名称 = "BL" : 项.角度 = -115.0F
-            Case &H20UI : 项.名称 = "BR" : 项.角度 = 115.0F
-            Case &H40UI : 项.名称 = "FLC" : 项.角度 = -45.0F : 项.半径比例 = 0.84F
-            Case &H80UI : 项.名称 = "FRC" : 项.角度 = 45.0F : 项.半径比例 = 0.84F
-            Case &H100UI : 项.名称 = "BC" : 项.角度 = 180.0F
-            Case &H200UI : 项.名称 = "SL" : 项.角度 = -90.0F : 项.半径比例 = 0.96F
-            Case &H400UI : 项.名称 = "SR" : 项.角度 = 90.0F : 项.半径比例 = 0.96F
-            Case &H800UI : 项.名称 = "TC" : 项.角度 = 0.0F : 项.半径比例 = 0.50F : 项.高度层 = True
-            Case &H1000UI : 项.名称 = "TFL" : 项.角度 = -45.0F : 项.半径比例 = 0.54F : 项.高度层 = True
-            Case &H2000UI : 项.名称 = "TFC" : 项.角度 = 0.0F : 项.半径比例 = 0.44F : 项.高度层 = True
-            Case &H4000UI : 项.名称 = "TFR" : 项.角度 = 45.0F : 项.半径比例 = 0.54F : 项.高度层 = True
-            Case &H8000UI : 项.名称 = "TBL" : 项.角度 = -135.0F : 项.半径比例 = 0.54F : 项.高度层 = True
-            Case &H10000UI : 项.名称 = "TBC" : 项.角度 = 180.0F : 项.半径比例 = 0.48F : 项.高度层 = True
-            Case &H20000UI : 项.名称 = "TBR" : 项.角度 = 135.0F : 项.半径比例 = 0.54F : 项.高度层 = True
+            Case &H10UI : 项.名称 = "BL" : 项.角度 = If(有侧声道, -135.0F, -115.0F) : 项.半径比例 = 1.0F
+            Case &H20UI : 项.名称 = "BR" : 项.角度 = If(有侧声道, 135.0F, 115.0F) : 项.半径比例 = 1.0F
+            Case &H40UI : 项.名称 = "FLC" : 项.角度 = -18.0F : 项.半径比例 = 0.95F
+            Case &H80UI : 项.名称 = "FRC" : 项.角度 = 18.0F : 项.半径比例 = 0.95F
+            Case &H100UI : 项.名称 = "BC" : 项.角度 = 180.0F : 项.半径比例 = 1.0F
+            Case &H200UI : 项.名称 = "SL" : 项.角度 = -90.0F : 项.半径比例 = 1.0F
+            Case &H400UI : 项.名称 = "SR" : 项.角度 = 90.0F : 项.半径比例 = 1.0F
+            Case &H800UI : 项.名称 = "TC" : 项.角度 = 0.0F : 项.半径比例 = 0.50F : 项.高度层 = True : 项.仰角 = 45.0F
+            Case &H1000UI : 项.名称 = "TFL" : 项.角度 = -45.0F : 项.半径比例 = 0.54F : 项.高度层 = True : 项.仰角 = 45.0F
+            Case &H2000UI : 项.名称 = "TFC" : 项.角度 = 0.0F : 项.半径比例 = 0.44F : 项.高度层 = True : 项.仰角 = 45.0F
+            Case &H4000UI : 项.名称 = "TFR" : 项.角度 = 45.0F : 项.半径比例 = 0.54F : 项.高度层 = True : 项.仰角 = 45.0F
+            Case &H8000UI : 项.名称 = "TBL" : 项.角度 = -135.0F : 项.半径比例 = 0.54F : 项.高度层 = True : 项.仰角 = 45.0F
+            Case &H10000UI : 项.名称 = "TBC" : 项.角度 = 180.0F : 项.半径比例 = 0.48F : 项.高度层 = True : 项.仰角 = 45.0F
+            Case &H20000UI : 项.名称 = "TBR" : 项.角度 = 135.0F : 项.半径比例 = 0.54F : 项.高度层 = True : 项.仰角 = 45.0F
             Case Else
                 项.名称 = $"CH{索引 + 1}"
                 项.角度 = CSng(索引 * 360.0 / Math.Max(1, 索引 + 1))
@@ -177,24 +204,31 @@ Friend Module 声航扬声器布局
         Dim 名称表 As String() = {"FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR",
                                   "TFL", "TFR", "TBL", "TBR", "TC", "TBC", "FLC", "FRC"}
         Dim 角度表 As Single() = {-30.0F, 30.0F, 0.0F, 180.0F, -115.0F, 115.0F, -90.0F, 90.0F,
-                                  -45.0F, 45.0F, -135.0F, 135.0F, 0.0F, 180.0F, -45.0F, 45.0F}
+                                  -45.0F, 45.0F, -135.0F, 135.0F, 0.0F, 180.0F, -18.0F, 18.0F}
+        ' 无掩码时只能按数量推断：5.x/5.1.4 用 115°，7.1/7.1.4/9.1.6 用 135°。
+        Dim 后环绕 = If(数量 <= 6 OrElse 数量 = 10, 115.0F, 135.0F)
         Dim 项 As New 声航布局槽位 With {.索引 = 索引}
         If 数量 = 1 Then
-            项.名称 = "FC" : 项.角度 = 0.0F : 项.半径比例 = 0.72F
+            项.名称 = "FC" : 项.角度 = 0.0F : 项.半径比例 = 0.86F
             Return 项
         End If
         If 数量 = 2 Then
             项.名称 = If(索引 = 0, "FL", "FR")
             项.角度 = If(索引 = 0, -30.0F, 30.0F)
+            项.半径比例 = 0.866F
             Return 项
         End If
         If 索引 < 名称表.Length AndAlso (数量 <= 8 OrElse 索引 < 12) Then
             项.名称 = 名称表(索引)
             项.角度 = 角度表(索引)
+            If 项.名称 = "BL" Then 项.角度 = -后环绕
+            If 项.名称 = "BR" Then 项.角度 = 后环绕
             项.高度层 = 索引 >= 8 AndAlso 索引 < 12
-            If 项.高度层 Then 项.半径比例 = 0.54F
+            If 项.高度层 Then 项.半径比例 = 0.54F : 项.仰角 = 45.0F
             If 项.名称 = "LFE" Then 项.低音 = True : 项.半径比例 = 1.02F
-            If 项.名称 = "FC" Then 项.半径比例 = 0.80F
+            If 项.名称 = "FC" Then 项.半径比例 = 1.0F
+            If 项.名称 = "BL" OrElse 项.名称 = "BR" OrElse
+               项.名称 = "SL" OrElse 项.名称 = "SR" Then 项.半径比例 = 1.0F
             Return 项
         End If
         项.名称 = $"CH{索引 + 1}"
@@ -884,10 +918,15 @@ Friend NotInheritable Class 声航空间舞台
     End Function
 
     Private Function 三维位置(项 As 声航布局槽位) As Vector3
-        If 项.低音 Then Return New Vector3(0.0F, 0.28F, 2.15F)
+        If 项.低音 Then Return New Vector3(0.0F, 0.28F, 2.80F)
         Dim 弧度 = 项.角度 * Math.PI / 180.0
         If 项.高度层 Then
-            Dim 顶水平 = 3.0F * Math.Max(0.72F, 项.半径比例)
+            ' native 的高度扬声器在单位球上是 45° 仰角；按实际吊顶高度
+            ' 反算水平距离，而不是把顶环画到房间边缘。这样 7.1.4/5.1.4
+            ' 的顶环与 DSP 的 ±45° 方向一致。
+            Dim 顶高 = 房间顶 - 0.24F - 听者高度
+            Dim 仰角 = If(项.仰角 > 0.01F, 项.仰角, 45.0F)
+            Dim 顶水平 As Single = CSng(顶高 / Math.Tan(仰角 * Math.PI / 180.0))
             Return New Vector3(CSng(Math.Sin(弧度)) * 顶水平, 房间顶 - 0.24F,
                                CSng(Math.Cos(弧度)) * 顶水平)
         End If

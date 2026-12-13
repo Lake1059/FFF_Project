@@ -913,6 +913,24 @@ Friend Module 播放器原生接口
     End Structure
 
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 取空间扬声器布局原型(声道数 As UInteger, 布局 As IntPtr) As 原生播放器结果
+
+    Private ReadOnly 取空间扬声器布局函数 As 取空间扬声器布局原型 =
+        解析可选导出(Of 取空间扬声器布局原型)("FFF3FP_GetSpatialSpeakerLayout")
+
+    Friend ReadOnly Property 支持空间扬声器布局 As Boolean
+        Get
+            Return 取空间扬声器布局函数 IsNot Nothing
+        End Get
+    End Property
+
+    Friend Function 读取空间扬声器布局(声道数 As UInteger, 布局 As IntPtr) As 原生播放器结果
+        Dim 函数 = 取空间扬声器布局函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Return 函数(声道数, 布局)
+    End Function
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 取扬声器校准数量原型(播放器 As IntPtr, ByRef 数量 As UInteger) As 原生播放器结果
 
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>

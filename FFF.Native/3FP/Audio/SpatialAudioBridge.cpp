@@ -55,6 +55,53 @@ SpeakerId SpeakerFromAvChannel(const AVChannel channel) noexcept {
     }
 }
 
+AVChannel AvChannelFromSpeaker(const SpeakerId id) noexcept {
+    switch (id) {
+        case SpeakerId::FrontLeft: return AV_CHAN_FRONT_LEFT;
+        case SpeakerId::FrontRight: return AV_CHAN_FRONT_RIGHT;
+        case SpeakerId::FrontCenter: return AV_CHAN_FRONT_CENTER;
+        case SpeakerId::LowFrequency: return AV_CHAN_LOW_FREQUENCY;
+        case SpeakerId::BackLeft: return AV_CHAN_BACK_LEFT;
+        case SpeakerId::BackRight: return AV_CHAN_BACK_RIGHT;
+        case SpeakerId::FrontLeftOfCenter: return AV_CHAN_FRONT_LEFT_OF_CENTER;
+        case SpeakerId::FrontRightOfCenter: return AV_CHAN_FRONT_RIGHT_OF_CENTER;
+        case SpeakerId::BackCenter: return AV_CHAN_BACK_CENTER;
+        case SpeakerId::SideLeft: return AV_CHAN_SIDE_LEFT;
+        case SpeakerId::SideRight: return AV_CHAN_SIDE_RIGHT;
+        case SpeakerId::TopFrontLeft: return AV_CHAN_TOP_FRONT_LEFT;
+        case SpeakerId::TopFrontCenter: return AV_CHAN_TOP_FRONT_CENTER;
+        case SpeakerId::TopFrontRight: return AV_CHAN_TOP_FRONT_RIGHT;
+        case SpeakerId::TopBackLeft: return AV_CHAN_TOP_BACK_LEFT;
+        case SpeakerId::TopBackCenter: return AV_CHAN_TOP_BACK_CENTER;
+        case SpeakerId::TopBackRight: return AV_CHAN_TOP_BACK_RIGHT;
+        case SpeakerId::TopSideLeft: return AV_CHAN_TOP_SIDE_LEFT;
+        case SpeakerId::TopSideRight: return AV_CHAN_TOP_SIDE_RIGHT;
+        case SpeakerId::WideLeft: return AV_CHAN_WIDE_LEFT;
+        case SpeakerId::WideRight: return AV_CHAN_WIDE_RIGHT;
+        case SpeakerId::LowFrequency2: return AV_CHAN_LOW_FREQUENCY_2;
+        default: return AV_CHAN_NONE;
+    }
+}
+
+// FFmpeg's default 10/12/16-channel layouts are 5.1.4/5.1.6/9.1.6, not the
+// kernel's 5.1.4 (BL/BR bed) / 7.1.4 (BL/BR+SL/SR) / 9.1.6 (wide) order. Label
+// the rendered planes explicitly so a 12-channel AVFrame cannot be mistaken for
+// 5.1.6 after the bridge (and so swresample/WASAPI folds the right speakers).
+AVChannelLayout OutputChannelLayout(const std::uint32_t channels) noexcept {
+    AVChannelLayout layout{};
+    const auto layoutId = LayoutForChannels(channels);
+    if (layoutId == LayoutId::Unknown) {
+        av_channel_layout_default(&layout, static_cast<int>(channels));
+        return layout;
+    }
+    const auto& definition = GetLayout(layoutId);
+    av_channel_layout_custom_init(&layout, static_cast<int>(channels));
+    for (std::uint32_t index = 0; index < definition.channels && index < channels; ++index) {
+        layout.u.map[index].id = AvChannelFromSpeaker(definition.speakers[index]);
+    }
+    return layout;
+}
+
 LayoutId LayoutFromAvLayout(const AVChannelLayout& layout) noexcept {
     const auto channels = layout.nb_channels;
     if (channels == 1) return LayoutId::Mono;
@@ -555,7 +602,7 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
     }
     output->format = AV_SAMPLE_FMT_FLTP;
     output->sample_rate = static_cast<int>(impl_->config.sampleRate);
-    av_channel_layout_default(&output->ch_layout, static_cast<int>(impl_->config.outputChannels));
+    output->ch_layout = OutputChannelLayout(impl_->config.outputChannels);
     output->nb_samples = static_cast<int>(rendered.Frames());
     if (av_frame_get_buffer(output, 32) < 0) {
         av_frame_free(&output);
@@ -745,7 +792,7 @@ AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
     }
     output->format = AV_SAMPLE_FMT_FLTP;
     output->sample_rate = static_cast<int>(impl_->config.sampleRate);
-    av_channel_layout_default(&output->ch_layout, static_cast<int>(impl_->config.outputChannels));
+    output->ch_layout = OutputChannelLayout(impl_->config.outputChannels);
     output->nb_samples = static_cast<int>(rendered.Frames());
     if (av_frame_get_buffer(output, 32) < 0) {
         av_frame_free(&output);

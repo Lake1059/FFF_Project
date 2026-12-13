@@ -147,16 +147,45 @@ const char* SpeakerName(const SpeakerId id) noexcept {
     }
 }
 
-Vec3 SpeakerPosition(const SpeakerId id) noexcept {
+bool IsTopSpeaker(const SpeakerId id) noexcept {
+    switch (id) {
+        case SpeakerId::TopFrontLeft:
+        case SpeakerId::TopFrontCenter:
+        case SpeakerId::TopFrontRight:
+        case SpeakerId::TopBackLeft:
+        case SpeakerId::TopBackCenter:
+        case SpeakerId::TopBackRight:
+        case SpeakerId::TopSideLeft:
+        case SpeakerId::TopSideRight:
+            return true;
+        default:
+            return false;
+    }
+}
+
+Vec3 SpeakerPosition(const SpeakerId id, const LayoutId layout) noexcept {
     constexpr float rootHalf = 0.70710678f;
     constexpr float rootThree = 0.86602540f;
+    // 5.x bed surrounds sit at +/-115 degrees (the classic Dolby/Windows
+    // placement). 7.1 and the immersive layouts use the discrete +/-135
+    // back pair, with side speakers already occupying +/-90.
+    const bool surround115 = layout == LayoutId::Layout5_0 ||
+        layout == LayoutId::Layout5_1 ||
+        layout == LayoutId::Layout5_1_2 ||
+        layout == LayoutId::Layout5_1_4;
+    constexpr float back115X = 0.90630779f;   // sin(115 deg)
+    constexpr float back115Z = -0.42261826f;  // cos(115 deg)
     switch (id) {
         case SpeakerId::FrontLeft: return {-0.5f, 0.0f, rootThree};
         case SpeakerId::FrontRight: return {0.5f, 0.0f, rootThree};
         case SpeakerId::FrontCenter: return {0.0f, 0.0f, 1.0f};
         case SpeakerId::LowFrequency: return {0.0f, -0.2f, 0.8f};
-        case SpeakerId::BackLeft: return {-rootHalf, 0.0f, -rootHalf};
-        case SpeakerId::BackRight: return {rootHalf, 0.0f, -rootHalf};
+        case SpeakerId::BackLeft:
+            return surround115 ? Vec3{-back115X, 0.0f, back115Z}
+                               : Vec3{-rootHalf, 0.0f, -rootHalf};
+        case SpeakerId::BackRight:
+            return surround115 ? Vec3{back115X, 0.0f, back115Z}
+                               : Vec3{rootHalf, 0.0f, -rootHalf};
         case SpeakerId::FrontLeftOfCenter: return {-0.3f, 0.0f, 0.95f};
         case SpeakerId::FrontRightOfCenter: return {0.3f, 0.0f, 0.95f};
         case SpeakerId::BackCenter: return {0.0f, 0.0f, -1.0f};

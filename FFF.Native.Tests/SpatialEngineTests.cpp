@@ -1365,6 +1365,104 @@ void TestSixtyFourElements() {
     Check(engine.Process(frame, output, error), "64-element second block");
 }
 
+void TestTopSpeakerObject() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout7_1_4, 12), error),
+        "configure 7.1.4 top-speaker route");
+
+    std::vector<float> mono(8, 1.0f);
+    const float* planes[1] = {mono.data()};
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 8;
+    SpatialElement object;
+    object.id = 21;
+    object.type = ElementType::Object;
+    object.channels = 1;
+    object.frames = 8;
+    object.planar = planes;
+    object.position = {-0.5f, 0.70710678f, 0.5f}; // TFL unit-sphere
+    object.width = 0.0f;
+    frame.elements.push_back(object);
+
+    SpatialRenderBuffer output;
+    Check(engine.Process(frame, output, error), "process top-front object");
+    Check(output.Channels() == 12, "7.1.4 render bus has 12 channels");
+    // Layout7_1_4 order: FL FR FC LFE BL BR SL SR TFL TFR TBL TBR.
+    Check(output.Plane(8)[0] > 0.50f, "TFL receives the top-front object");
+    Check(output.Plane(8)[0] > output.Plane(0)[0],
+        "TFL dominates FL for a top-front object");
+    Check(output.Plane(8)[0] > output.Plane(9)[0],
+        "TFL dominates TFR for a top-front object");
+
+    const auto scene = engine.Snapshot();
+    Check(scene.renderChannels == 12 && scene.renderLayout == LayoutId::Layout7_1_4,
+        "scene reports the 7.1.4 render bus");
+    Check(scene.speakers.size() == 12, "scene lists all 12 render speakers");
+    if (scene.speakers.size() == 12) {
+        Check(scene.speakers[8].id == SpeakerId::TopFrontLeft,
+            "scene slot 8 is TFL");
+        Check(Near(scene.speakers[8].position.y, 0.70710678f, 1.0e-3f),
+            "scene TFL uses the unit-sphere 45-degree height");
+    }
+}
+
+void TestSpeakerLayoutGeometry() {
+    const auto& layout714 = GetLayout(LayoutId::Layout7_1_4);
+    Check(layout714.channels == 12, "7.1.4 has 12 channels");
+    Check(layout714.speakers[0] == SpeakerId::FrontLeft &&
+        layout714.speakers[1] == SpeakerId::FrontRight &&
+        layout714.speakers[2] == SpeakerId::FrontCenter &&
+        layout714.speakers[3] == SpeakerId::LowFrequency,
+        "7.1.4 front/LFE slot order");
+    Check(layout714.speakers[4] == SpeakerId::BackLeft &&
+        layout714.speakers[5] == SpeakerId::BackRight &&
+        layout714.speakers[6] == SpeakerId::SideLeft &&
+        layout714.speakers[7] == SpeakerId::SideRight,
+        "7.1.4 surround/side slot order");
+    Check(layout714.speakers[8] == SpeakerId::TopFrontLeft &&
+        layout714.speakers[9] == SpeakerId::TopFrontRight &&
+        layout714.speakers[10] == SpeakerId::TopBackLeft &&
+        layout714.speakers[11] == SpeakerId::TopBackRight,
+        "7.1.4 height slot order");
+
+    const auto top = SpeakerPosition(SpeakerId::TopFrontLeft, LayoutId::Layout7_1_4);
+    const auto azimuth = std::atan2(top.x, top.z) * 180.0f / 3.14159265f;
+    const auto elevation = std::asin(top.y) * 180.0f / 3.14159265f;
+    Check(Near(azimuth, -45.0f, 0.1f), "TFL azimuth is -45 degrees");
+    Check(Near(elevation, 45.0f, 0.1f), "TFL elevation is 45 degrees");
+
+    const auto back51 = SpeakerPosition(SpeakerId::BackLeft, LayoutId::Layout5_1);
+    const auto back51Azimuth = std::atan2(back51.x, back51.z) * 180.0f / 3.14159265f;
+    Check(Near(back51Azimuth, -115.0f, 0.1f),
+        "5.1 back-left uses the 115-degree surround placement");
+    const auto back71 = SpeakerPosition(SpeakerId::BackLeft, LayoutId::Layout7_1_4);
+    const auto back71Azimuth = std::atan2(back71.x, back71.z) * 180.0f / 3.14159265f;
+    Check(Near(back71Azimuth, -135.0f, 0.1f),
+        "7.1.4 back-left uses the discrete 135-degree placement");
+    const auto length = std::sqrt(back51.x * back51.x + back51.y * back51.y +
+        back51.z * back51.z);
+    Check(Near(length, 1.0f, 1.0e-3f), "back-left stays on the unit sphere");
+
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout5_1, 6), error),
+        "configure 5.1 scene snapshot");
+    BedFixture fixture(LayoutId::Layout5_1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, 8);
+    SpatialRenderBuffer output;
+    Check(engine.Process(fixture.frame, output, error), "process 5.1 scene snapshot");
+    const auto scene = engine.Snapshot();
+    Check(scene.renderLayout == LayoutId::Layout5_1 && scene.speakers.size() == 6,
+        "5.1 scene lists six speakers");
+    if (scene.speakers.size() == 6) {
+        const auto sceneBack = scene.speakers[4].position;
+        const auto sceneAzimuth = std::atan2(sceneBack.x, sceneBack.z) * 180.0f / 3.14159265f;
+        Check(Near(sceneAzimuth, -115.0f, 0.1f),
+            "5.1 scene publishes the 115-degree back-left");
+    }
+}
+
 void TestMeter() {
     SpatialEngine engine;
     std::string error;
@@ -1447,6 +1545,8 @@ int main() {
     TestMonoMonitor();
     TestObjectWidthScale();
     TestSixtyFourElements();
+    TestTopSpeakerObject();
+    TestSpeakerLayoutGeometry();
     TestMeter();
     TestClipCounter();
     TestInvalidConfig();
