@@ -635,7 +635,7 @@ bool SpatialEngine::ProcessFrame(const SpatialFrame& frame, SpatialRenderBuffer&
     const auto inputPeak = FrameInputPeak(frame);
     if (frame.frames == 0) {
         CaptureMeter(frame, output, inputPeak, 0.0f, 0.0f);
-        PublishScene(frame, Route::Native);
+        PublishScene(frame, frame.route != Route::Unknown ? frame.route : Route::Native);
         return true;
     }
 
@@ -653,7 +653,7 @@ bool SpatialEngine::ProcessFrame(const SpatialFrame& frame, SpatialRenderBuffer&
         const auto limiterGain = config_.limiter ? ApplyLimiter(output) : 0.0f;
         CaptureLoudness(output);
         CaptureMeter(frame, output, inputPeak, 0.0f, limiterGain);
-        PublishScene(frame, Route::ModulePreSpatialized);
+        PublishScene(frame, frame.route != Route::Unknown ? frame.route : Route::ModulePreSpatialized);
         return true;
     }
 
@@ -727,7 +727,7 @@ bool SpatialEngine::ProcessFrame(const SpatialFrame& frame, SpatialRenderBuffer&
     const auto limiterGain = config_.limiter ? ApplyLimiter(output) : 0.0f;
     CaptureLoudness(output);
     CaptureMeter(frame, output, inputPeak, lfePeak, limiterGain);
-    PublishScene(frame, Route::Native);
+    PublishScene(frame, frame.route != Route::Unknown ? frame.route : Route::Native);
     return true;
 }
 

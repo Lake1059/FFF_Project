@@ -20,6 +20,7 @@
 #include "3FP/Core/MediaText.h"
 #include "3FP/Core/PlayerSession.h"
 #include "3FP/Audio/CodecRouter.h"
+#include "3FP/Audio/AudioOutputPolicy.h"
 #include "3FP/Audio/AsrAudioReadAhead.h"
 #include "3FP/Core/ThreadNaming.h"
 #include "3FP/Core/MemoryBudgetMath.h"
@@ -64,6 +65,7 @@ extern "C" {
 #include <sstream>
 #include <cmath>
 #include <chrono>
+#include <cstring>
 
 namespace {
 using PlayerMediaText::FfmpegError;
@@ -3798,6 +3800,14 @@ FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexce
     out.size = sizeof(out);
     out.version = FFF3FP_SPATIAL_API_VERSION;
 
+    // An engaged burst lane owns the endpoint and has no rendered scene. Do not
+    // leave the host looking at the previous track's native bridge snapshot.
+    if (ptLane_.Engaged()) {
+        out.route = FFF3FPSpatialRoute::ModulePassthrough;
+        *scene = out;
+        return FFFResult::Success;
+    }
+
     // The unified engine owns the live native scene. Prefer its snapshot over
     // the old metadata caches so the host stage shows what is actually being
     // rendered (bed/object/HOA), not just what the demuxer enumerated.
@@ -4847,6 +4857,10 @@ FFFResult PlayerSession::RecreateAudioRenderer(const std::wstring& endpointId,
         // latch; on a mid-round device switch a risen target survives.
         audioTargetBuffer100ns_ = std::max(audioTargetBuffer100ns_,
             audioRenderer_->DeviceBufferDuration100ns());
+        // A licensed track selected before Play waited for this exact
+        // negotiation. Now the module can be opened at the endpoint's real
+        // rate/channel count instead of a guessed stereo pair.
+        OpenPendingLicensedSpatialAudioDecoder();
         return FFFResult::Success;
     } catch (...) {
         error = "Could not allocate a replacement WASAPI renderer.";
@@ -4858,6 +4872,11 @@ void PlayerSession::SuspendAudioRenderer(const bool releaseExclusive) noexcept {
     if (!audioRenderer_) return;
     audioRenderer_->SetPaused(true);
     if (releaseExclusive && audioExclusive_) {
+        // The burst lane's format decision lives in the renderer object. Dropping
+        // it while the lane is still engaged would leave the next packet writing
+        // IEC 61937 into a PCM renderer. Keep the bitstream renderer paused until
+        // the host explicitly disables passthrough or closes the track.
+        if (PassthroughOwnsTrack()) return;
         audioRenderer_->Stop();
         audioRenderer_.reset();
         audioRuntimeState_.ClearValues();
@@ -4865,7 +4884,8 @@ void PlayerSession::SuspendAudioRenderer(const bool releaseExclusive) noexcept {
 }
 
 FFFResult PlayerSession::ResumeAudioRenderer() noexcept {
-    if (audioRenderer_ || (audioDecoder_ == nullptr && externalAudioDecoder_ == nullptr))
+    if (audioRenderer_ || (audioDecoder_ == nullptr && externalAudioDecoder_ == nullptr &&
+        !licensedSpatialPending_ && !PassthroughOwnsTrack()))
         return FFFResult::Success;
     const auto position = std::max<std::int64_t>(0, snapshot_.position100ns);
     std::string error;
@@ -4901,6 +4921,18 @@ FFFResult PlayerSession::ResumeAudioRenderer() noexcept {
     if (ptLane_.Engaged()) {
         ptLane_.RearmForReopen();
         ptArmedCodec_ = ptArmedCodec_ != 0 ? ptArmedCodec_ : ptLane_.EngagedCodec();
+    }
+    if (fellBackToShared && PassthroughOwnsTrack()) {
+        // A shared endpoint cannot carry IEC 61937; restore the authorized PCM
+        // route instead of re-entering exclusive mode on the next packet.
+        ptLane_.Disarm();
+        ptArmedCodec_ = 0;
+        ReleasePassthroughParserState();
+        snapshot_.audioPassthroughActive = 0;
+        snapshot_.audioPassthroughMode = 0;
+        snapshot_.audioPassthroughCodec = 0;
+        ptMutexHintEmitted_ = false;
+        OpenPendingLicensedSpatialAudioDecoder();
     }
     DoSeek(position);
     RebuildMediaInfo();
@@ -4942,6 +4974,19 @@ bool PlayerSession::RecoverAudioDevice() noexcept {
     // unknown, so an engaged lane re-walks the whole TryOpen path on the next
     // packet instead of assuming the old decision still holds.
     if (ptLane_.Engaged()) ptLane_.RearmForReopen();
+    if (fellBackToShared && PassthroughOwnsTrack()) {
+        // The endpoint no longer accepted the burst format. Do not let the
+        // re-armed lane seize exclusive mode again on the next packet; restore
+        // the authorized PCM route on the shared renderer instead.
+        ptLane_.Disarm();
+        ptArmedCodec_ = 0;
+        ReleasePassthroughParserState();
+        snapshot_.audioPassthroughActive = 0;
+        snapshot_.audioPassthroughMode = 0;
+        snapshot_.audioPassthroughCodec = 0;
+        ptMutexHintEmitted_ = false;
+        OpenPendingLicensedSpatialAudioDecoder();
+    }
     DoSeek(position);
     RebuildMediaInfo();
     Emit(FFF3FPEvent::DeviceChanged,
@@ -5122,6 +5167,14 @@ bool PlayerSession::RecoverVideoDevice() noexcept {
 }
 
 FFFResult PlayerSession::SetAudioEndpoint(const char* endpoint) noexcept {
+    // A burst renderer owns the exclusive endpoint and its module state is
+    // tied to that device. Recreating a PCM renderer underneath it would leave
+    // the lane engaged with nowhere to write bursts; require an explicit
+    // passthrough exit before moving the endpoint.
+    if (PassthroughOwnsTrack()) {
+        EmitPassthroughMutexHint("SetAudioEndpoint");
+        return FFFResult::InvalidState;
+    }
     const auto value = endpoint == nullptr ? std::wstring{} : FromUtf8(endpoint);
     Enqueue([this, value] {
         if (!audioRenderer_) {
@@ -5161,10 +5214,18 @@ FFFResult PlayerSession::SetAudioExclusiveMode(const bool exclusive) noexcept {
     const auto state = state_.load();
     if (state != FFF3FPState::Ready && state != FFF3FPState::Playing &&
         state != FFF3FPState::Paused && state != FFF3FPState::Ended) return FFFResult::InvalidState;
+    // Leaving exclusive while a burst lane owns the track would make the
+    // renderer PCM underneath an engaged module. The host must disable
+    // passthrough first; AUTO mode cannot silently downgrade the transport.
+    if (!exclusive && PassthroughOwnsTrack() && ptLane_.Mode() != FFF3FP_PT_MODE_OFF) {
+        EmitPassthroughMutexHint("SetAudioExclusiveMode");
+        return FFFResult::InvalidState;
+    }
     Enqueue([this, exclusive] {
         if (audioExclusive_ == exclusive) {
             if (exclusive && snapshot_.state != FFF3FPState::Playing)
                 SuspendAudioRenderer(true);
+            if (exclusive) ArmPassthroughForCurrentTrack();
             Emit(FFF3FPEvent::DeviceChanged, std::string("{\"type\":\"audio\",\"exclusive\":") +
                 (exclusive ? "true}" : "false}"));
             return;
@@ -5174,12 +5235,14 @@ FFFResult PlayerSession::SetAudioExclusiveMode(const bool exclusive) noexcept {
             // endpoint until playback actually starts.
             audioExclusive_ = true;
             SuspendAudioRenderer(true);
+            ArmPassthroughForCurrentTrack();
             Emit(FFF3FPEvent::DeviceChanged,
                 "{\"type\":\"audio\",\"exclusive\":true,\"releasedWhilePaused\":true}");
             return;
         }
         if (!audioRenderer_) {
             audioExclusive_ = exclusive;
+            if (exclusive) ArmPassthroughForCurrentTrack();
             Emit(FFF3FPEvent::DeviceChanged, std::string("{\"type\":\"audio\",\"exclusive\":") +
                 (exclusive ? "true}" : "false}"));
             return;
@@ -5219,6 +5282,7 @@ FFFResult PlayerSession::SetAudioExclusiveMode(const bool exclusive) noexcept {
         }
         audioExclusive_ = exclusive;
         DoSeek(position);
+        if (exclusive) ArmPassthroughForCurrentTrack();
         RebuildMediaInfo();
         Emit(FFF3FPEvent::DeviceChanged, std::string("{\"type\":\"audio\",\"exclusive\":") +
             (exclusive ? "true}" : "false}"));
@@ -5233,7 +5297,7 @@ FFFResult PlayerSession::SetPlaybackRate(const double rate) noexcept {
     // "queue until fallback" because a queued rate change would silently apply
     // at an unpredictable moment after an uncontrolled fallback; a refusal is
     // deterministic and the host UI disables the control while engaged.
-    if (ptLane_.Engaged()) {
+    if (PassthroughBlocksPcmControls()) {
         EmitPassthroughMutexHint("SetPlaybackRate");
         return FFFResult::InvalidState;
     }
@@ -5261,7 +5325,7 @@ FFFResult PlayerSession::SetMonoAudio(const bool enabled) noexcept {
     // stream decoding, which the neutral kernel deliberately cannot do (and the
     // renderer's bitstream path bypasses ApplyGain entirely). Direct refusal for
     // the same deterministic-visibility reason as SetPlaybackRate above.
-    if (enabled && ptLane_.Engaged()) {
+    if (enabled && PassthroughBlocksPcmControls()) {
         EmitPassthroughMutexHint("SetMonoAudio");
         return FFFResult::InvalidState;
     }
@@ -5276,6 +5340,12 @@ FFFResult PlayerSession::SetAudioBinauralPolicy(const std::uint32_t policy) noex
     // Three values only. Anything else is refused before it moves, so a bad call
     // cannot leave the session and the renderer disagreeing about the route.
     if (policy > 2u) return FFFResult::InvalidArgument;
+    // A bitstream endpoint has no decoded bed to fold binaurally. Refuse the
+    // live change; the host re-applies the policy after leaving passthrough.
+    if (PassthroughBlocksPcmControls()) {
+        EmitPassthroughMutexHint("SetAudioBinauralPolicy");
+        return FFFResult::InvalidState;
+    }
     // Stored on the API thread: the read-back must see the new policy even when the
     // worker is blocked, and the renderer rebuild path reads this member rather than
     // whatever the dying renderer happened to hold.
@@ -5557,6 +5627,10 @@ FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
 
 FFFResult PlayerSession::SetAudioLoudness(const bool enabled, const int targetLufs, const int rangeLu) noexcept {
     if (targetLufs < -24 || targetLufs > -12 || rangeLu < 1 || rangeLu > 10) return FFFResult::InvalidArgument;
+    if (PassthroughBlocksPcmControls()) {
+        EmitPassthroughMutexHint("SetAudioLoudness");
+        return FFFResult::InvalidState;
+    }
     Enqueue([this, enabled, targetLufs, rangeLu] {
         loudnessEnabled_ = enabled;
         loudnessTargetLufs_ = targetLufs;
@@ -5566,7 +5640,18 @@ FFFResult PlayerSession::SetAudioLoudness(const bool enabled, const int targetLu
     return FFFResult::Success;
 }
 
-FFFResult PlayerSession::SetVolume(const float volume, const bool muted) noexcept { if (!std::isfinite(volume) || volume < 0 || volume > 1) return FFFResult::InvalidArgument; Enqueue([this, volume, muted] { volume_ = volume; muted_ = muted; if (audioRenderer_) audioRenderer_->SetVolume(volume_, muted_); }); return FFFResult::Success; }
+FFFResult PlayerSession::SetVolume(const float volume, const bool muted) noexcept {
+    if (!std::isfinite(volume) || volume < 0 || volume > 1) return FFFResult::InvalidArgument;
+    // The burst path bypasses the renderer's gain/mute stage: pretending the
+    // change applies would make the UI lie about a control that cannot reach
+    // the bitstream.
+    if (PassthroughBlocksPcmControls()) {
+        EmitPassthroughMutexHint("SetVolume");
+        return FFFResult::InvalidState;
+    }
+    Enqueue([this, volume, muted] { volume_ = volume; muted_ = muted; if (audioRenderer_) audioRenderer_->SetVolume(volume_, muted_); });
+    return FFFResult::Success;
+}
 
 FFFResult PlayerSession::SetAudioRenderPlug(const FFF3FPAudioRenderPlug* const plug) noexcept {
     // Validate on the caller's thread, before anything moves: a struct that is not
@@ -5587,7 +5672,7 @@ FFFResult PlayerSession::SetAudioRenderPlug(const FFF3FPAudioRenderPlug* const p
     // PCM frames, and while the lane owns the track no decoded frame exists. The
     // install itself would only take effect after the fallback re-opens the
     // decoder; refusing now keeps "what did my plug install do" answerable.
-    if (plug != nullptr && ptLane_.Engaged()) {
+    if (plug != nullptr && PassthroughBlocksPcmControls()) {
         EmitPassthroughMutexHint("SetAudioRenderPlug");
         return FFFResult::InvalidState;
     }
@@ -8401,6 +8486,10 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
         }
         if (result != FFFResult::Success) { Fail(result, "Could not open a hardware or software video decoder.", "open"); return; }
     }
+    // A previous track may have left the renderer in the burst-only mode. PCM
+    // and IEC 61937 cannot share one endpoint object; rebuild a PCM renderer
+    // before any module negotiates its target rate/channels against it.
+    if (audioRenderer_ && audioRenderer_->BitstreamActive()) audioRenderer_.reset();
     if (audioStream_ >= 0) {
         // Codec policy comes before every decoder attempt. Dolby/DTS (and any
         // other authorization-gated carrier) must never reach the kernel's
@@ -8415,7 +8504,15 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
             // the module's target rate/channel count from the real WASAPI format,
             // not from a guessed stereo pair. Until then no decoder is opened.
             audioDecoder_ = nullptr;
-            licensedSpatialPending_ = true;
+            if (ShouldPreferPassthroughForCurrentTrack()) {
+                // Passthrough is already legal (exclusive + module + mode). Do
+                // not open a PCM module stream in parallel: the burst lane owns
+                // the track until it faults, then fallback opens v2/v1 PCM.
+                licensedSpatialPending_ = false;
+                ArmPassthroughForTrack(format_->streams[audioStream_]);
+            } else {
+                licensedSpatialPending_ = true;
+            }
         } else if (TryOpenIamfAudioDecoder()) {
             audioDecoder_ = nullptr;
         } else if (OpenDecoder(format_, audioStream_, false, &audioDecoder_) != FFFResult::Success) {
@@ -8441,14 +8538,8 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
             audioRenderer_.reset();
         }
     }
-    if (licensedSpatialPending_) {
-        licensedSpatialPending_ = false;
-        if (audioStream_ >= 0 && TryOpenLicensedSpatialAudioDecoder()) {
-            audioDecoder_ = nullptr;
-        } else {
-            audioStream_ = -1;
-        }
-        snapshot_.selectedAudioStream = audioStream_;
+    if (licensedSpatialPending_ && audioRenderer_ != nullptr) {
+        OpenPendingLicensedSpatialAudioDecoder();
     }
     // 后台 moof 扫描启动（R1.4）：流选择与解码器打开完成后参考流的 time_base 与
     // track id 已定，此处挂载。启动失败不影响打开成功（R1.2）：fragmentedMp4_
@@ -10299,13 +10390,13 @@ void PlayerSession::PumpPlayback() noexcept {
             // substream mixing FFmpeg does not implement. Queue buffering stays the
             // same either way, so a saturated audio queue is handled identically.
             const auto decodeAudioPacket = [this]() {
-                // Licensed spatial module first: it owns the carrier and its
-                // object/binaural rendering. The kernel only queues the PCM.
-                if (HandleLicensedSpatialPacket(playbackPacket_)) return;
-                // Passthrough seam (armed or engaged) consumes the packet first: the
-                // parser normalizes it and the module packs it; bursts go straight to
-                // the renderer. Returns true => consumed, nothing for FFmpeg to do.
+                // Passthrough (armed or engaged) owns the packet first. A v2
+                // module stream may still be open behind it for fallback, but
+                // it must not consume a carrier the burst lane is packing.
                 if (HandlePassthroughPacket(playbackPacket_)) return;
+                // Licensed spatial module next: it owns the carrier and its
+                // element/binaural rendering. The kernel only queues the PCM.
+                if (HandleLicensedSpatialPacket(playbackPacket_)) return;
                 if (iamfDecoder_ != nullptr) {
                     // PumpFile and Decode share handle_, the pcm_ scratch buffer and the
                     // byte cursor, so feeding a demuxer packet into the same pass in which
@@ -10738,6 +10829,22 @@ std::string LicensedSpatialModulePathUtf8() {
 }
 } // namespace
 
+void PlayerSession::OpenPendingLicensedSpatialAudioDecoder() noexcept {
+    if (!licensedSpatialPending_) return;
+    // The endpoint negotiation is the contract: opening a v2/v1 stream before
+    // audioRenderer_ exists would pin a guessed stereo/48k target that the real
+    // HDMI/AVR endpoint will not match. Keep the track pending until a renderer
+    // has published its negotiated format.
+    if (audioRenderer_ == nullptr) return;
+    licensedSpatialPending_ = false;
+    if (audioStream_ >= 0 && TryOpenLicensedSpatialAudioDecoder()) {
+        audioDecoder_ = nullptr;
+    } else {
+        audioStream_ = -1;
+    }
+    snapshot_.selectedAudioStream = audioStream_;
+}
+
 bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
     if (format_ == nullptr || audioStream_ < 0 ||
         audioStream_ >= static_cast<std::int32_t>(format_->nb_streams)) return false;
@@ -10809,10 +10916,16 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder() noexcept {
             spatialInput_ = std::move(inputHost);
             licensedSpatial_.reset();
             RefreshLicensedSpatialSceneCache();
+            std::uint32_t capabilities = 0;
+            std::uint32_t latencyFrames = 0;
+            spatialInput_->GetCapabilities(capabilities);
+            spatialInput_->GetLatency(latencyFrames);
             Emit(FFF3FPEvent::DeviceChanged,
                 "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"inputV2\":true,\"module\":\"" +
                 EscapeJson(spatialInput_->Name()) + "\",\"codec\":\"" +
-                EscapeJson(decision.family) + "\"}");
+                EscapeJson(decision.family) + "\",\"capabilities\":" +
+                std::to_string(capabilities) + ",\"latencyFrames\":" +
+                std::to_string(latencyFrames) + "}");
             return true;
         }
     }
@@ -10894,6 +11007,12 @@ bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept
                 return true;
             }
             if (spatialFrame.frames == 0 || spatialFrame.elements.empty()) continue;
+            // The module owns the element decode; the kernel owns the render.
+            // Publish that ownership so GetSpatialScene() reports ModuleLicensed
+            // instead of falling back to KernelNative for v2 input.
+            spatialFrame.route = spatialFrame.preSpatialized != FFFPlayer::Spatial::PreSpatializedMode::None
+                ? FFFPlayer::Spatial::Route::ModulePreSpatialized
+                : FFFPlayer::Spatial::Route::ModuleInput;
             if (!EnsureSpatialAudioBridge(error)) {
                 ++snapshot_.decodeErrors;
                 HandleInternalAudioDecodeFailure(FFFResult::FfmpegFailure,
@@ -11030,15 +11149,41 @@ std::uint32_t PlayerSession::PassthroughCodecIdFor(const AVStream* stream) noexc
                 return FFF3FP_PT_CODEC_TYPE4;
             return FFF3FP_PT_CODEC_TYPE3;
         case AV_CODEC_ID_TRUEHD: return FFF3FP_PT_CODEC_TYPE5;
+        case AV_CODEC_ID_MLP: return FFF3FP_PT_CODEC_TYPE5;
+#ifdef AV_CODEC_ID_AC4
+        case AV_CODEC_ID_AC4: return FFF3FP_PT_CODEC_TYPE6;
+#endif
         default: return FFF3FP_PT_CODEC_NONE;
     }
 }
 
+bool PlayerSession::ShouldPreferPassthroughForCurrentTrack() noexcept {
+    if (format_ == nullptr || audioStream_ < 0 ||
+        audioStream_ >= static_cast<std::int32_t>(format_->nb_streams)) return false;
+    const auto codecId = PassthroughCodecIdFor(format_->streams[audioStream_]);
+    // Passthrough must never seize an endpoint the user did not put into
+    // exclusive mode. AUTO means "use it if the transport is already legal",
+    // not "switch the transport behind the host's back".
+    return FFFPlayer::Spatial::CanUsePassthrough(audioExclusive_, ptLane_.TableInstalled(),
+        ptLane_.Mode(), codecId) && ptLane_.WantsTrack(codecId);
+}
+
+void PlayerSession::ArmPassthroughForCurrentTrack() noexcept {
+    if (ptLane_.Engaged()) return;
+    if (format_ == nullptr || audioStream_ < 0 ||
+        audioStream_ >= static_cast<std::int32_t>(format_->nb_streams)) return;
+    ArmPassthroughForTrack(format_->streams[audioStream_]);
+}
+
 void PlayerSession::ArmPassthroughForTrack(const AVStream* stream) noexcept {
+    if (!audioExclusive_) return;
     const auto codecId = PassthroughCodecIdFor(stream);
     if (!ptLane_.WantsTrack(codecId)) return;
     ptArmedCodec_ = codecId;
     ptLane_.Arm();
+    // The burst lane owns the carrier while armed; do not let a deferred
+    // licensed module open a PCM stream in parallel. Fallback re-opens it.
+    licensedSpatialPending_ = false;
     // Parser for the seam (kernel-owned frame-boundary guarantee:
     // av_parser_parse2 is a generic pipeline piece, not packing). Rebuild it per
     // track -- parsers are codec-specific -- and throw away any half-frame the
@@ -11119,6 +11264,17 @@ FFFResult PlayerSession::SetAudioPassthroughApi(const FFF3FPAudioPassthroughApi*
 
 FFFResult PlayerSession::SetAudioPassthroughMode(const std::uint32_t mode) noexcept {
     if (!ptLane_.SetMode(mode)) return FFFResult::InvalidArgument;
+    if (mode == FFF3FP_PT_MODE_OFF) {
+        // The host treats OFF as "leave the bitstream route now", not merely
+        // "do not arm the next track". Tear the live lane down on the worker so
+        // the renderer can go back to PCM before any exclusive-mode change is
+        // queued behind this call.
+        Enqueue([this] {
+            if (PassthroughOwnsTrack()) FallBackFromPassthrough("mode-off");
+        });
+    } else if (audioExclusive_) {
+        Enqueue([this] { ArmPassthroughForCurrentTrack(); });
+    }
     return FFFResult::Success;
 }
 
@@ -11139,7 +11295,10 @@ bool PlayerSession::EngagePassthrough(const std::uint8_t* firstFrame,
     info.size = sizeof(info);
     info.version = FFF3FP_AUDIO_PASSTHROUGH_VERSION;
     info.codecId = ptArmedCodec_;
-    info.endpointHint = nullptr;  // P4 wires the shared-mode endpoint hint (module flag 2)
+    // The module may use the endpoint identity to select a carrier profile.
+    // The device id is stable and neutral; the module owns any interpretation.
+    std::string endpointHint = ToUtf8(audioEndpointId_.c_str());
+    info.endpointHint = endpointHint.empty() ? nullptr : endpointHint.c_str();
     if (format_ != nullptr && audioStream_ >= 0 &&
         audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
         const auto* parameters = format_->streams[audioStream_]->codecpar;
@@ -11173,6 +11332,9 @@ bool PlayerSession::EngagePassthrough(const std::uint8_t* firstFrame,
     }
     ptLane_.MarkEngaged(ptArmedCodec_);
     ptLane_.NoteEndpointSupport(ptArmedCodec_);
+    // The renderer is now an exclusive non-PCM endpoint; the host's mode
+    // preference and the snapshot must not keep claiming shared mode.
+    audioExclusive_ = true;
     ptMutexHintEmitted_ = false;
     UpdateAudioDiagnostics();
     PublishSnapshot();
@@ -11193,9 +11355,8 @@ bool PlayerSession::EngagePassthrough(const std::uint8_t* firstFrame,
 }
 
 void PlayerSession::FallBackFromPassthrough(const char* reason) noexcept {
-    // Release the lane first: the module's accumulation is dead either way, and
-    // the FFmpeg decoder below takes the whole track back (FallBackFromIamf's
-    // shape -- the demuxer is untouched, so packets already read stay valid).
+    // Release the lane first: the module's accumulation is dead either way.
+    const bool wasEngaged = ptLane_.Engaged();
     ptLane_.Disarm();
     ptArmedCodec_ = 0;
     ReleasePassthroughParserState();
@@ -11203,28 +11364,106 @@ void PlayerSession::FallBackFromPassthrough(const char* reason) noexcept {
     snapshot_.audioPassthroughMode = 0;
     snapshot_.audioPassthroughCodec = 0;
     ptMutexHintEmitted_ = false;
-    // A failed engagement may have just torn the renderer down
-    // (RecreateAudioRendererWithBitstream resets before it creates): restore an
-    // ordinary shared renderer so decoded audio keeps flowing.
-    if (audioRenderer_ == nullptr) {
+
+    // FORCE means the host asked for an all-or-nothing route: a module or
+    // endpoint failure must be loud instead of silently decoding to PCM.
+    // Mode OFF is the explicit leave request and always falls back.
+    const bool forceFailure = FFFPlayer::Spatial::IsStrictPassthroughFailure(
+        ptLane_.Mode(), reason != nullptr && std::strcmp(reason, "mode-off") == 0);
+    if (forceFailure) {
+        audioRenderer_.reset();
+        audioRuntimeState_.ClearValues();
+        ReleaseLicensedSpatialDecoder();
+        audioStream_ = -1;
+        snapshot_.selectedAudioStream = -1;
+        UpdateAudioDiagnostics();
+        PublishSnapshot();
+        Emit(FFF3FPEvent::DeviceChanged,
+            std::string("{\"type\":\"audio\",\"passthrough\":true,\"fallback\":true,") +
+            "\"reason\":\"" + EscapeJson(reason ? reason : "unknown") + "\"," +
+            "\"fallbackTo\":\"none\",\"forceFailed\":true,\"audioUnavailable\":true}");
+        ReportError(FFFResult::NotSupported,
+            "Forced audio passthrough failed; the track was stopped instead of falling back to PCM.",
+            "audio-passthrough");
+        return;
+    }
+
+    const bool wantExclusive = audioExclusive_;
+    bool actualExclusive = wantExclusive;
+    bool exclusiveFellBack = false;
+    // A failed engagement tears the renderer down; a mid-track fallback leaves
+    // the burst-only renderer alive. Both are the wrong object for decoded PCM
+    // and must be replaced before any decoder can enqueue.
+    if (wasEngaged || audioRenderer_ == nullptr) {
+        const bool paused = state_.load() != FFF3FPState::Playing;
         std::string rendererError;
-        if (RecreateAudioRenderer(audioEndpointId_, false, false, rendererError) != FFFResult::Success)
+        auto result = RecreateAudioRenderer(audioEndpointId_, wantExclusive, paused, rendererError);
+        if (result != FFFResult::Success && wantExclusive) {
+            result = RecreateAudioRenderer(audioEndpointId_, false, paused, rendererError);
+            if (result == FFFResult::Success) {
+                actualExclusive = false;
+                exclusiveFellBack = true;
+            }
+        }
+        if (result != FFFResult::Success) {
             audioRenderer_.reset();
+            audioExclusive_ = false;
+            actualExclusive = false;
+        } else {
+            audioExclusive_ = actualExclusive;
+        }
     }
-    // Re-open the ordinary decoder for the same stream if the seam had already
-    // taken it over. The FFmpeg decoder is reopened exactly as the IAMF
-    // fallback does it (5377-5381 of the pre-change file).
-    if (audioDecoder_ == nullptr && format_ != nullptr && audioStream_ >= 0 &&
+
+    // Restore the PCM owner for this track. Licensed carriers must never go
+    // through OpenDecoder; they use the v2 element input or the v1 finished
+    // PCM route. Native codecs keep the ordinary FFmpeg decoder/shadow.
+    bool decoderReady = audioDecoder_ != nullptr;
+    std::string fallbackTo = decoderReady ? "native-pcm" : "none";
+    const bool rendererReady = audioRenderer_ != nullptr;
+    if (!decoderReady && rendererReady && format_ != nullptr && audioStream_ >= 0 &&
         audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
-        AVCodecContext* replacement = nullptr;
-        if (OpenDecoder(format_, audioStream_, false, &replacement) == FFFResult::Success)
-            audioDecoder_ = replacement;
+        const auto decision = FFFPlayer::Spatial::ClassifyCodec(
+            format_->streams[audioStream_]->codecpar->codec_id);
+        if (decision.route == FFFPlayer::Spatial::CodecRoute::Licensed) {
+            if (TryOpenLicensedSpatialAudioDecoder()) {
+                audioDecoder_ = nullptr;
+                decoderReady = true;
+                fallbackTo = "module-pcm";
+            }
+        } else {
+            AVCodecContext* replacement = nullptr;
+            if (OpenDecoder(format_, audioStream_, false, &replacement) == FFFResult::Success) {
+                audioDecoder_ = replacement;
+                decoderReady = true;
+                fallbackTo = "native-pcm";
+            }
+        }
     }
+
+    // A module that only packs bursts cannot leave a PCM track behind. Mark the
+    // stream locked rather than letting the UI believe the audio is still live.
+    if (!decoderReady) {
+        if (audioStream_ >= 0) {
+            audioStream_ = -1;
+            snapshot_.selectedAudioStream = -1;
+        }
+        if (rendererReady) {
+            ReportError(FFFResult::NotSupported,
+                "Passthrough failed and no authorized PCM fallback is available.",
+                "audio-passthrough");
+        }
+    }
+
     UpdateAudioDiagnostics();
     PublishSnapshot();
-    Emit(FFF3FPEvent::DeviceChanged,
-        std::string("{\"type\":\"audio\",\"passthrough\":true,\"fallback\":true,\"reason\":\"") +
-        EscapeJson(reason ? reason : "unknown") + "\"}");
+    std::string json = std::string("{\"type\":\"audio\",\"passthrough\":true,\"fallback\":true,") +
+        "\"reason\":\"" + EscapeJson(reason ? reason : "unknown") + "\"," +
+        "\"fallbackTo\":\"" + fallbackTo + "\"," +
+        "\"exclusive\":" + (actualExclusive ? "true" : "false");
+    if (exclusiveFellBack) json += ",\"exclusiveFallback\":true";
+    if (!rendererReady) json += ",\"audioUnavailable\":true";
+    json += "}";
+    Emit(FFF3FPEvent::DeviceChanged, json);
 }
 
 FFFResult PlayerSession::RecreateAudioRendererWithBitstream(
@@ -12377,14 +12616,16 @@ void PlayerSession::DecodePendingPacket(const bool video) noexcept {
     // per shared libiamf handle (see the same rule in PumpPlayback).
     // The passthrough seam has the same first claim: an armed/engaged lane
     // normalizes and packs the packet instead of decoding it.
-    // The licensed spatial lane has first claim, exactly like passthrough: the
-    // kernel must not hand a Dolby/DTS access unit to a decoder it is not
-    // licensed to run. A module's PCM is queued by the host.
-    if (!video && HandleLicensedSpatialPacket(packet)) {
+    // The passthrough seam has first claim while armed/engaged; a v2 module
+    // stream retained for fallback must not consume the carrier behind it.
+    if (!video && HandlePassthroughPacket(packet)) {
         av_packet_free(&packet);
         return;
     }
-    if (!video && HandlePassthroughPacket(packet)) {
+    // Licensed spatial module next: it owns the carrier and its element decode.
+    // The kernel must not hand a Dolby/DTS access unit to a decoder it is not
+    // licensed to run.
+    if (!video && HandleLicensedSpatialPacket(packet)) {
         av_packet_free(&packet);
         return;
     }
@@ -13329,8 +13570,8 @@ void PlayerSession::DisableFailedInternalAudio(const FFFResult result, std::stri
         const auto position = std::max<std::int64_t>(0, snapshot_.position100ns);
         if (audioDecoder_ != nullptr) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
-        ReleaseLicensedSpatialDecoder();
         ReleasePassthroughTrack();
+        ReleaseLicensedSpatialDecoder();
         if (audioDecodeFrame_ != nullptr) av_frame_unref(audioDecodeFrame_);
         audioStream_ = -1;
         snapshot_.selectedAudioStream = -1;
@@ -15316,11 +15557,13 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         // locked; there is deliberately no FFmpeg fallback.
         if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
-        ReleaseLicensedSpatialDecoder();
+        // Stop the burst lane before the module host is released: the PT table
+        // and the spatial-input host may be the same module, and module reset
+        // must not run after its DLL has been unloaded.
         ReleasePassthroughTrack();
+        ReleaseLicensedSpatialDecoder();
         audioDecoder_ = nullptr;
         audioStream_ = index;
-        snapshot_.selectedAudioStream = index;
         TryAudioHeadroomBorrow();
         audioTargetBuffer100ns_ = performance_.AudioInitial100ns();
         seenAudioUnderruns_ = 0;
@@ -15328,10 +15571,28 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         seenAudioDiscontinuities_ = 0;
         seenAudioInsertedSilence_ = 0;
         seenAudioDroppedOverlap_ = 0;
-        if (!TryOpenLicensedSpatialAudioDecoder()) {
-            audioStream_ = -1;
-            snapshot_.selectedAudioStream = -1;
+        bool rendererReady = true;
+        if (audioRenderer_ && audioRenderer_->BitstreamActive()) {
+            // Burst-only renderer cannot accept a module's PCM. Rebuild the
+            // PCM object at the same endpoint before opening the new stream.
+            audioRenderer_.reset();
+            std::string rendererError;
+            rendererReady = RecreateAudioRenderer(audioEndpointId_, audioExclusive_,
+                snapshot_.state != FFF3FPState::Playing, rendererError) == FFFResult::Success;
         }
+        if (!rendererReady) {
+            audioStream_ = -1;
+        } else if (ShouldPreferPassthroughForCurrentTrack()) {
+            licensedSpatialPending_ = false;
+            ArmPassthroughForTrack(format_->streams[audioStream_]);
+        } else if (audioRenderer_ != nullptr) {
+            if (!TryOpenLicensedSpatialAudioDecoder()) audioStream_ = -1;
+        } else {
+            // Exclusive mode released the renderer while paused. Wait for the
+            // real endpoint negotiation before pinning the module's target.
+            licensedSpatialPending_ = true;
+        }
+        snapshot_.selectedAudioStream = audioStream_;
         internalAudioFailurePending_ = false;
         internalAudioFailureResult_ = FFFResult::Success;
         internalAudioDecodeErrorCount_ = 0;
@@ -15379,10 +15640,10 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
     else if (!licensedAudioSelected) {
         if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
-        ReleaseLicensedSpatialDecoder();
-        // The previous track's passthrough ownership dies with it: the new track
-        // re-arms below (module reset happens in the release, bursts stop here).
+        // Burst ownership ends before the module host is released; see the
+        // licensed branch above for the shared-DLL lifetime rule.
         ReleasePassthroughTrack();
+        ReleaseLicensedSpatialDecoder();
         audioDecoder_ = replacement; audioStream_ = index; snapshot_.selectedAudioStream = index;
         // docs/111 D-04: a track switch refills the queue from scratch, same shape as a
         // seek, so it borrows the same one-device-buffer headroom under the same cap.
@@ -15545,10 +15806,10 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     asrTapWorker_.reset();
     if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
     ReleaseIamfDecoder();
-    ReleaseLicensedSpatialDecoder();
-    // The track (and its passthrough ownership) ends with the media. The
-    // renderer was stopped above, so no burst can be inside the module here.
+    // The track (and its passthrough ownership) ends with the media. Stop the
+    // burst lane before releasing the module host it may share a DLL with.
     ReleasePassthroughTrack();
+    ReleaseLicensedSpatialDecoder();
     if (coverArtFrame_) av_frame_free(&coverArtFrame_);
     ReleasePrimariesCarrierFilter();
     // keepStillImage defers the release: PresentVideoFrame's unref/ref overwrites

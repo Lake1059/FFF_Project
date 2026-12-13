@@ -163,6 +163,12 @@ std::uint32_t ChannelMask(const WAVEFORMATEX* format) noexcept {
     return 0;
 }
 
+// KSAUDIO_SPEAKER_* has no public 5.1.4 / 7.1.4 constants in the SDK, but the
+// SPEAKER_* bit positions are the same as FFmpeg's AV_CH_* bits for the classic
+// bed/height speakers used by the kernel. Keep the two floors explicit.
+constexpr DWORD kSpeaker51Point4 = 0x0001B03Fu;  // FL FR FC LFE BL BR TFL TFR TBL TBR
+constexpr DWORD kSpeaker71Point4 = 0x0001B63Fu;  // above + SL SR
+
 std::int64_t QpcNow100ns() noexcept {
     static const std::int64_t frequency = [] {
         LARGE_INTEGER value{};
@@ -374,7 +380,19 @@ FFFResult PlayerWasapiRenderer::EnsureResampler(const AVFrame* frame, const BedR
     inputSampleRate_ = frame->sample_rate;
     inputSampleFormat_ = inputFormat;
     AVChannelLayout outputLayout{};
-    av_channel_layout_default(&outputLayout, outputChannels_);
+    // Prefer the endpoint's own channel mask. FFmpeg's count-based defaults
+    // are 5.1.6 for 12ch and 5.1.4-with-side for 10ch, which do not describe
+    // the kernel's 7.1.4 / 5.1.4 bed order. A mask that agrees on channel
+    // count preserves the hardware slot order through swresample.
+    const auto channelMask = outputChannelMask_;
+    std::uint32_t maskChannels = 0;
+    for (std::uint32_t bits = channelMask; bits != 0; bits &= bits - 1) ++maskChannels;
+    if (channelMask != 0 && maskChannels == outputChannels_) {
+        if (av_channel_layout_from_mask(&outputLayout, channelMask) < 0)
+            av_channel_layout_default(&outputLayout, outputChannels_);
+    } else {
+        av_channel_layout_default(&outputLayout, outputChannels_);
+    }
     const auto outputFormat = outputFloat_ ? AV_SAMPLE_FMT_FLT :
         (outputBitsPerSample_ == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_S32);
     const auto result = swr_alloc_set_opts2(&resampler_, &outputLayout, outputFormat,
@@ -1602,6 +1620,8 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
                     else if (format->nChannels == 2) exclusiveCandidate.dwChannelMask = KSAUDIO_SPEAKER_STEREO;
                     else if (format->nChannels == 6) exclusiveCandidate.dwChannelMask = KSAUDIO_SPEAKER_5POINT1;
                     else if (format->nChannels == 8) exclusiveCandidate.dwChannelMask = KSAUDIO_SPEAKER_7POINT1;
+                    else if (format->nChannels == 10) exclusiveCandidate.dwChannelMask = kSpeaker51Point4;
+                    else if (format->nChannels == 12) exclusiveCandidate.dwChannelMask = kSpeaker71Point4;
                 }
                 exclusiveCandidate.SubFormat = floatingPoint ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
                 return SUCCEEDED(client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,

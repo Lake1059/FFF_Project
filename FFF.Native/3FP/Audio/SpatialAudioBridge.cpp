@@ -140,6 +140,34 @@ struct ChannelLayoutGuard {
     }
 };
 
+// One AVFrame handoff shape for both the AVFrame bed path and the v2/IAMF
+// SpatialFrame path. Keeping the allocation/metadata/PTS rules in one place
+// prevents the two routes from drifting on format or marker semantics.
+AVFrame* MakeRenderedFrame(const SpatialRenderBuffer& rendered,
+    const std::uint32_t sampleRate, std::string& error) noexcept {
+    AVFrame* output = av_frame_alloc();
+    if (output == nullptr) {
+        error = "SpatialAudioBridge: cannot allocate the rendered frame";
+        return nullptr;
+    }
+    output->format = AV_SAMPLE_FMT_FLTP;
+    output->sample_rate = static_cast<int>(sampleRate);
+    output->ch_layout = OutputChannelLayout(rendered.Channels());
+    output->nb_samples = static_cast<int>(rendered.Frames());
+    if (av_frame_get_buffer(output, 32) < 0) {
+        av_frame_free(&output);
+        error = "SpatialAudioBridge: cannot allocate rendered planes";
+        return nullptr;
+    }
+    for (std::uint32_t channel = 0; channel < rendered.Channels(); ++channel) {
+        std::memcpy(output->extended_data[channel], rendered.Plane(channel),
+            static_cast<std::size_t>(rendered.Frames()) * sizeof(float));
+    }
+    av_dict_set(&output->metadata, kSpatialProcessedMetadata, "1", 0);
+    output->pts = AV_NOPTS_VALUE;
+    return output;
+}
+
 } // namespace
 
 struct SpatialAudioBridge::Impl {
@@ -595,26 +623,8 @@ AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,
     // The original PCM tap owns programme measurement, never the downmix.
     if (!impl_->engine.Process(spatialFrame, rendered, error, false)) return nullptr;
 
-    AVFrame* output = av_frame_alloc();
-    if (output == nullptr) {
-        error = "SpatialAudioBridge: cannot allocate the rendered frame";
-        return nullptr;
-    }
-    output->format = AV_SAMPLE_FMT_FLTP;
-    output->sample_rate = static_cast<int>(impl_->config.sampleRate);
-    output->ch_layout = OutputChannelLayout(impl_->config.outputChannels);
-    output->nb_samples = static_cast<int>(rendered.Frames());
-    if (av_frame_get_buffer(output, 32) < 0) {
-        av_frame_free(&output);
-        error = "SpatialAudioBridge: cannot allocate rendered planes";
-        return nullptr;
-    }
-    for (std::uint32_t channel = 0; channel < rendered.Channels(); ++channel) {
-        std::memcpy(output->extended_data[channel], rendered.Plane(channel),
-            static_cast<std::size_t>(rendered.Frames()) * sizeof(float));
-    }
-    av_dict_set(&output->metadata, kSpatialProcessedMetadata, "1", 0);
-    output->pts = AV_NOPTS_VALUE;
+    AVFrame* output = MakeRenderedFrame(rendered, impl_->config.sampleRate, error);
+    if (output == nullptr) return nullptr;
     trial.Accept();
     return output;
 }
@@ -785,26 +795,8 @@ AVFrame* SpatialAudioBridge::ProcessSpatialFrame(const SpatialFrame& frame,
     SpatialRenderBuffer rendered;
     if (!impl_->engine.Process(*input, rendered, error, false)) return nullptr;
 
-    AVFrame* output = av_frame_alloc();
-    if (output == nullptr) {
-        error = "SpatialAudioBridge: cannot allocate the rendered frame";
-        return nullptr;
-    }
-    output->format = AV_SAMPLE_FMT_FLTP;
-    output->sample_rate = static_cast<int>(impl_->config.sampleRate);
-    output->ch_layout = OutputChannelLayout(impl_->config.outputChannels);
-    output->nb_samples = static_cast<int>(rendered.Frames());
-    if (av_frame_get_buffer(output, 32) < 0) {
-        av_frame_free(&output);
-        error = "SpatialAudioBridge: cannot allocate rendered planes";
-        return nullptr;
-    }
-    for (std::uint32_t channel = 0; channel < rendered.Channels(); ++channel) {
-        std::memcpy(output->extended_data[channel], rendered.Plane(channel),
-            static_cast<std::size_t>(rendered.Frames()) * sizeof(float));
-    }
-    av_dict_set(&output->metadata, kSpatialProcessedMetadata, "1", 0);
-    output->pts = AV_NOPTS_VALUE;
+    AVFrame* output = MakeRenderedFrame(rendered, impl_->config.sampleRate, error);
+    if (output == nullptr) return nullptr;
     // Adopt the original source only after a listening frame can be returned.
     // In a trial the source PCM is copied now, while coverage/meter/history are
     // advanced only by CommitSpatialBatch. Endpoint Swr delay is never source time.

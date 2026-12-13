@@ -1793,7 +1793,14 @@ Public NotInheritable Class 播放器控制器
             当前WASAPI模式 = 新模式
             RaiseEvent 状态已变化(Me, EventArgs.Empty)
         Catch ex As 播放器异常
-            RaiseEvent 播放错误(Me, New 播放器错误事件参数(ex.Message, "无法切换 WASAPI 模式"))
+            Dim 说明 = ex.Message
+            Try
+                If 目标 IsNot Nothing AndAlso 目标.读取音频直通状态().生效 <> 0 Then
+                    说明 = "源码直通正在接管当前音频轨。请先在音频输出徽章关闭直通，再切换 WASAPI 共享/独占模式。"
+                End If
+            Catch
+            End Try
+            RaiseEvent 播放错误(Me, New 播放器错误事件参数(说明, "无法切换 WASAPI 模式"))
         End Try
     End Sub
 

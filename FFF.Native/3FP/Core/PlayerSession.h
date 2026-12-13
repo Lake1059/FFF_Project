@@ -1047,9 +1047,28 @@ private:
     // Codec identity mapping for the seam: kernel AV_CODEC_ID_* -> the
     // contract's kernel-owned enum. 0 = not a passthrough candidate.
     static std::uint32_t PassthroughCodecIdFor(const AVStream* stream) noexcept;
+    // Transport policy for the selected audio stream: passthrough is a valid
+    // plan only on an exclusive endpoint, never as an auto-switch from shared.
+    bool ShouldPreferPassthroughForCurrentTrack() noexcept;
+    // Current track + current policy. Used by open, stream switch, and the
+    // exclusive-mode/enable-passthrough transitions.
+    void ArmPassthroughForCurrentTrack() noexcept;
+    // True while the lane owns the track (armed for the first frame or engaged).
+    bool PassthroughOwnsTrack() const noexcept { return ptLane_.Armed() || ptLane_.Engaged(); }
+    // Controls that need decoded PCM are refused only while the bitstream route
+    // is still the active preference. Once the host has set mode OFF, the queued
+    // fallback runs first and a later control command is legal again.
+    bool PassthroughBlocksPcmControls() const noexcept {
+        return PassthroughOwnsTrack() && ptLane_.Mode() != FFF3FP_PT_MODE_OFF;
+    }
+    // Opens the licensed v2/v1 PCM route after the real endpoint exists. The
+    // module stream is deliberately not opened before the renderer's negotiated
+    // rate/channels are known.
+    void OpenPendingLicensedSpatialAudioDecoder() noexcept;
     // Binds the just-selected track for passthrough (guards live inside the
-    // lane: table installed, mode != OFF, codec accepted). Engagement itself
-    // happens on the first complete frame, when describe() can see it.
+    // lane: exclusive transport, table installed, mode != OFF, codec accepted).
+    // Engagement itself happens on the first complete frame, when describe() can
+    // see it.
     void ArmPassthroughForTrack(const AVStream* stream) noexcept;
     // Worker: true when the packet was consumed by the seam (armed or engaged).
     // Normalizes the packet into complete frames with av_parser_parse2, runs

@@ -175,6 +175,10 @@ struct SpatialFrame {
     // Decoder EOF output contains only postprocessor tail and no element taps.
     // Strict Programme consumers may explicitly ignore this empty source frame.
     bool decoderPostProcessTail = false;
+    // Producer-owned scene route. Unknown keeps the legacy native/pre-spatialized
+    // inference; a v2 licensed module sets ModuleInput so the host scene and
+    // diagnostics expose the real element owner.
+    Route route = Route::Unknown;
 };
 
 struct SpeakerInfo {
