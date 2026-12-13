@@ -118,6 +118,8 @@ $Suites = @(
     @{ Name = "MonitorSessionTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\Audio\MonitorSession.cpp"); Args = @() },
     # Dynamically load this build even when an earlier player is on PATH.
     @{ Name = "MonitorSessionApiTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @((Join-Path $ReleaseDir "FFF.Native.dll")) },
+    @{ Name = "SoundscapeSessionAcceptanceTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @((Join-Path $ReleaseDir "FFF.Native.dll")) },
+    @{ Name = "SoundscapeIamfAcceptanceTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @((Join-Path $ReleaseDir "FFF.Native.dll")) },
     @{ Name = "ProgrammeAcceptanceTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "MonitorScanTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; Libiamf = $true; Defines = @("FFFNATIVE_EXPORTS"); FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib", "swresample-7.lib", "avfilter-12.lib"); SysLibs = @(); Extra = @("3FP\Audio\MonitorScan.cpp", "3FP\Audio\IamfAudioDecoder.cpp", "3FP\Audio\FdkAacStub.cpp", "3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
     @{ Name = "MonitorProgrammeHistoryTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
@@ -429,16 +431,15 @@ exit /b %ERRORLEVEL%
     Set-Content -Path $bat -Value $batch -Encoding ASCII
 
     $buildLog = Join-Path $BuildDir "$stem.build.log"
-    $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$bat`"" -WorkingDirectory $BuildDir `
-        -RedirectStandardOutput $buildLog -RedirectStandardError "$buildLog.err" -PassThru -NoNewWindow -Wait
-    $proc.Refresh()
-    $buildExitCode = $proc.ExitCode
-    if ($null -eq $buildExitCode) {
-        # PowerShell 5.1 can drop ExitCode on a redirected, fast-exiting shell.
-        # The batch has finished by now; a missing code must not masquerade as
-        # a compiler failure after cl has already produced the executable.
-        $buildExitCode = if (Test-Path $exe) { 0 } else { 1 }
+    # 同步调用：Start-Process -Wait 在重定向输出时偶发等待已退出子进程不返回。
+    Push-Location $BuildDir
+    try {
+        & cmd.exe /c "`"$bat`"" *> $buildLog
+        $buildExitCode = $LASTEXITCODE
+    } finally {
+        Pop-Location
     }
+    if ($null -eq $buildExitCode) { $buildExitCode = if (Test-Path $exe) { 0 } else { 1 } }
     if ($buildExitCode -ne 0) {
         $detail = ""
         if (Test-Path $buildLog) { $detail = (Get-Content $buildLog -Raw -ErrorAction SilentlyContinue) }

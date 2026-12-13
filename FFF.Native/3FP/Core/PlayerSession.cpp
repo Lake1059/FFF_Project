@@ -4410,6 +4410,14 @@ FFFResult PlayerSession::SetSpatialIamfPresentation(const std::uint32_t presenta
         }
     }
     if (iamfDecoder_ == nullptr) return FFFResult::Success;
+    // Before the descriptor pass populates the list there is no valid id to
+    // apply. 0 is not a "default" in IAMF: it is just an id. Keep the desired
+    // value staged for RefreshSpatialIamfPresentations instead of teaching
+    // libiamf a bogus pending selection that later rejects the whole track.
+    {
+        std::lock_guard lock(spatialIamfPresentationMutex_);
+        if (spatialIamfPresentations_.empty()) return FFFResult::Success;
+    }
     const auto queued = Enqueue([this, presentationId] {
         if (iamfDecoder_ != nullptr) {
             if (!iamfDecoder_->SetPresentation(presentationId)) return;
@@ -5231,10 +5239,17 @@ FFFResult PlayerSession::SetPlaybackRate(const double rate) noexcept {
     }
     Enqueue([this, rate] {
         if (rate == playbackRate_.load()) return;
-        const auto position = state_.load() == FFF3FPState::Playing ? ClockPosition() : snapshot_.position100ns;
+        const auto state = state_.load();
+        const auto position = state == FFF3FPState::Playing ? ClockPosition() : snapshot_.position100ns;
         const auto previous = playbackRate_.load();
         playbackRate_ = rate;
-        if (format_ && !staticImage_ && !snapshot_.waitingForInput &&
+        // A paused audio-only pipeline has no video frame to re-present and no
+        // queued audio to re-time; seeking here only re-enters the demuxer after
+        // the paused seek's input pump has already raced the short WAV to EOF,
+        // which surfaced a spurious "reader was rolled back" error. The new rate
+        // takes effect when playback resumes.
+        const bool pausedAudioOnly = state != FFF3FPState::Playing && videoStream_ < 0;
+        if (format_ && !staticImage_ && !pausedAudioOnly && !snapshot_.waitingForInput &&
             DoSeek(position) != FFFResult::Success) playbackRate_ = previous;
         if (format_) RebuildMediaInfo();
         PublishSnapshot();
@@ -14982,7 +14997,14 @@ bool PlayerSession::ShouldPreviewSeekFrame(const AVFrame* frame,
 void PlayerSession::DecodeUntilSeekTarget(const bool timeSliced) noexcept {
     if (format_ == nullptr || videoDecoder_ == nullptr) {
         // Audio-only seeks have no video chain to rebuild; the input pump is the
-        // only reader and can resume immediately.
+        // only reader and can resume immediately. The demuxer seek has already
+        // installed the new timeline, so there is no video target left to reach;
+        // leaving these set made RunSeekPump report a spurious "did not reach
+        // its target before EOF" error after every paused audio seek.
+        seekTarget100ns_ = -1;
+        seekTargetFrame_ = -1;
+        keyframeSeekPending_ = false;
+        seekTargetUnresolved_ = false;
         (void)StartInputPump();
         return;
     }

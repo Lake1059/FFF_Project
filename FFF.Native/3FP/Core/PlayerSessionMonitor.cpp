@@ -82,6 +82,13 @@ FFFResult PlayerSession::SetMonitorAcousticsConfig(
     if (!MonitorAcousticsControl::Validate(*config, error)) return FFFResult::InvalidArgument;
     const auto generation = audioRuntimeState_.monitor.Generation();
     if (config->generation != generation) return FFFResult::InvalidState;
+    // Endpoint replacement publishes the new monitor generation before the
+    // queued SyncMonitorControls pass can roll the acoustics controller over.
+    // A host that reacts to the published generation must still be able to
+    // queue its first SOFA request without depending on that queue timing.
+    MonitorAcousticsControl::Snapshot acoustics{};
+    monitorAcoustics_.ReadSnapshot(acoustics);
+    if (acoustics.generation != generation) monitorAcoustics_.Reset(generation);
     if (!monitorAcoustics_.Requested(*config, error)) return FFFResult::InvalidState;
     {
         std::lock_guard lock(monitorControlMutex_);

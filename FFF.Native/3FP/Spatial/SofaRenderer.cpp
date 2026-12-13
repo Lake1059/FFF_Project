@@ -53,6 +53,14 @@ struct SofaRenderer::State {
     AVFrame *input = nullptr, *output = nullptr;
     std::int64_t position = 0;
     std::uint32_t rate = 0;
+    // SOFA datasets are authored at one rate (44.1 kHz for the common MIT KEMAR
+    // set). The graph may therefore run sofalizer at its native rate and let
+    // FFmpeg resample on both sides of the node. Resampling makes the sink
+    // produce a variable number of frames per input block, so the renderer
+    // keeps a short stereo FIFO and still hands the caller exactly N frames.
+    std::vector<float> fifo;
+    std::uint32_t fifoFrames = 0;
+    std::uint32_t fifoOffset = 0;
     std::atomic<bool> failed{false};
 
     ~State() {
@@ -72,7 +80,8 @@ struct SofaRenderer::State {
         graph = avfilter_graph_alloc();
         Require(graph != nullptr, "Cannot allocate SOFA filter graph");
         graph->nb_threads = 1;
-        avfilter_graph_set_auto_convert(graph, static_cast<unsigned>(AVFILTER_AUTO_CONVERT_NONE));
+        avfilter_graph_set_auto_convert(graph,
+            static_cast<unsigned>(AVFILTER_AUTO_CONVERT_ALL));
         const auto frequency = std::to_string(rate);
         char layout[128]{};
         Check(av_channel_layout_describe(&kBus, layout, sizeof(layout)), "Describe 7.1.4");
@@ -88,13 +97,15 @@ struct SofaRenderer::State {
         Check(avfilter_link(source, 0, sofa, 0), "Link 7.1.4 input");
         Check(avfilter_link(sofa, 0, format, 0), "Link stereo output");
         Check(avfilter_link(format, 0, sink, 0), "Link output sink");
+        // FFmpeg inserts the two resamplers around sofalizer; source and sink
+        // remain exactly engine-rate packed 7.1.4 / stereo float.
         Check(avfilter_graph_config(graph, nullptr), "SOFA native sample rate / layout negotiation");
-        const auto* in = sofa->inputs[0];
-        const auto* out = sofa->outputs[0];
-        Require(graph->nb_filters == 4 && in->format == AV_SAMPLE_FMT_FLT && out->format == AV_SAMPLE_FMT_FLT &&
+        const auto* in = source->outputs[0];
+        const auto* out = sink->inputs[0];
+        Require(in->format == AV_SAMPLE_FMT_FLT && out->format == AV_SAMPLE_FMT_FLT &&
             in->sample_rate == static_cast<int>(rate) && out->sample_rate == static_cast<int>(rate) &&
             av_channel_layout_compare(&in->ch_layout, &kBus) == 0 && av_channel_layout_compare(&out->ch_layout, &kStereo) == 0,
-            "SOFA requires native packed float 7.1.4 -> stereo at engine sample rate");
+            "SOFA requires engine-rate packed float 7.1.4 -> stereo");
         input = av_frame_alloc();
         output = av_frame_alloc();
         Require(input && output, "Cannot allocate SOFA frames");
@@ -120,24 +131,57 @@ struct SofaRenderer::State {
         }
         if (av_buffersrc_add_frame_flags(source, input, AV_BUFFERSRC_FLAG_KEEP_REF) < 0)
             return "SOFA rejected input block";
-        if (av_buffersink_get_frame(sink, output) < 0) return "SOFA needs buffering or failed to render";
-        // Do not update any destination sample until every output invariant holds.
-        if (output->nb_samples != input->nb_samples || output->pts != position ||
-            output->sample_rate != input->sample_rate || output->format != AV_SAMPLE_FMT_FLT ||
-            av_channel_layout_compare(&output->ch_layout, &kStereo) != 0 || !output->data[0])
-            return "SOFA changed frame count, timestamp, sample rate or stereo layout";
-        const auto* data = reinterpret_cast<const float*>(output->data[0]);
-        for (std::uint32_t i = 0; i < frames * 2; ++i)
-            if (!std::isfinite(data[i])) return "Non-finite SOFA output";
+        // Resamplers around sofalizer may emit zero, one or several frames per
+        // submitted block. Drain what is ready and carry the remainder.
+        for (int guard = 0; guard < 8; ++guard) {
+            const int rc = av_buffersink_get_frame(sink, output);
+            if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
+            if (rc < 0) return "SOFA filter failed";
+            if (output->sample_rate != static_cast<int>(rate) ||
+                output->format != AV_SAMPLE_FMT_FLT ||
+                av_channel_layout_compare(&output->ch_layout, &kStereo) != 0 || !output->data[0]) {
+                av_frame_unref(output);
+                return "SOFA changed sample rate or stereo layout";
+            }
+            Append(reinterpret_cast<const float*>(output->data[0]),
+                static_cast<std::uint32_t>(output->nb_samples));
+            av_frame_unref(output);
+        }
+        const auto available = (std::min)(frames, fifoFrames);
         auto* left = stereo.Plane(0);
         auto* right = stereo.Plane(1);
-        for (std::uint32_t i = 0; i < frames; ++i) {
-            left[i] = data[2*i];
-            right[i] = data[2*i+1];
+        for (std::uint32_t i = 0; i < available; ++i) {
+            const auto index = (fifoOffset + i) * 2u;
+            left[i] = fifo[index];
+            right[i] = fifo[index + 1];
         }
-        av_frame_unref(output);
+        // Startup latency is silence, not a failed take: keep the caller's
+        // fixed block width and let the FIFO fill on the next blocks.
+        for (std::uint32_t i = available; i < frames; ++i) {
+            left[i] = 0.0f;
+            right[i] = 0.0f;
+        }
+        fifoOffset += available;
+        fifoFrames -= available;
+        if (fifoFrames == 0) {
+            fifo.clear();
+            fifoOffset = 0;
+        }
         position += frames;
         return nullptr;
+    }
+
+    void Append(const float* data, std::uint32_t frames) {
+        if (frames == 0) return;
+        if (fifoOffset != 0) {
+            fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(fifoOffset) * 2);
+            fifoOffset = 0;
+        }
+        const auto oldFrames = fifoFrames;
+        fifo.resize((static_cast<std::size_t>(oldFrames) + frames) * 2);
+        std::copy_n(data, static_cast<std::size_t>(frames) * 2,
+            fifo.begin() + static_cast<std::ptrdiff_t>(oldFrames) * 2);
+        fifoFrames += frames;
     }
 
     // Offline only: reject missing LFE, silent ears, aliased directions and

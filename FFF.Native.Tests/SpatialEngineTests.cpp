@@ -1317,6 +1317,54 @@ void TestObjectWidthScale() {
     Check(wideOutput.Plane(0)[0] > narrowFl, "object width scale widens FL");
 }
 
+void TestSixtyFourElements() {
+    SpatialEngine engine;
+    std::string error;
+    Check(engine.Configure(Config(LayoutId::Layout7_1_4, 12), error),
+        "configure 64-element bus");
+
+    constexpr std::uint32_t count = 64;
+    constexpr std::uint32_t frames = 256;
+    std::vector<std::vector<float>> data(count, std::vector<float>(frames, 0.015625f));
+    std::vector<const float*> planes(count);
+    for (std::uint32_t i = 0; i < count; ++i) planes[i] = data[i].data();
+
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = frames;
+    frame.elements.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        SpatialElement object;
+        object.id = i + 1;
+        object.type = ElementType::Object;
+        object.channels = 1;
+        object.frames = frames;
+        object.planar = &planes[i];
+        const auto azimuth = static_cast<float>(i) * 2.39996323f; // golden angle
+        const auto elevation = (i & 1u) ? 0.6f : -0.35f;
+        const auto horizontal = std::sqrt((std::max)(0.0f, 1.0f - elevation * elevation));
+        object.position = {horizontal * std::cos(azimuth), elevation,
+            horizontal * std::sin(azimuth)};
+        object.editablePosition = true;
+        frame.elements.push_back(object);
+    }
+
+    SpatialRenderBuffer output;
+    Check(engine.Process(frame, output, error), "process 64 simultaneous objects");
+    Check(output.Channels() == 12 && output.Frames() == frames, "64-element output shape");
+    float energy = 0.0f;
+    for (std::uint32_t channel = 0; channel < output.Channels(); ++channel)
+        for (std::uint32_t i = 0; i < output.Frames(); ++i) {
+            const auto sample = output.Plane(channel)[i];
+            Check(std::isfinite(sample), "64-element output stays finite");
+            energy += sample * sample;
+        }
+    Check(energy > 0.0f, "64-element bus carries energy");
+    Check(engine.Snapshot().elements.size() == count, "scene lists all 64 objects");
+    Check(engine.ElementMeters().size() == count, "element meters cover all 64 objects");
+    Check(engine.Process(frame, output, error), "64-element second block");
+}
+
 void TestMeter() {
     SpatialEngine engine;
     std::string error;
@@ -1398,6 +1446,7 @@ int main() {
     TestBedPolicyOverride();
     TestMonoMonitor();
     TestObjectWidthScale();
+    TestSixtyFourElements();
     TestMeter();
     TestClipCounter();
     TestInvalidConfig();

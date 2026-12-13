@@ -358,7 +358,9 @@ bool IamfAudioDecoder::ApplyPresentation(const std::uint32_t id) noexcept {
 bool IamfAudioDecoder::ApplyPendingPresentation(std::string& error) noexcept {
     if (!pendingPresentationValid_) return true;
     if (!ApplyPresentation(pendingPresentationId_)) {
-        error = "libiamf rejected the requested mix presentation.";
+        error = "libiamf rejected the requested mix presentation " +
+            std::to_string(pendingPresentationId_) + " (" +
+            std::to_string(presentations_.size()) + " advertised).";
         return false;
     }
     pendingPresentationValid_ = false;
