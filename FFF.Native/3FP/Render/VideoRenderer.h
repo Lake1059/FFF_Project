@@ -898,7 +898,10 @@ private:
     // the queue can run ahead until this object is waited on.
     HANDLE swapChainWaitable_ = nullptr;
     std::unique_ptr<D3D12VideoRenderer> d3d12_;
-    std::atomic<std::uint32_t> requestedBackend_{0};
+    // D3D12 is the default pipeline (decode D3D12VA + direct-sampled render).
+    // Device/swap-chain failures auto-fallback to the D3D11 backend via
+    // d3d12Rejected_; hosts can still pin either backend explicitly.
+    std::atomic<std::uint32_t> requestedBackend_{1};
     std::atomic<std::uint32_t> activeBackend_{0};
     std::atomic<bool> d3d12Rejected_{false};
     // Written on fallback paths; read by the lock-free diagnostics getter.

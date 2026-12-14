@@ -60,7 +60,7 @@ Public Class 设置
     ' 也是 libplacebo / mpv 的 PL_COLOR_SDR_WHITE 取值。不是面板峰值。
     Public Property HDR映射SDR参考亮度 As Integer = 203
 
-    Public Property 视频渲染引擎 As 播放器渲染引擎 = 播放器渲染引擎.Direct3D11
+    Public Property 视频渲染引擎 As 播放器渲染引擎 = 播放器渲染引擎.Direct3D12
     Public Property LakeUI渲染引擎 As LakeUI.RenderBackend = LakeUI.RenderBackend.Direct3D11
 
     Public Property 音量百分比 As Integer = 100
@@ -303,7 +303,7 @@ Public Class 设置
         HDR峰值亮度选项 = Math.Clamp(HDR峰值亮度选项, 0, 9)
         If HDR峰值亮度 < 0 OrElse HDR峰值亮度 > 10000 Then HDR峰值亮度 = 0
         HDR映射SDR参考亮度 = Math.Clamp(HDR映射SDR参考亮度, 1, 500)
-        If Not [Enum].IsDefined(视频渲染引擎) Then 视频渲染引擎 = 播放器渲染引擎.Direct3D11
+        If Not [Enum].IsDefined(视频渲染引擎) Then 视频渲染引擎 = 播放器渲染引擎.Direct3D12
         If Not [Enum].IsDefined(LakeUI渲染引擎) Then LakeUI渲染引擎 = LakeUI.RenderBackend.Direct3D11
         音量百分比 = Math.Clamp(音量百分比, 0, 100)
         If Not Single.IsFinite(视角360视场角) Then 视角360视场角 = 90.0F
