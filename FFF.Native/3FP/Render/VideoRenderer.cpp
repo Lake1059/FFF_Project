@@ -788,7 +788,7 @@ Texture2D<float4> CurveLut : register(t3);
 // Kind-3 colour transform: 33^3 texels, each a float3, axes spanning the coded
 // [0,1] domain. Sampled through LinearSampler (clamped), so out-of-range coded
 // values clamp at the table edges instead of wrapping around.
-Texture3D<float3> TransformLut : register(t4);
+Texture3D<float4> TransformLut : register(t4);
 #ifdef FFF_D3D12_SOURCE_ARRAY
 // Native D3D12VA surfaces are texture arrays: the selected DPB slice is part of
 // the resource, not a separate 2D texture. The D3D12-only permutation samples
@@ -1202,7 +1202,7 @@ float3 ReadSource(float2 uv) {
         // for RGB sources its input axes are the coded R/G/B themselves.
         float3 rgb=SampleVideo(Source,uv).rgb;
         if(TransformEnabled!=0&&TransformDomain==0)
-            return TransformLut.SampleLevel(LinearSampler,rgb,0);
+            return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
     float2 chromaUv=uv+ChromaOffset;
@@ -1224,7 +1224,7 @@ float3 ReadSource(float2 uv) {
     // producer bakes against the coded domain and applies whatever levels its
     // own source needs. The table's output is coded RGB.
     if(TransformEnabled!=0&&TransformDomain==0)
-        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0);
+        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
     return DecodeYuv(y,chroma);
@@ -1233,7 +1233,7 @@ float3 ReadSourceLinear(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         float3 rgb=SourceSampleLevel(Source,LinearSampler,uv).rgb;
         if(TransformEnabled!=0&&TransformDomain==0)
-            return TransformLut.SampleLevel(LinearSampler,rgb,0);
+            return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
     float2 chromaUv=uv+ChromaOffset;
@@ -1247,7 +1247,7 @@ float3 ReadSourceLinear(float2 uv) {
         y=composed.x; chroma=composed.yz;
     }
     if(TransformEnabled!=0&&TransformDomain==0)
-        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0);
+        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
     return DecodeYuv(y,chroma);
@@ -1268,7 +1268,7 @@ float3 ReadSourcePanorama(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         float3 rgb=SamplePanorama(Source,uv).rgb;
         if(TransformEnabled!=0&&TransformDomain==0)
-            return TransformLut.SampleLevel(LinearSampler,rgb,0);
+            return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
     float2 chromaUv=uv+ChromaOffset;
@@ -1282,7 +1282,7 @@ float3 ReadSourcePanorama(float2 uv) {
         y=composed.x; chroma=composed.yz;
     }
     if(TransformEnabled!=0&&TransformDomain==0)
-        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0);
+        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
     return DecodeYuv(y,chroma);
@@ -1326,7 +1326,7 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
     // Kind-3 domain 1: the table runs on the coded RGB the kernel's own
     // conversion just produced -- input and output both coded RGB.
     if(TransformEnabled!=0&&TransformDomain==1)
-        rgb=TransformLut.SampleLevel(LinearSampler,rgb,0);
+        rgb=TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
     if(ColorMode==1)return float4(rgb,1);
     if(ColorMode==0 && Transfer!=1 && Transfer!=2){
         // Preserve the established ordinary Rec.709 passthrough. Every explicit
@@ -5501,15 +5501,17 @@ FFFResult PlayerVideoRenderer::EnsurePipeline(const std::uint32_t sourceWidth,
                 dynamicCurveBuilt_ = true;
             }
         }
-        // Kind-3 colour transform: one 33^3 R32G32B32_FLOAT table, uploaded per
-        // installed table and sampled trilinearly. Optional for the same reason
-        // as the ST 2094 resources -- without it transformLutBuilt_ stays false
-        // and the kind-3 rows of b2 stay zero, i.e. the original path.
+        // Kind-3 colour transform: one 33^3 RGBA32_FLOAT table, uploaded per
+        // installed table and sampled trilinearly. The payload's RGB is padded
+        // with alpha=1 on upload: R32G32B32_FLOAT is not a samplable format on
+        // this hardware (CheckFormatSupport lists no SHADER_SAMPLE bit).
+        // Equivalent optionality to the ST 2094 resources -- without it
+        // transformLutBuilt_ stays false and the kind-3 rows of b2 stay zero.
         {
             D3D11_TEXTURE3D_DESC lut{};
             lut.Width = lut.Height = lut.Depth = kColorTransformLutResolution;
             lut.MipLevels = 1;
-            lut.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+            lut.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
             // D3D11_TEXTURE3D_DESC has no SampleDesc member: a 3-D texture
             // cannot be multisampled, so there is nothing to declare here.
             lut.Usage = D3D11_USAGE_DEFAULT;
@@ -8618,16 +8620,34 @@ bool PlayerVideoRenderer::BuildColorTransformSettings(const HdrFrameState& hdrSt
         if (nativeLut) {
             *nativeLut = payload;
         } else {
+            // R32G32B32_FLOAT cannot be sampled on this hardware (CheckFormatSupport
+            // returns no SHADER_SAMPLE bit), so the GPU table is RGBA32_FLOAT. Pad
+            // alpha to 1 here, once per installed table.
             constexpr std::uint32_t texels = kColorTransformLutResolution;
-            constexpr std::uint32_t rowPitch = texels * 3 * static_cast<std::uint32_t>(sizeof(float));
+            transformLutRgba_.resize(static_cast<std::size_t>(texels) * texels * texels * 4u);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(texels) * texels * texels; ++i) {
+                transformLutRgba_[i * 4 + 0] = payload->curveLut[i * 3 + 0];
+                transformLutRgba_[i * 4 + 1] = payload->curveLut[i * 3 + 1];
+                transformLutRgba_[i * 4 + 2] = payload->curveLut[i * 3 + 2];
+                transformLutRgba_[i * 4 + 3] = 1.0f;
+            }
+            constexpr std::uint32_t rowPitch = texels * 4 * static_cast<std::uint32_t>(sizeof(float));
             constexpr std::uint32_t depthPitch = rowPitch * texels;
-            context_->UpdateSubresource(transformLutTexture_, 0, nullptr, payload->curveLut, rowPitch, depthPitch);
+            context_->UpdateSubresource(transformLutTexture_, 0, nullptr, transformLutRgba_.data(),
+                rowPitch, depthPitch);
             uploadedTransform_ = payload;
         }
     }
     settings.transformEnabled = 1;
     settings.transformDomain = payload->lutDomain;
     settings.transformLutBound = 1;
+    // Domain-0 tables end in coded BT.709 relative to the classic 100-nit SDR
+    // bake target (the producer's default; the P5 tail is an SDR conversion,
+    // not a display-peak HDR render). The shader has to multiply the decoded
+    // value by that same target; with the field left at zero every domain-0
+    // pixel became 0 nits -- the P5 black screen.
+    if (payload->lutDomain == 0u)
+        settings.targetPeak = 100.0f;
     // All-zero matrix means identity (header contract). Normalised here so the
     // shader can apply the matrix unconditionally.
     bool any = false;
@@ -8922,7 +8942,8 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
             kDynamicCurveLutWidth, kHdrMaxProcessingWindows, 1, DXGI_FORMAT_R32_FLOAT};
         if (dynamicSettings.transformEnabled && nativeLut) {
             constexpr auto n = kColorTransformLutResolution;
-            planes[4] = {nativeLut->curveLut, n * 3 * sizeof(float), n, n, n, DXGI_FORMAT_R32G32B32_FLOAT};
+            planes[4] = {transformLutRgba_.data(), n * 4 * sizeof(float), n, n, n,
+                DXGI_FORMAT_R32G32B32A32_FLOAT};
         }
         if (planes[3].data || planes[4].data) {
             const auto hr = d3d12_->UpdateColorResources(planes);

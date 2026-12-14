@@ -967,6 +967,9 @@ private:
     // instead of 421 KB per frame; cleared on device teardown so a recreated
     // texture always receives a fresh upload.
     std::shared_ptr<const FFF3FPColorTransformPayload> uploadedTransform_;
+    // R32G32B32_FLOAT is not samplable on this hardware; the GPU table is
+    // RGBA32_FLOAT with alpha 1 and this is its expanded upload image.
+    std::vector<float> transformLutRgba_;
     // Mirrors DynamicShaderSettings::transformEnabled of the last refresh, so the
     // SDR layout specialisation (which fixes InputLayout/ColorMode/Transfer/Gamut
     // at compile time) can be skipped while a transform is in force.
