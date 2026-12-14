@@ -176,6 +176,8 @@ public:
     /// HRTF). Session-level preference: it survives Close/Open and is applied
     /// to the next audio endpoint before the first spatial frame.
     FFFResult GetMonitorSnapshot(FFF3FPMonitorSnapshot* out) noexcept;
+    int HrtfPreviewControl(std::uint32_t generation, std::uint32_t rate,
+        const float* stereo, std::uint32_t frames, std::uint32_t command) noexcept;
     FFFResult GetMonitorSnapshotSince(std::uint64_t* cursor, std::uint32_t* segment,
         FFF3FPMonitorSnapshot* out, std::uint32_t* flags) noexcept;
     FFFResult GetMonitorProgrammeSnapshot(FFF3FPMonitorProgrammeSnapshot* out) noexcept;

@@ -129,6 +129,7 @@ Friend NotInheritable Class 声航设备处理
                                   End Sub)
         Dim 声学操作 = 新行()
         应用声学 = 按钮(声学操作, "应用声学设置", 126, AddressOf 提交声学)
+        按钮(声学操作, "个人声学档案与盲测", 176, AddressOf 打开听者库)
         声学状态 = 标签(内容, "尚未读取声学状态。")
         标签(内容, "姿态正方向：Yaw 向右转头，Pitch 抬头，Roll 右耳向下（均为 ±180°）。<br>SOFA 未准备、资产失败或布局不支持时使用参数化回退；已双耳输入不重复处理。姿态只作用于监听，节目参考不旋转。")
         反馈 = 标签(内容, "等待当前播放会话。")
@@ -511,6 +512,26 @@ Friend NotInheritable Class 声航设备处理
         Using dialog As New OpenFileDialog With {.Title = "选择已设计的校正 FIR WAV", .Filter = "WAV FIR|*.wav|全部文件|*.*", .CheckFileExists = True}
             If dialog.ShowDialog(Me) = DialogResult.OK Then FIR路径.Text = dialog.FileName
         End Using
+    End Sub
+
+    Private Sub 打开听者库()
+        Try
+            Dim signature = 当前签名, generation = 当前代
+            Using dialog As New HrtfProfiles(取句柄)
+                If dialog.ShowDialog(Me) <> DialogResult.OK OrElse IsDisposed Then Return
+                If signature <> 当前签名 OrElse generation <> 当前代 Then
+                    报告("监听端点已变化，请重新选择模型。")
+                    Return
+                End If
+                Dim model = dialog.SelectedModel
+                SOFA路径.Text = model.FilePath
+                SOFA开关.Checked = model.Id <> HrtfLibrary.BasicId
+                声学已改 = True
+                报告("已写入声学草稿，点击「应用声学设置」后生效。")
+            End Using
+        Catch ex As Exception
+            MessageBox.Show(Me, ex.Message, "无法打开个人声学档案", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End Try
     End Sub
 
     Private Sub 选择SOFA()

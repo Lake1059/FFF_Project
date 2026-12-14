@@ -255,6 +255,38 @@ float EarEnergy(const SpatialRenderBuffer& output, const std::uint32_t ear) {
     return energy;
 }
 
+void TestParametricDirectionCues() {
+    // Compare the near ear (zero delay, identical shadow filter) and
+    // normalize by steady DC to remove lateral panning gain.
+    const auto onset = [](const int slot, const float earHeight, const unsigned ear = 0) {
+        SpatialEngine engine;
+        auto config = Config(LayoutId::Stereo, 2);
+        config.headphone = true;
+        config.hrtfEarHeight = earHeight;
+        std::vector<float> levels(12, 0.0f);
+        levels[slot] = 0.25f;
+        BedFixture bed(LayoutId::Layout7_1_4, levels, 256);
+        SpatialRenderBuffer output;
+        std::string error;
+        if (!engine.Configure(config, error) || !engine.Process(bed.frame, output, error) ||
+            !(output.Plane(ear)[255] > 0.0f)) {
+            Check(false, "render directional step");
+            return 0.0f;
+        }
+        return output.Plane(ear)[0] / output.Plane(ear)[255];
+    };
+    const auto flat = onset(0, 0);
+    const auto top = onset(8, 0);
+    Check(top > flat + 0.1f, "default height adds a spectral cue beyond panning");
+    Check(onset(8, -1) < top && onset(8, 1) > top, "ear height tunes the top cue");
+    Check(Near(onset(0, 1), flat), "ear height leaves horizontal sources unchanged");
+    const auto rear = onset(10, 0);
+    Check(rear < top - 0.05f && rear > flat, "TBL is softer than TFL but retains elevation");
+    Check(Near(onset(9, 0, 1), top) && Near(onset(11, 0, 1), rear),
+        "TFR and TBR mirror left-side spectral cues");
+    Check(onset(4, 0) < flat - 0.05f, "rear attenuation also applies at ear level");
+}
+
 void TestListenerRotation() {
     SpatialEngine engine;
     std::string error;
@@ -1521,6 +1553,7 @@ int main() {
     TestPreSpatializedBed();
     TestHoaDecode();
     TestBinauralHeadphone();
+    TestParametricDirectionCues();
     TestListenerRotation();
     TestHeadphoneRotationAndPreBinaural();
     TestSofaUnavailableAndRollback();

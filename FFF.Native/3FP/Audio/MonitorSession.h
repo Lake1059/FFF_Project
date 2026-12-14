@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 // Owned by PlayerSession, not by a particular window or WASAPI client. Only
@@ -37,7 +38,10 @@ public:
     U Target() const noexcept { return target_.load(); }
     U Segment() const noexcept { return segment_.load(); }
     bool Test(U speaker, U mode, float levelDb, float trimDb, float delayMs) noexcept;
-    void StopTest() noexcept { deadline_.store(0); }
+    // Copies exactly one second of interleaved L/R on the control thread.
+    bool PreviewHrtf(U generation, U rate, const float* stereo, U frames) noexcept;
+    U PreviewStatus() const noexcept; // 0 idle/canceled, 1 active, 2 fully submitted
+    void StopTest() noexcept { deadline_.store(0); preview_.store(0); }
     void Prepare(void* pcm, U frames, U bits, bool floating, float volume) noexcept;
     // The renderer fixes this value before processing a complete device packet.
     // A newer UI request cannot make audition disagree with its graph/clock.
@@ -68,6 +72,7 @@ private:
         bool packetScoped, bool packetBypassed) noexcept;
     template<class T> void Process(T* pcm, U frames, float volume) noexcept;
     bool CanTest() const noexcept;
+    bool CanPreview() const noexcept;
     void ClearLocked() noexcept;
     mutable std::mutex control_;
     Word confirmed_{};
@@ -83,6 +88,14 @@ private:
     Word sequence_{}, applied_{}, clips_{}, testChannel_{}, testMode_{}, testDelay_{};
     std::atomic<float> testGain_{};
     std::atomic<std::int64_t> deadline_{}, lastBlock_{};
+    // Control owns the copy. A canceled packet may still be reading it, so
+    // the writer checks the reader flag after reserving a fresh serial.
+    static constexpr U Playing=1, Submitted=2, Copying=3;
+    std::unique_ptr<float[]> previewPcm_;
+    std::uint64_t previewSerial_{};
+    mutable std::atomic<std::uint64_t> preview_{};
+    std::atomic<std::int64_t> previewDeadline_{};
+    Word previewReading_{}, audible_{};
     std::array<std::atomic<float>, Max> peak_{}, rms_{}, hold_{};
     std::array<PeakCommit, PeakHistoryCapacity> peakHistory_{};
     // One is the nonzero empty baseline; real commits start at two. These
@@ -93,6 +106,9 @@ private:
     U producerPeakSegment_{};
     std::array<float, Max> producerPeakHold_{};
     Settings current_{};
+    std::uint64_t blockPreview_{};
+    U previewOffset_{};
+    bool blockAudible_{};
     Meters block_{};
     U random_{0x4ad1b53u}, elapsed_{}, blockSegment_{}, blockRequest_{}, blockBypassed_{};
     std::int64_t lastTest_{};

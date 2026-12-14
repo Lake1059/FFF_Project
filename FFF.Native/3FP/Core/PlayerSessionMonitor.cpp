@@ -22,6 +22,26 @@ std::wstring SofaPath(const std::uint16_t* path) {
 }
 }
 
+int PlayerSession::HrtfPreviewControl(U generation, U rate, const float* stereo,
+    U frames, U command) noexcept {
+    auto& monitor = audioRuntimeState_.monitor;
+    if (!generation || monitor.Generation() != generation) return -1;
+    if (command == 0) {
+        monitor.StopTest();
+        return 0;
+    }
+    if (command == 2) return static_cast<int>(monitor.PreviewStatus());
+    if (command != 1 || !stereo || frames != rate ||
+        (rate != 44100 && rate != 48000 && rate != 96000)) return -1;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        if (publishedSnapshot_.state != FFF3FPState::Playing ||
+            publishedSnapshot_.selectedAudioStream < 0) return -1;
+    }
+    // The device checks live volume, route, target and CUT again per packet.
+    return monitor.PreviewHrtf(generation, rate, stereo, frames) ? 1 : -1;
+}
+
 FFFResult PlayerSession::SetMonitorProcessingConfig(
     const FFF3FPMonitorProcessingConfig* config) noexcept {
     if (!MonitorAbi(config, FFF3FP_MONITOR_PROCESSING_VERSION) || !config->requestId)

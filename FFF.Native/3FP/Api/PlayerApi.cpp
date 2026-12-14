@@ -5,6 +5,8 @@
 #include "3FP/Api/FFF.Player.AudioTap.h"
 #include "3FP/Api/FFF.Player.CpuPlacement.h"
 #include "3FP/Api/FFF.Player.DecodeAdapter.h"
+#include "3FP/Api/FFF.Player.Hrtf.h"
+#include "3FP/Spatial/HrtfPreview.h"
 #include "3FP/Core/PlacementPolicy.h"
 #include "3FP/Core/PlayerSession.h"
 #include "3FP/Render/VideoRenderer.h"
@@ -45,6 +47,17 @@ constexpr std::uint32_t PlayerApiVersion = 20;
 
 std::uint32_t FFF3FP_GetApiVersion() noexcept {
     return PlayerApiVersion;
+}
+
+int FFF3FP_RenderHrtfPreview(const wchar_t* path, std::uint32_t rate, float* interleaved,
+    std::uint32_t capacityFloats, wchar_t* reason, std::uint32_t reasonChars) noexcept {
+    return FFFPlayer::Spatial::RenderHrtfPreview(path, rate, interleaved, capacityFloats, reason, reasonChars);
+}
+
+int FFF3FP_HrtfPreviewControl(FFF3FPHandle player, std::uint32_t generation, std::uint32_t rate,
+    const float* stereo, std::uint32_t frames, std::uint32_t command) noexcept {
+    return player ? static_cast<PlayerSession*>(player)->HrtfPreviewControl(
+        generation, rate, stereo, frames, command) : -1;
 }
 
 // The four exports below are deprecated ABI: the private color-extension module

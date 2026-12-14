@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <new>
 #include <type_traits>
 
 namespace {
@@ -67,7 +68,9 @@ bool MonitorSession::Apply(const FFF3FPMonitorCommand& c) noexcept {
         ((c.action == 6 || c.action == 7) && c.value > 1)) return false;
     ++revision_;
     switch (c.action) {
-    case 1: mode_=c.mode; solo_=c.soloMask; mute_=c.muteMask; dim_=c.dimDb; break;
+    case 1: mode_=c.mode; solo_=c.soloMask; mute_=c.muteMask; dim_=c.dimDb;
+        if (c.mode || c.soloMask || c.muteMask) preview_=0;
+        break;
     case 2: Discontinuity(); break;
     case 4: StopTest(); target_ = c.value == 3 ? 1 : c.value; confirmed_ = c.value == 1; break;
     case 5: ClearLocked(); break;
@@ -80,6 +83,42 @@ bool MonitorSession::CanTest() const noexcept {
     const auto last = lastBlock_.load();
     return route_ == 1 && confirmed_ && !cut_ && !paused_ && !processingActive_ && !bypass_ && last && NowMs()-last < 250 &&
         mask_ && static_cast<U>(std::popcount(mask_.load())) == channels_;
+}
+bool MonitorSession::CanPreview() const noexcept {
+    const auto last=lastBlock_.load();
+    return route_==1 && target_==2 && channels_==2 && (!mask_ || mask_==3) &&
+        !mode_ && !solo_ && !mute_ && !cut_ && !paused_ && !processingActive_ && !bypass_ &&
+        audible_ && last && NowMs()-last<250;
+}
+MonitorSession::U MonitorSession::PreviewStatus() const noexcept {
+    auto token=preview_.load();
+    if ((token&3)==Playing && (!CanPreview() || NowMs()>=previewDeadline_)) {
+        if (preview_.compare_exchange_strong(token,0)) return 0;
+    }
+    return (token&3)==Copying ? 0u : static_cast<U>(token&3);
+}
+bool MonitorSession::PreviewHrtf(U generation, U rate, const float* stereo, U frames) noexcept {
+    std::lock_guard lock(control_);
+    if (!stereo || frames!=rate || (rate!=44100 && rate!=48000 && rate!=96000) ||
+        generation!=generation_ || rate!=rate_ || !CanPreview() || PreviewStatus()==Playing) return false;
+    const auto serial=(++previewSerial_)<<2;
+    auto reservation=serial|Copying;
+    preview_=reservation;
+    if (!previewReading_) {
+        std::unique_ptr<float[]> copy(new(std::nothrow) float[2*frames]);
+        if (copy) {
+            std::copy_n(stereo,2*frames,copy.get());
+            if (std::all_of(copy.get(),copy.get()+2*frames,[](float v) {
+                return std::isfinite(v) && std::fabs(v)<=.01f;
+            }) && CanPreview()) {
+                previewPcm_=std::move(copy);
+                previewDeadline_=NowMs()+1500;
+                return preview_.compare_exchange_strong(reservation,serial|Playing);
+            }
+        }
+    }
+    preview_.compare_exchange_strong(reservation,0);
+    return false;
 }
 bool MonitorSession::Test(U speaker, U mode, float levelDb, float trimDb, float delayMs) noexcept {
     std::lock_guard lock(control_);
@@ -242,7 +281,7 @@ void MonitorSession::PrepareBlock(void* pcm, U frames, U bits, bool floating, fl
     if (floating && bits==32) Process(static_cast<float*>(pcm),frames,volume);
     else if (!floating && bits==16) Process(static_cast<std::int16_t*>(pcm),frames,volume);
     else if (!floating && bits==32) Process(static_cast<std::int32_t*>(pcm),frames,volume);
-    else return;
+    else { preview_=0; return; }
     pending_=true;
 }
 template<class T> void MonitorSession::Process(T* pcm, U frames, float volume) noexcept {
@@ -262,16 +301,36 @@ template<class T> void MonitorSession::Process(T* pcm, U frames, float volume) n
     const U ramp=std::min(frames,std::max(1u,rate/200));
     const float step=(target-gain_)/ramp;
     const bool audition=!bypassed && (current_.mode || current_.solo || current_.mute);
+    blockAudible_=std::isfinite(volume) && volume>0 && !bypassed;
+    auto token=preview_.load();
+    if ((token&3)==Playing) {
+        if (!blockAudible_ || audition || testing || cut || !CanPreview() || NowMs()>=previewDeadline_) {
+            preview_.compare_exchange_strong(token,0);
+            token=0;
+        } else {
+            // Pin before validating the serial. A writer that missed this pin
+            // has already invalidated the serial, so we never touch its copy.
+            previewReading_=1;
+            if (token!=preview_.load()) { previewReading_=0; token=0; }
+        }
+    } else token=0;
+    if (token!=blockPreview_) previewOffset_=0;
+    blockPreview_=token;
+    const U previewFrames=token ? std::min(frames,rate-previewOffset_) : 0;
     const bool change=testing || audition || target!=1 || gain_!=1;
     block_={};
-    if (!change && !measure) return;
+    if (!change && !measure && !token) return;
     const U mask=mask_;
     const U lfe=(mask&8) ? static_cast<U>(std::popcount(mask & 7u)) : Max;
     for (U f=0; f<frames; ++f,pcm+=n) {
         if (f<ramp) gain_=cut || f+1==ramp ? target : gain_+step;
         float v[Max];
         for (U i=0;i<n;++i) v[i]=Decode(pcm[i]);
-        if (testing) {
+        if (f<previewFrames) {
+            const auto* lr=previewPcm_.get()+2*(previewOffset_+f);
+            const float level=std::min(volume,1.f);
+            v[0]=lr[0]*level; v[1]=lr[1]*level;
+        } else if (testing) {
             std::fill_n(v,n,0.f);
             if (elapsed_>=delay && port<n && elapsed_<rate*3u) {
                 random_ = random_*1664525u+1013904223u;
@@ -304,19 +363,25 @@ template<class T> void MonitorSession::Process(T* pcm, U frames, float volume) n
                 (current_.solo && !(current_.solo & (1u<<i)))) v[i]=0;
         }
         for (U i=0;i<n;++i) {
-            if (change) pcm[i]=Encode<T>(v[i]*gain_);
+            if (change || f<previewFrames) pcm[i]=Encode<T>(v[i]*gain_);
             if (!measure) continue;
             const float value=std::fabs(Decode(pcm[i]));
             block_.peak[i]=std::max(block_.peak[i],value); block_.rms[i]+=value*value;
             if (value>=1.f) ++block_.clips;
         }
     }
+    if (token) { previewOffset_+=previewFrames; previewReading_=0; }
     if (measure) for (U i=0;i<n;++i) block_.rms[i]=std::sqrt(block_.rms[i]/frames);
 }
 void MonitorSession::Commit(bool success) noexcept {
     if (!pending_) return;
     pending_=false;
-    if (!success || segment_!=blockSegment_) { StopTest(); return; }
+    if (!success || segment_!=blockSegment_) { audible_=0; StopTest(); return; }
+    audible_=blockAudible_;
+    if (blockPreview_ && previewOffset_==rate_) {
+        auto expected=blockPreview_;
+        preview_.compare_exchange_strong(expected,blockPreview_+Submitted-Playing);
+    }
     lastBlock_=NowMs(); applied_=blockRequest_;
     ++bypassAppliedRevision_;
     bypassApplied_=(static_cast<std::uint64_t>(blockBypassed_)<<32) | blockRequest_;

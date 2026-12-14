@@ -1628,7 +1628,12 @@ bool SpatialEngine::RenderBinaural(const SpatialRenderBuffer& bus,
         const auto gainRight = std::sqrt(std::clamp((1.0f + 0.7f * lateral) * 0.5f, 0.01f, 1.0f));
         const auto alphaLeft = 0.18f + 0.55f * (1.0f - std::max(0.0f, lateral));
         const auto alphaRight = 0.18f + 0.55f * (1.0f - std::max(0.0f, -lateral));
-        const auto elevationGain = 1.0f + 0.1f * earHeight * direction.y;
+        // Front/back mirrors share ITD, lateral gain and elevation. Roll off
+        // the rear hemisphere on the existing shelf, from 0 dB at the sides
+        // to -2 dB directly behind. Both directional cues leave DC unchanged.
+        const auto elevationDb = (3.0f + 1.5f * earHeight) * direction.y;
+        const auto rearDb = 2.0f * std::min(0.0f, direction.z);
+        const auto highGain = brightness * DbToLinear(elevationDb + rearDb);
 
         for (std::uint32_t frame = 0; frame < bus.Frames(); ++frame) {
             const auto input = source[frame];
@@ -1644,10 +1649,10 @@ bool SpatialEngine::RenderBinaural(const SpatialRenderBuffer& bus,
             right = state.shadowRight;
             state.lowLeft += 0.1f * (left - state.lowLeft);
             state.lowRight += 0.1f * (right - state.lowRight);
-            left = state.lowLeft + (left - state.lowLeft) * brightness;
-            right = state.lowRight + (right - state.lowRight) * brightness;
-            output.Plane(0)[frame] += left * gainLeft * elevationGain * scale;
-            output.Plane(1)[frame] += right * gainRight * elevationGain * scale;
+            left = state.lowLeft + (left - state.lowLeft) * highGain;
+            right = state.lowRight + (right - state.lowRight) * highGain;
+            output.Plane(0)[frame] += left * gainLeft * scale;
+            output.Plane(1)[frame] += right * gainRight * scale;
             state.write = (state.write + 1) % size;
         }
     }

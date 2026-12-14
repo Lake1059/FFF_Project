@@ -2,6 +2,9 @@ Friend Module Program
     <STAThread>
     Public Function Main(参数 As String()) As Integer
         For Each 项 In 参数
+            If String.Equals(项, "--hrtf", StringComparison.OrdinalIgnoreCase) Then
+                Return HrtfLibraryTests.运行() Or HrtfTrialsTests.Run() Or HrtfIntegrationTests.Run()
+            End If
             If String.Equals(项, "--bluray-drop-regression", StringComparison.OrdinalIgnoreCase) Then
                 Return 蓝光拖放回归.运行()
             End If

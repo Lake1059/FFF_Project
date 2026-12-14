@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <thread>
+#include <vector>
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr,"line %d: %s\n",__LINE__,#c); return 1; } } while(false)
 
 static_assert(sizeof(FFF3FPMonitorCommand)==40 && sizeof(FFF3FPMonitorSnapshot)==408);
@@ -470,7 +471,64 @@ static int IntervalConcurrentReaders() {
     return 0;
 }
 
+static int HrtfPreviewReceipts() {
+    constexpr unsigned rate=48000;
+    MonitorSession m;
+    m.Attach(2,rate,3,false,true,11); m.Pause(false);
+    const auto gen=m.Generation();
+    std::vector<float> source(2*rate,.005f), packet(2*rate,.25f);
+    source[1]=-.005f;
+    auto start=[&]{ return m.PreviewHrtf(gen,rate,source.data(),rate); };
+    FFF3FPMonitorCommand c{sizeof(c),1,gen,1,4,2};
+    CHECK(m.Apply(c) && !start());
+    m.Prepare(packet.data(),1,32,true,1); m.Commit(true);
+    CHECK(!m.Test(1,1,-60,0,0) && !m.PreviewStatus());
+    CHECK(!m.PreviewHrtf(gen+1,rate,source.data(),rate));
+    CHECK(!m.PreviewHrtf(gen,44100,source.data(),44100));
+    CHECK(!m.PreviewHrtf(gen,rate,source.data(),rate+1));
+    source[0]=std::numeric_limits<float>::quiet_NaN(); CHECK(!start());
+    source[0]=.011f; CHECK(!start()); source[0]=.005f;
+    CHECK(start() && m.PreviewStatus()==1 && !start());
+    source[0]=0;
+    m.Prepare(packet.data(),rate-1,32,true,.5f); m.Commit(true);
+    CHECK(packet[0]==.0025f && packet[1]==-.0025f && m.PreviewStatus()==1);
+    float tail[]{.5f,.5f,.25f,-.25f};
+    m.Prepare(tail,2,32,true,1);
+    CHECK(tail[0]==.005f && tail[1]==.005f && tail[2]==.25f && tail[3]==-.25f);
+    CHECK(m.PreviewStatus()==1); m.Commit(true); CHECK(m.PreviewStatus()==2);
+    CHECK(start()); m.Prepare(packet.data(),rate,32,true,1);
+    m.StopTest(); CHECK(!m.PreviewStatus() && start());
+    m.Commit(true); CHECK(m.PreviewStatus()==1); // previous packet cannot finish this request
+    m.Prepare(packet.data(),rate,32,true,1); m.Commit(false);
+    CHECK(!m.PreviewStatus() && !start());
+    m.Prepare(tail,1,32,true,1); m.Commit(true);
+    CHECK(start()); m.Prepare(tail,1,32,true,0); m.Commit(true);
+    CHECK(!m.PreviewStatus() && !start());
+    m.Prepare(tail,1,32,true,1); m.Commit(true);
+    CHECK(start()); m.Prepare(tail,1,32,true,1,true); m.Commit(true);
+    CHECK(!m.PreviewStatus() && !start());
+    m.Prepare(tail,1,32,true,1); m.Commit(true);
+    CHECK(start()); m.SetProcessingActive(true); CHECK(!m.PreviewStatus() && !start());
+    m.SetProcessingActive(false);
+    for (unsigned action : {4u,6u,7u,1u}) {
+        CHECK(start()); c.action=action; c.value=1; c.muteMask=1;
+        CHECK(m.Apply(c) && !m.PreviewStatus() && !start());
+        c.value=action==4 ? 2 : 0; c.muteMask=0; CHECK(m.Apply(c));
+    }
+    CHECK(start()); m.Pause(true); CHECK(!m.PreviewStatus() && !start());
+    m.Pause(false); CHECK(!start());
+    m.Prepare(tail,1,32,true,1); m.Commit(true);
+    CHECK(start()); m.Discontinuity(); CHECK(!m.PreviewStatus() && !start());
+    m.Attach(2,rate,3,true,true,12); m.Pause(false); c.action=4; c.generation=m.Generation(); c.value=2;
+    CHECK(!m.Apply(c) && !m.PreviewHrtf(c.generation,rate,source.data(),rate));
+    m.Attach(6,rate,63,false,true,13); c.generation=m.Generation();
+    CHECK(!m.Apply(c) && !m.PreviewHrtf(c.generation,rate,source.data(),rate));
+    std::puts("PASS HRTF preview gating, bounded replacement, cancellation and device receipts");
+    return 0;
+}
+
 int main() {
+    CHECK(!HrtfPreviewReceipts());
     MonitorSession m;
     FFF3FPMonitorSnapshot s{};
     m.Attach(2,48000,3,false,true,123); m.Pause(false); m.Read(s);

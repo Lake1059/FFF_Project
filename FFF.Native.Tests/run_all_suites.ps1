@@ -141,6 +141,7 @@ $Suites = @(
     @{ Name = "LicensedFallbackTests";  Kind = "Native";  Seek = $false; LinkLib = $true;  FfmpegLibs = @("avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @(); Args = @() },
     # SpatialEngineTests: unified SpatialFrame / BedPolicy / object / snapshot.
     @{ Name = "SpatialEngineTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avfilter-12.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
+    @{ Name = "HrtfPreviewTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avfilter-12.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
     # SpatialBridgeTests: AVFrame 5.1 -> SpatialFrame -> engine -> AVFrame.
     @{ Name = "SpatialBridgeTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib", "swresample-7.lib", "avfilter-12.lib"); SysLibs = @(); Extra = @("3FP\Audio\SpatialAudioBridge.cpp", "3FP\Spatial\SpatialTypes.cpp", "3FP\Spatial\SpatialEngine.cpp", "3FP\Spatial\LoudnessMeter.cpp", "3FP\Spatial\SofaRenderer.cpp"); Args = @() },
     # LicensedSpatialHostTests: mock module DLL is built by build_spatial_mock.ps1.
