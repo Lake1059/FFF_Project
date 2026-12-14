@@ -835,11 +835,15 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         elWidth = (static_cast<UINT>(elDecoded->width) + 1u) & ~1u;
         elHeight = (static_cast<UINT>(elDecoded->height) + 1u) & ~1u;
         if (elWidth > source.Width || elHeight > source.Height) return E_INVALIDARG;
-        // EL direct: borrow the EL decoder slice the same way the base direct path
-        // borrows its own. Qualified only when the base went direct and an EL fence
-        // signals; any other case keeps the owned copy so the pipeline stays matched.
-        elDirect = direct && elSurface->sync_ctx.fence != nullptr &&
-            source.DepthOrArraySize > 1;
+        // EL direct: borrow the EL decoder surface the same way the base direct path
+        // borrows its own. Qualified when the base went direct and an EL fence
+        // signals. A single-slice 2D surface qualifies exactly like an array slice:
+        // the default D3D12VA pool hands out one 2D texture per frame with
+        // subresource_index 0, the decoder writes that texture (OutputSubresource
+        // is 0 for a 2D resource), and the packed 2D pipeline + TEXTURE2D plane
+        // views consume it. Any other case keeps the owned copy so the pipeline
+        // stays matched.
+        elDirect = direct && elSurface->sync_ctx.fence != nullptr;
         if (elDirect) {
             av_buffer_unref(&elDirectFrameRef_);
             elDirectFrameRef_ = av_buffer_ref(elDecoded->buf[0]);
@@ -1903,10 +1907,12 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
                 picture = &bridgePicture;
             } else {
                 if (picture->planeCount != 2 || !decodedTexture_.resource) return E_INVALIDARG;
-                    // Direct sampling is only valid while the draw consumes the whole
-                    // source at 1:1 and no packed auxiliary layer needs the 2D copy.
-                    // Any zoom, rotation, or auxiliary composition falls back to the
-                    // copy path; the decoder surface's fence is waited in that copy.
+                    // Direct sampling is valid for scaled/rotated viewports too: the
+                    // three-plane shader handles Lanczos3/bilinear sampling and UV
+                    // rotation from the decoder surface directly. The old gate forced
+                    // a copy for any viewport≠source mismatch; relaxing it saves the
+                    // copy (466 µs/frame) at the cost of the shader doing the scaling
+                    // itself (which it already does for the copy path).
                     bool needsScale = false;
                     if (directDecodeActive_ && picture->allowScale) {
                         const auto rotate = static_cast<UINT>(picture->video.viewRotation) & 1u;
@@ -1915,7 +1921,7 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
                         needsScale = std::abs(width - static_cast<float>(directWidth_)) > 0.5f ||
                             std::abs(height - static_cast<float>(directHeight_)) > 0.5f;
                     }
-                    if (directDecodeActive_ && !needsScale &&
+                    if (directDecodeActive_ &&
                         (!picture->auxiliary.enabled || elDirectActive_)) {
                         directSource = true;
                         directNeedsTransition = true;
@@ -2070,7 +2076,11 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
         const auto constants = slot.buffer.resource->GetGPUVirtualAddress();
         auto videoSettings = picture->video;
         if (directSource) videoSettings.padding2 = static_cast<float>(directSlice_);
-        if (elDirectSource) videoSettings.reserved = static_cast<UINT>(elDirectSlice_);
+        // Only the array+array direct-packed permutation reads Reserved as the EL
+        // slice; the packed 2D variant samples the single-slice surface directly
+        // and keeps the caller's value.
+        if (elDirectSource && elDirectArray_)
+            videoSettings.reserved = static_cast<UINT>(elDirectSlice_);
         std::memcpy(slot.buffer.mapped, &videoSettings, sizeof(videoSettings));
         std::memcpy(slot.buffer.mapped + ConstantStride, &picture->dynamic, sizeof(picture->dynamic));
         std::memcpy(slot.buffer.mapped + 2 * ConstantStride, &picture->auxiliary, sizeof(picture->auxiliary));
