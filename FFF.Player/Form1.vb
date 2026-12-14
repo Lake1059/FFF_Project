@@ -419,7 +419,9 @@ Public Class Form1
         End If
         ' 内容原始尺寸模式在打开媒体后才决定窗口；启动阶段保留设计器默认尺寸，
         ' 避免先按 854×480 落位再被媒体事件改一次。
-        If Not 设置.实例对象.内容原始尺寸模式 Then
+        ' "最大化窗口"模式的置顶动作放在 Shown（chrome Attach 之后），Load 里设的
+        ' WindowState 会被接管边界重置。
+        If Not 设置.实例对象.启动窗口最大化 AndAlso Not 设置.实例对象.内容原始尺寸模式 Then
             窗口布局控制器.应用初始画面尺寸(设置.实例对象.取得初始画面尺寸())
         End If
         PerformLayout()
@@ -652,6 +654,10 @@ Public Class Form1
                             Close()
                         End Sub)
             Return
+        End If
+        ' "最大化窗口"模式：chrome Attach 已在 Load 完成，这里再置最大化不会被接管重置。
+        If 设置.实例对象.启动窗口最大化 AndAlso WindowState <> FormWindowState.Maximized Then
+            WindowState = FormWindowState.Maximized
         End If
 
         启动解锁轮询()
@@ -1189,7 +1195,10 @@ Public Class Form1
                 Dim 策略 = 解析视频打开尺寸策略(当前视频打开尺寸策略)
                 窗口布局控制器?.设置内容尺寸模式(策略 = 视频打开尺寸策略.内容原始尺寸, 立即应用:=False)
                 窗口布局控制器?.应用内容原始尺寸(内容尺寸, 播放控制器.当前视图旋转)
-                窗口布局控制器?.应用视频打开尺寸(策略, 设置.实例对象.取得初始画面尺寸())
+                ' "最大化窗口"模式：启动时已最大化，媒体打开的尺寸策略不再把窗口缩回。
+                If Not 设置.实例对象.启动窗口最大化 Then
+                    窗口布局控制器?.应用视频打开尺寸(策略, 设置.实例对象.取得初始画面尺寸())
+                End If
             End If
         Else
             当前视频打开尺寸策略 = Nothing
@@ -1198,7 +1207,9 @@ Public Class Form1
         End If
         ' 纯音频/无视频没有内容尺寸；内容模式启动时跳过了初始画面尺寸，这里补回默认画面尺寸，
         ' 否则会停在设计器默认的大窗口。图片和视频的内容尺寸非空，不会走到这里。
-        If 内容尺寸.IsEmpty AndAlso Not 播放控制器.当前媒体是视频 Then
+        ' "最大化窗口"模式下同样跳过：窗口保持启动时的最大化。
+        If 内容尺寸.IsEmpty AndAlso Not 播放控制器.当前媒体是视频 AndAlso
+            Not 设置.实例对象.启动窗口最大化 Then
             窗口布局控制器?.应用初始画面尺寸(设置.实例对象.取得初始画面尺寸())
         End If
         ' 媒体已打开事件会在“原位重开”和“会话打开完成”两条路径各触发一次；
