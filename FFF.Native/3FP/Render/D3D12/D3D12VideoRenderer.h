@@ -354,6 +354,10 @@ private:
     std::array<std::array<UINT64, RtvsPerDraw>, DrawSlots> rtvEpoch_{};
     UINT64 descriptorEpoch_ = 1;
     UINT viewStride_ = 0, targetStride_ = 0, uploadIndex_ = 0;
+    // Per-command-list viewport/scissor memo (invalidated by Begin()).
+    D3D12_VIEWPORT lastViewport_{};
+    D3D12_RECT lastScissor_{};
+    bool viewportDirty_ = true;
     HANDLE event_ = nullptr;
 
     // Shared source/ready/consumed fences for the NVIDIA bridge. The source
