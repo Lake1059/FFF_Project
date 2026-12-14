@@ -113,7 +113,8 @@ Public NotInheritable Class 播放器会话
             检查结果(播放器原生接口.FFF3FP_ConfigurePlaybackPerformance(句柄,
                 配置.首选解码适配器索引, CUInt(配置.视频缓冲区策略), CUInt(配置.音频缓冲区策略)))
             检查结果(播放器原生接口.FFF3FP_SetMonoAudio(句柄, If(配置.启用单声道音频, 1UI, 0UI)))
-            If 配置.渲染引擎 = 播放器渲染引擎.Direct3D12 AndAlso 播放器原生接口.支持渲染后端 Then
+            ' 渲染后端始终显式下发：原生默认已是 D3D12，D3D11 用户同样需要显式选择。
+            If 播放器原生接口.支持渲染后端 Then
                 检查结果(播放器原生接口.设置渲染后端(句柄, 配置.渲染引擎))
             End If
         Catch
