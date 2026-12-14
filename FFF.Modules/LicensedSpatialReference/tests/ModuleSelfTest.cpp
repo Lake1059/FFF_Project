@@ -46,6 +46,30 @@ std::wstring WideFromUtf8(const std::string& text) {
     return wide;
 }
 
+void SetEnvironmentUtf8(const wchar_t* name, const std::string& value) {
+    const auto wide = WideFromUtf8(value);
+    SetEnvironmentVariableW(name, value.empty() ? nullptr : wide.c_str());
+}
+
+std::string ReadAuthCode(const std::string& path) {
+    const auto wide = WideFromUtf8(path);
+    HANDLE file = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    char buffer[256]{};
+    DWORD read = 0;
+    const bool ok = ReadFile(file, buffer, static_cast<DWORD>(sizeof(buffer) - 1),
+        &read, nullptr) != 0;
+    CloseHandle(file);
+    if (!ok) return {};
+    std::string code(buffer, read);
+    while (!code.empty() && (code.back() == '\r' || code.back() == '\n'
+            || code.back() == ' ' || code.back() == '\t')) {
+        code.pop_back();
+    }
+    return code;
+}
+
 std::string ExeDirectoryUtf8() {
     wchar_t path[MAX_PATH]{};
     const auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -280,8 +304,13 @@ bool TestV1(const FFF3FP_LicensedSpatialApi* api, const EncodedAc3& input) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string modulePath = argc > 1 ? argv[1]
+    const std::string modulePath = argc > 1 ? argv[1]
         : ExeDirectoryUtf8() + "\\FFF.Player.LicensedSpatial.dll";
+    const std::string authStubPath = argc > 2 ? argv[2]
+        : ExeDirectoryUtf8() + "\\FFF.LSAuthStub.dll";
+    const std::string realAuthPath = argc > 3 ? argv[3] : "";
+    const std::string authCodePath = argc > 4 ? argv[4] : "";
+
     const auto modulePathWide = WideFromUtf8(modulePath);
     HMODULE module = LoadLibraryW(modulePathWide.c_str());
     if (module == nullptr) {
@@ -306,9 +335,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    Check(v2->is_authorized(v2->context, AV_CODEC_ID_AAC) == 0, "AAC is not a licensed carrier");
-    Check(v2->is_authorized(v2->context, AV_CODEC_ID_AC3) != 0, "AC-3 authorized by default");
-
     EncodedAc3 input;
     std::string encodeError;
     if (!EncodeAc3(input, encodeError)) {
@@ -317,9 +343,46 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // A missing entitlement module is a refusal, not a reason to allow the
+    // codec: that is the whole point of moving the placeholder out.
+    SetEnvironmentUtf8(L"FFF3FP_LS_AUTH_MODULE", authStubPath + ".missing");
+    Check(v2->is_authorized(v2->context, AV_CODEC_ID_AAC) == 0,
+        "AAC is not a licensed carrier");
+    Check(v2->is_authorized(v2->context, AV_CODEC_ID_AC3) == 0,
+        "missing V2 entitlement module refuses AC-3");
+    FFF3FP_SIOpenDesc refusedDesc{};
+    FillOpenV2(refusedDesc, input);
+    void* refusedStream = nullptr;
+    Check(v2->open_stream(v2->context, &refusedDesc, &refusedStream)
+            == FFF3FP_SI_NOT_AUTHORIZED && refusedStream == nullptr,
+        "v2 open refuses a missing entitlement module");
+    FFF3FP_LSStreamDesc refusedV1Desc{};
+    FillOpenV1(refusedV1Desc, input);
+    void* refusedV1Stream = nullptr;
+    Check(v1->open_stream(v1->context, &refusedV1Desc, &refusedV1Stream)
+            == FFF3FP_LS_NOT_AUTHORIZED && refusedV1Stream == nullptr,
+        "v1 open refuses a missing entitlement module");
+
+    const auto stubWide = WideFromUtf8(authStubPath);
+    if (GetFileAttributesW(stubWide.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::printf("FAIL auth stub missing: %s\n", authStubPath.c_str());
+        FreeLibrary(module);
+        return 1;
+    }
+    SetEnvironmentUtf8(L"FFF3FP_LS_AUTH_MODULE", authStubPath);
+
+    SetEnvironmentVariableW(L"FFF3FP_LS_AUTH_STUB_STATUS", L"1");
+    Check(v2->is_authorized(v2->context, AV_CODEC_ID_AC3) == 0,
+        "V2 status 1 refuses AC-3");
+
+    SetEnvironmentVariableW(L"FFF3FP_LS_AUTH_STUB_STATUS", L"2");
+    Check(v2->is_authorized(v2->context, AV_CODEC_ID_AC3) != 0,
+        "V2 status 2 authorizes AC-3");
     TestV2(v2, input);
     TestV1(v1, input);
 
+    // The deny hook stays useful as a gate test even when the entitlement
+    // module says yes.
     SetEnvironmentVariableW(L"FFF3FP_LS_DENY_AUTH", L"1");
     Check(v2->is_authorized(v2->context, AV_CODEC_ID_AC3) == 0,
         "denied module reports NotAuthorized");
@@ -328,9 +391,65 @@ int main(int argc, char** argv) {
     void* deniedStream = nullptr;
     const auto deniedOpen = v2->open_stream(v2->context, &deniedDesc, &deniedStream);
     Check(deniedOpen == FFF3FP_SI_NOT_AUTHORIZED && deniedStream == nullptr,
-        "open_stream refuses unauthorized module");
-    SetEnvironmentVariableW(L"FFF3FP_LS_DENY_AUTH", L"0");
+        "v2 open refuses unauthorized module");
+    FFF3FP_LSStreamDesc deniedV1Desc{};
+    FillOpenV1(deniedV1Desc, input);
+    void* deniedV1Stream = nullptr;
+    Check(v1->open_stream(v1->context, &deniedV1Desc, &deniedV1Stream)
+            == FFF3FP_LS_NOT_AUTHORIZED && deniedV1Stream == nullptr,
+        "v1 open refuses unauthorized module");
+    SetEnvironmentVariableW(L"FFF3FP_LS_DENY_AUTH", nullptr);
+    SetEnvironmentVariableW(L"FFF3FP_LS_AUTH_STUB_STATUS", nullptr);
 
+    // Optional on-machine interop: pass the real FFF.HDRdp.Test.dll as argv[3]
+    // and, when the vault has not persisted the second segment, the vendor's
+    // 22-character code file as argv[4]. The code itself is never printed. The
+    // unlock and the playback happen in this process, which is the same shape
+    // as the product flow: Authenticate, then open the carrier.
+    if (!realAuthPath.empty()) {
+        SetEnvironmentUtf8(L"FFF3FP_LS_AUTH_MODULE", realAuthPath);
+        const auto realWide = WideFromUtf8(realAuthPath);
+        HMODULE real = LoadLibraryW(realWide.c_str());
+        if (real == nullptr) {
+            std::printf("FAIL real entitlement module %s error=%lu\n",
+                realAuthPath.c_str(), GetLastError());
+            ++failures;
+        } else {
+            using StatusFn = std::uint32_t(__cdecl*)() noexcept;
+            using AuthenticateFn = int(__cdecl*)(const char*) noexcept;
+            if (!authCodePath.empty()) {
+                const std::string code = ReadAuthCode(authCodePath);
+                const auto authEntry = GetProcAddress(real,
+                    "FFF_ColorTransformAuthenticate");
+                if (code.empty() || authEntry == nullptr) {
+                    std::printf("FAIL real V2 code file or Authenticate export\n");
+                    ++failures;
+                } else {
+                    const auto authenticate =
+                        reinterpret_cast<AuthenticateFn>(authEntry);
+                    const int accepted = authenticate(code.c_str());
+                    std::printf("INFO real V2 Authenticate result=%d\n", accepted);
+                    Check(accepted != 0, "real V2 second segment accepted");
+                }
+            }
+            const auto entry = GetProcAddress(real,
+                "FFF_ColorTransformAuthorizationStatus");
+            const std::uint32_t status = entry != nullptr
+                ? reinterpret_cast<StatusFn>(entry)() : 0u;
+            const bool authorized = status == 2u;
+            std::printf("INFO real V2 entitlement status=%u\n", status);
+            Check((v2->is_authorized(v2->context, AV_CODEC_ID_AC3) != 0)
+                    == authorized,
+                "module decision follows the real V2 entitlement");
+            if (authorized) {
+                TestV2(v2, input);
+                TestV1(v1, input);
+            }
+            FreeLibrary(real);
+        }
+    }
+
+    SetEnvironmentVariableW(L"FFF3FP_LS_AUTH_MODULE", nullptr);
     FreeLibrary(module);
     std::printf("failures=%d\n", failures);
     return failures == 0 ? 0 : 1;

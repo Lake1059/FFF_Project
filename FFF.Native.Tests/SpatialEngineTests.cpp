@@ -106,6 +106,7 @@ void TestDirect51() {
     Check(scene.capabilities.objectPosition, "object position capability");
     Check(scene.capabilities.hoa, "HOA capability is exposed");
     Check(!scene.capabilities.binaural, "speaker output is not binaural");
+    Check(scene.capabilities.bassManagement, "physical 5.1 has a bass target");
 }
 
 void TestDownmix51ToStereo() {
@@ -117,6 +118,7 @@ void TestDownmix51ToStereo() {
     SpatialRenderBuffer output;
     Check(engine.Process(fixture.frame, output, error), "process 5.1 to stereo");
     Check(output.Channels() == 2, "downmix output channels");
+    Check(!engine.Snapshot().capabilities.bassManagement, "stereo has no bass target");
     Check(output.Plane(0)[0] > output.Plane(1)[0], "left keeps the left-heavy bed");
     Check(std::isfinite(output.Plane(0)[0]) && std::isfinite(output.Plane(1)[0]),
         "downmix stays finite");
@@ -232,6 +234,7 @@ void TestBinauralHeadphone() {
     Check(scene.outputChannels == 2, "binaural output is 2ch");
     Check(scene.capabilities.binaural, "binaural capability");
     Check(scene.capabilities.hrtfPersonalization, "HRTF personalization capability");
+    Check(!scene.capabilities.bassManagement, "virtual LFE is not a physical bass target");
 
     // A second block exercises the delay/filter state instead of resetting it.
     Check(engine.Process(fixture.frame, output, error), "process second binaural block");
@@ -285,6 +288,41 @@ void TestParametricDirectionCues() {
     Check(Near(onset(9, 0, 1), top) && Near(onset(11, 0, 1), rear),
         "TFR and TBR mirror left-side spectral cues");
     Check(onset(4, 0) < flat - 0.05f, "rear attenuation also applies at ear level");
+}
+
+void TestSpatialSceneFallback() {
+    SpatialEngine engine, baseline;
+    auto config = Config(LayoutId::Stereo, 2);
+    config.headphone = true;
+    std::string error;
+    BedFixture bed(LayoutId::Stereo, {0.5f, 0.25f}, 64);
+    SpatialRenderBuffer output, expected;
+    for (auto* renderer : {&engine, &baseline}) {
+        Check(renderer->Configure(config, error), "configure scene fallback");
+        renderer->SetElementGain(1, -6.0f);
+        Check(renderer->Process(bed.frame, output, error), "commit scene before fallback");
+    }
+    const auto revision = engine.ProgrammeRevision();
+    const auto channels = engine.ProgrammeMeters().channelCount;
+    engine.BeginSpatialBatch();
+    bed.frame.preSpatialized = PreSpatializedMode::Binaural;
+    Check(engine.Process(bed.frame, output, error), "trial replacement scene");
+    engine.DiscardSpatialBatch();
+    Check(engine.Snapshot().route == Route::Native && engine.ElementMeters().size() == 1 &&
+        engine.Meters().outputPeak > 0, "temporary discard preserves adopted scene and meters");
+    engine.ClearSpatialScene();
+    const auto scene = engine.Snapshot();
+    Check(scene.route == Route::Unknown && scene.elements.empty() && scene.speakers.empty() &&
+        engine.ElementMeters().empty() && engine.Meters().channelCount == 0 &&
+        engine.Meters().outputPeak == 0, "confirmed fallback clears scene and meters");
+    Check(channels > 0 && engine.ProgrammeMeters().channelCount == channels &&
+        engine.ProgrammeRevision() == revision, "fallback preserves programme measurement");
+    bed.frame.preSpatialized = PreSpatializedMode::None;
+    Check(engine.Process(bed.frame, output, error) && baseline.Process(bed.frame, expected, error) &&
+        SamePcm(output, expected), "scene invalidation preserves trim and binaural tails");
+    bed.frame.preSpatialized = PreSpatializedMode::Binaural;
+    Check(engine.Process(bed.frame, output, error) && engine.ElementMeters().empty(),
+        "adopted bypass cannot expose old element levels");
 }
 
 void TestListenerRotation() {
@@ -1554,6 +1592,7 @@ int main() {
     TestHoaDecode();
     TestBinauralHeadphone();
     TestParametricDirectionCues();
+    TestSpatialSceneFallback();
     TestListenerRotation();
     TestHeadphoneRotationAndPreBinaural();
     TestSofaUnavailableAndRollback();

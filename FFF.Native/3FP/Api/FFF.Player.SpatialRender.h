@@ -112,20 +112,19 @@ struct FFF3FPSpatialRenderConfig {
     std::uint32_t reserved;
 };
 
-// What the engine can actually do on the current endpoint. The false entries
-// exist so the host does not draw dead controls for room correction, loudness
-// and head tracking before those nodes exist.
+// Active endpoint capabilities. Before configuration and during passthrough
+// all node flags are zero. Tuning may still be stored for a future endpoint.
 struct FFF3FPSpatialRenderCapabilities {
     std::uint32_t size;
     std::uint32_t version;
-    std::uint32_t headphone;            // 1 when the active endpoint is a stereo pair
+    std::uint32_t headphone;            // stereo endpoint with binaural rendering
     std::uint32_t bassManagement;
     std::uint32_t limiter;
     std::uint32_t hrtf;
     std::uint32_t hrtfPersonalization;  // binaural path is active on this endpoint
     std::uint32_t headTracking;         // reserved: no sensor node yet
     std::uint32_t roomCorrection;       // reserved: needs measured IR
-    std::uint32_t loudness;             // reserved: EBU R128 measurement node not wired
+    std::uint32_t loudness;             // EBU R128 measurement node available
                                         // (IAMF declared-loudness normalisation is
                                         // reported by FFF3FP_GetSpatialIamfInfo)
     // --- version 2 ---

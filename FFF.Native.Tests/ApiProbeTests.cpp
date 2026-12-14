@@ -187,13 +187,15 @@ int main() {
         if (capabilityRead != FFFResult::Success ||
             capabilities.size != sizeof(capabilities) ||
             capabilities.version != FFF3FP_SPATIAL_RENDER_API_VERSION ||
-            capabilities.bassManagement != 1u || capabilities.limiter != 1u ||
-            capabilities.hrtf != 1u || capabilities.headphone != 0u ||
+            capabilities.bassManagement != 0u || capabilities.limiter != 0u ||
+            capabilities.hrtf != 0u || capabilities.headphone != 0u ||
+            capabilities.hrtfPersonalization != 0u || capabilities.outputChannels != 0u ||
+            capabilities.renderChannels != 0u || capabilities.sampleRate != 0u ||
             capabilities.headTracking != 0u || capabilities.roomCorrection != 0u ||
-            capabilities.loudness != 1u || capabilities.bedPolicy != 1u ||
-            capabilities.hoa != 1u || capabilities.objectWidth != 1u ||
-            capabilities.objectDivergence != 1u || capabilities.meter != 1u ||
-            capabilities.monoMonitor != 1u)
+            capabilities.loudness != 0u || capabilities.bedPolicy != 0u ||
+            capabilities.hoa != 0u || capabilities.objectWidth != 0u ||
+            capabilities.objectDivergence != 0u || capabilities.meter != 0u ||
+            capabilities.monoMonitor != 0u)
             ++failures;
 
         FFF3FPSpatialRenderMeter meter{};

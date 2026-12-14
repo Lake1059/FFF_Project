@@ -131,6 +131,14 @@ int main() {
         FFF3FP_PT_CODEC_TYPE2), "missing module never engages");
     Check(FFFPlayer::Spatial::LicensedFallbackRoute(true, true) ==
         AudioOutputRoute::ModuleInput, "v2 is the first PCM fallback");
+    Check(FFFPlayer::Spatial::LicensedFallbackRoute(true, false) ==
+        AudioOutputRoute::ModuleInput, "v2 works without v1");
+    Check(FFFPlayer::Spatial::LicensedFallbackRoute(false, true) ==
+        AudioOutputRoute::ModulePreSpatialized, "v1 precedes FFmpeg basic decode");
+    Check(FFFPlayer::Spatial::LicensedFallbackRoute(false, false) ==
+        AudioOutputRoute::NativePcm, "missing module falls back to FFmpeg basic decode");
+    Check(FFFPlayer::Spatial::LicensedFallbackRoute(false, false, false) ==
+        AudioOutputRoute::Locked, "lock only after module and FFmpeg routes fail");
     Check(FFFPlayer::Spatial::IsStrictPassthroughFailure(FFF3FP_PT_MODE_FORCE, false),
         "FORCE failure is strict");
     Check(!FFFPlayer::Spatial::IsStrictPassthroughFailure(FFF3FP_PT_MODE_FORCE, true),

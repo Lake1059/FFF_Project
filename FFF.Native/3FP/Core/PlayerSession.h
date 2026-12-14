@@ -776,6 +776,7 @@ private:
     bool EnsureSpatialAudioBridge(std::string& error) noexcept;
     void ReleaseSpatialAudioBridge() noexcept;
     void PublishSpatialMeter() noexcept;
+    void ClearFallbackSpatialScene() noexcept;
     std::int64_t AudioMediaPosition(std::int64_t position100ns) const noexcept;
     static int ProbeInterrupt(void* opaque) noexcept;
     // HLS/DASH child opens are routed through the session's abortable HTTP
@@ -919,6 +920,11 @@ private:
     // module stream is opened after RecreateAudioRenderer has the real target
     // channel count/rate. The kernel never decodes the carrier in between.
     bool licensedSpatialPending_ = false;
+    // True while the selected licensed carrier is owned by the kernel's own
+    // FFmpeg decoder instead of a module. The module is the authorized route;
+    // this is the basic FF path used when that route is missing, refuses the
+    // codec, or fails to open. Both failing stops the track and reports an error.
+    std::atomic<bool> licensedNativeFallbackActive_{false};
     mutable std::mutex licensedSpatialPathMutex_;
     std::string licensedSpatialModulePath_;
     mutable std::mutex licensedSceneMutex_;
@@ -1012,6 +1018,7 @@ private:
     // True once the reference decoder has produced at least one frame, so a
     // stream that ends silently can be distinguished from one that never worked.
     bool iamfProducedAnyAudio_ = false;
+    bool iamfPcmFallback_ = false;
     // Path of the media currently open. Kept because the IAMF descriptor OBUs
     // must be re-read from the file after the demuxer has consumed them.
     std::string mediaPath_;
@@ -1040,12 +1047,21 @@ private:
     /// Abandons the IAMF decoder and re-opens the track through FFmpeg.
     void FallBackFromIamf(const std::string& reason) noexcept;
     void ReleaseIamfDecoder() noexcept;
-    /// Opens a licensed spatial module and its stream for the selected track.
-    /// False leaves the track locked; the caller must not fall back to FFmpeg.
+    /// Opens the authorized module route first, then the FFmpeg basic route.
+    /// False means both failed and the module reason has been published for the
+    /// host. True with `licensedNativeFallbackActive_` means the kernel decoder
+    /// owns the carrier; otherwise the module owns it.
     /// `preferV1` is used by the mid-stream v2 failure path: the module already
     /// failed on its element contract, so route the same carrier to its finished
-    /// PCM contract before declaring the track locked.
+    /// PCM contract before using the native fallback.
     bool TryOpenLicensedSpatialAudioDecoder(bool preferV1 = false) noexcept;
+    /// Opens FFmpeg's own decoder for the selected licensed carrier. This is the
+    /// basic path, not an authorization route: the caller reaches it only after
+    /// the module route is unavailable or failed, and the track stops when this
+    /// returns false as well.
+    bool TryOpenNativeLicensedDecode(std::string& error,
+        FFF3FPAudioModuleReason moduleReason =
+            FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE) noexcept;
     /// Probes and loads the module without opening a stream. Open-time module
     /// presence/authorization is independent of the endpoint, so a missing or
     /// unauthorized module can be reported before a renderer exists.
@@ -1056,11 +1072,11 @@ private:
     void MarkAudioNeedsModule(FFF3FPAudioModuleReason reason, std::string message) noexcept;
     void ClearAudioNeedsModule() noexcept;
     /// v2 element decode/render failed mid-track: try the v1 finished-PCM route,
-    /// then stop the licensed track instead of ever reaching FFmpeg.
+    /// then the FFmpeg basic route; stop only when all three fail.
     bool FallBackFromSpatialInput(const std::string& reason) noexcept;
-    /// Stops the selected licensed track and publishes NeedsModule. Playback of
-    /// video (and any other open-coded track) continues; this never opens a
-    /// kernel decoder for the gated carrier.
+    /// Stops the selected licensed track and publishes NeedsModule after both
+    /// the module route and the FFmpeg basic route failed. Playback of video
+    /// (and any other open-coded track) continues.
     void BlockLicensedAudioTrack(FFF3FPAudioModuleReason reason, std::string message) noexcept;
     /// Feeds one access unit to the module and queues the returned PCM. True
     /// means the packet was consumed (even if the module only buffered it).

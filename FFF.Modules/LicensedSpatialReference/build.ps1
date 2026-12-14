@@ -71,6 +71,16 @@ if ($Install) {
 }
 
 if ($Test) {
+    $authStubSource = Join-Path $PSScriptRoot "tests\AuthModuleStub.cpp"
+    $authStubDll = Join-Path $outDir "FFF.LSAuthStub.dll"
+    if (-not (Test-Path -LiteralPath $authStubSource)) { throw "缺少授权桩源码：$authStubSource" }
+    $stubBat = Join-Path $outDir "build-auth-stub.bat"
+    Invoke-CompileBatch -BatchPath $stubBat -Lines @(
+        "@echo off",
+        "call `"$vcvars`" >nul",
+        "cl /nologo /std:c++20 /EHsc /MD /O2 /LD /D_WINDOWS /DWIN32 `"$authStubSource`" /Fe:`"$authStubDll`""
+    )
+
     $testSource = Join-Path $PSScriptRoot "tests\ModuleSelfTest.cpp"
     $testExe = Join-Path $outDir "ModuleSelfTest.exe"
     if (-not (Test-Path -LiteralPath $testSource)) { throw "缺少模块自测源码：$testSource" }
@@ -81,7 +91,7 @@ if ($Test) {
         "cl /nologo /std:c++20 /EHsc /MD /O2 /I`"$includeRoot`" /I`"$ffmpegInclude`" `"$testSource`" /Fe:`"$testExe`" /link /LIBPATH:`"$ffmpegLib`" avcodec-63.lib avutil-61.lib swresample-7.lib"
     )
     $env:PATH = "$ffmpegBin;$outDir;$env:PATH"
-    & $testExe $dll
+    & $testExe $dll $authStubDll
     if ($LASTEXITCODE -ne 0) { throw "模块自测失败，退出码 $LASTEXITCODE" }
 }
 

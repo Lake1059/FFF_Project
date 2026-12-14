@@ -292,7 +292,7 @@ Friend Module 声航绘制
             Case 声航路由.内核原生 : Return "内核原生"
             Case 声航路由.模块授权 : Return "授权模块"
             Case 声航路由.模块直通 : Return "模块直通"
-            Case Else : Return "需要授权"
+            Case Else : Return "场景不可用"
         End Select
     End Function
 
@@ -689,14 +689,7 @@ Friend NotInheritable Class 声航空间舞台
         End Using
 
         If 槽.Count = 0 Then
-            Dim 文案 = If(_场景 IsNot Nothing AndAlso _场景.路由 = 声航路由.锁定,
-                "需要授权模块", "等待多声道 PCM 或 IAMF 场景")
-            Dim 大小 = g.MeasureString(文案, 空字体)
-            g.DrawString(文案, 空字体, New SolidBrush(次要), 中心.X - 大小.Width / 2, 中心.Y + 52)
-            If _场景 IsNot Nothing AndAlso _场景.路由 = 声航路由.锁定 Then
-                g.DrawString("授权模块自己渲染和定位；宿主不伪造对象坐标。", 小字,
-                    New SolidBrush(次要), 中心.X - 170, 中心.Y + 80)
-            End If
+            绘制空场景提示(g, 中心.X, 中心.Y + 52)
             Return
         End If
 
@@ -751,6 +744,18 @@ Friend NotInheritable Class 声航空间舞台
         g.DrawString(右字, 微字, New SolidBrush(If(未定位 > 0, 琥, 次要)), ClientSize.Width - 20 - 右宽, ClientSize.Height - 24)
     End Sub
 
+    Private Sub 绘制空场景提示(g As Graphics, 中心X As Single, 顶部 As Single)
+        Dim 锁定 = _场景 IsNot Nothing AndAlso _场景.路由 = 声航路由.锁定
+        Dim 文案 = If(锁定, "暂无可编辑的空间场景", "等待多声道 PCM 或 IAMF 场景")
+        Using 刷 As New SolidBrush(次要)
+            g.DrawString(文案, 空字体, 刷, 中心X - g.MeasureString(文案, 空字体).Width / 2, 顶部)
+            If 锁定 Then
+                Const 说明 As String = "授权模块不可用时，播放器会尝试 FFmpeg 基础解码。"
+                g.DrawString(说明, 小字, 刷, 中心X - g.MeasureString(说明, 小字).Width / 2, 顶部 + 28)
+            End If
+        End Using
+    End Sub
+
     Private Sub 绘制三维视图(g As Graphics, 节目数 As Integer,
                               槽 As List(Of 声航布局槽位), 有逐路 As Boolean)
         _视口 = New RectangleF(20, 100, Math.Max(1.0F, ClientSize.Width - 40.0F),
@@ -772,16 +777,7 @@ Friend NotInheritable Class 声航空间舞台
             绘制地面环(g, 2.7F, Color.FromArgb(22, 蓝), 1.0F)
 
             If 槽.Count = 0 Then
-                Dim 文案 = If(_场景 IsNot Nothing AndAlso _场景.路由 = 声航路由.锁定,
-                    "需要授权模块", "等待多声道 PCM 或 IAMF 场景")
-                Dim 大小 = g.MeasureString(文案, 空字体)
-                Dim 中心 = New PointF(_视口.Left + _视口.Width * 0.5F, _视口.Top + _视口.Height * 0.54F)
-                g.DrawString(文案, 空字体, New SolidBrush(次要), 中心.X - 大小.Width / 2, 中心.Y)
-                If _场景 IsNot Nothing AndAlso _场景.路由 = 声航路由.锁定 Then
-                    Dim 说明 = "授权模块自己渲染和定位；宿主不伪造对象坐标。"
-                    Dim 说明大小 = g.MeasureString(说明, 小字)
-                    g.DrawString(说明, 小字, New SolidBrush(次要), 中心.X - 说明大小.Width / 2, 中心.Y + 28)
-                End If
+                绘制空场景提示(g, _视口.Left + _视口.Width * 0.5F, _视口.Top + _视口.Height * 0.54F)
                 Return
             End If
 

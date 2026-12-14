@@ -9,9 +9,15 @@
 //     Atmos/DTS:X objects (FFmpeg does not expose them through AVFrame), so it
 //     reports a bed-only scene and never claims object capabilities it cannot
 //     honour.
-//   * A production module replaces IsAuthorized() with the entitlement check its
-//     licensor requires. FFF3FP_LS_DENY_AUTH=1 is a test hook for the
-//     NotAuthorized gate; it is not a license mechanism.
+//   * IsAuthorized() asks the real V2 entitlement module
+//     (FFF.HDRdp.Test.dll: ECDSA P-256 ticket + TPM vault + 22-char second
+//     segment) and fails closed when that module, its export, its ticket or
+//     its segment is absent. This module no longer allows a codec just because
+//     FFmpeg has a decoder for it. The entitlement module is resolved from
+//     FFF3FP_LS_AUTH_MODULE first, then as FFF.HDRdp.Test.dll beside the
+//     player (including its Modules subdirectory), then beside this module.
+//     FFF3FP_LS_DENY_AUTH=1 is a test hook for the NotAuthorized gate; neither
+//     environment variable is a license mechanism.
 //   * The module never touches an output device. v2 returns elements, v1
 //     returns finished PCM; 3FP owns the render in both cases through its own
 //     engine or its PCM router.
@@ -38,8 +44,16 @@ extern "C" {
 #include <deque>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
+
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100u
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800u
+#endif
 
 namespace {
 
@@ -97,6 +111,126 @@ bool AuthDeniedByTestHook() noexcept {
         static_cast<DWORD>(std::size(value)));
     if (length == 0 || length >= std::size(value)) return false;
     return !(value[0] == L'0' && value[1] == L'\0');
+}
+
+// ---- V2 entitlement delegation ------------------------------------------
+//
+// The license belongs to the product's entitlement module, not to this
+// decoder. That module exports its status as a bare entry point precisely so
+// an unauthorized caller can still ask without receiving the gated API table.
+// Status 2 is the only authorized value; every missing piece (module, export,
+// ticket, second segment) keeps the carrier refused.
+
+constexpr std::uint32_t kEntitlementAuthorized = 2u;
+
+using EntitlementStatusFn = std::uint32_t(__cdecl*)() noexcept;
+
+struct EntitlementGate {
+    HMODULE module = nullptr;
+    EntitlementStatusFn status = nullptr;
+};
+
+std::wstring ModuleDirectory(const HMODULE module) noexcept {
+    wchar_t path[32768]{};
+    const auto length = GetModuleFileNameW(module, path,
+        static_cast<DWORD>(std::size(path)));
+    if (length == 0 || length >= std::size(path)) return {};
+    std::wstring directory(path, length);
+    const auto slash = directory.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    directory.resize(slash + 1);
+    return directory;
+}
+
+HMODULE ThisModule() noexcept {
+#pragma warning(push)
+#pragma warning(disable: 4191)
+    const auto address = reinterpret_cast<LPCWSTR>(&ThisModule);
+#pragma warning(pop)
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+            | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, address, &module))
+        return nullptr;
+    return module;
+}
+
+std::wstring EntitlementModulePath() noexcept {
+    wchar_t overridePath[32768]{};
+    const auto overrideLength = GetEnvironmentVariableW(L"FFF3FP_LS_AUTH_MODULE",
+        overridePath, static_cast<DWORD>(std::size(overridePath)));
+    if (overrideLength > 0 && overrideLength < std::size(overridePath))
+        return std::wstring(overridePath, overrideLength);
+
+    // Match the player's neutral-module order so both sides load the same PE
+    // and share one V2 state: program directory first, then Modules, then the
+    // directory this decoder was installed into.
+    const std::wstring playerDir = ModuleDirectory(nullptr);
+    const std::wstring moduleDir = ModuleDirectory(ThisModule());
+    std::vector<std::wstring> candidates;
+    const auto addDirectory = [&candidates](const std::wstring& directory) {
+        if (directory.empty()) return;
+        candidates.push_back(directory + L"FFF.HDRdp.Test.dll");
+        candidates.push_back(directory + L"Modules\\FFF.HDRdp.Test.dll");
+    };
+    addDirectory(playerDir);
+    if (!moduleDir.empty() && moduleDir != playerDir) addDirectory(moduleDir);
+    for (const auto& candidate : candidates) {
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return candidate;
+    }
+    return {};
+}
+
+EntitlementGate LoadEntitlementGate(const std::wstring& path) noexcept {
+    if (path.empty()) return {};
+    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR only has its documented meaning for a
+    // fully qualified path; resolve an override before handing it to the loader.
+    std::wstring absolute;
+    const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (needed > 0) {
+        absolute.resize(needed);
+        const DWORD written = GetFullPathNameW(path.c_str(), needed,
+            absolute.data(), nullptr);
+        if (written > 0 && written < needed) absolute.resize(written);
+        else absolute.clear();
+    }
+    const std::wstring& resolved = absolute.empty() ? path : absolute;
+    const HMODULE module = LoadLibraryExW(resolved.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (module == nullptr) return {};
+    const FARPROC entry = GetProcAddress(module,
+        "FFF_ColorTransformAuthorizationStatus");
+    if (entry == nullptr) {
+        FreeLibrary(module);
+        return {};
+    }
+    return EntitlementGate{module, reinterpret_cast<EntitlementStatusFn>(entry)};
+}
+
+EntitlementGate CurrentEntitlementGate() noexcept {
+    // The path is re-read so tests can switch fixtures in one process. A
+    // successful module is never unloaded: its status query may have started
+    // the TPM auto-unlock worker, and a lease report is not worth racing.
+    static std::mutex gateMutex;
+    static std::wstring loadedPath;
+    static EntitlementGate loaded;
+    const std::wstring path = EntitlementModulePath();
+    const std::lock_guard lock(gateMutex);
+    if (path != loadedPath) {
+        loaded = LoadEntitlementGate(path);
+        loadedPath = path;
+    }
+    return loaded;
+}
+
+bool V2EntitlementGranted() noexcept {
+    const EntitlementGate gate = CurrentEntitlementGate();
+    return gate.status != nullptr && gate.status() == kEntitlementAuthorized;
+}
+
+bool ModuleAuthorized(const std::int32_t codecId) noexcept {
+    return IsSupportedCodec(codecId) && !AuthDeniedByTestHook()
+        && V2EntitlementGranted();
 }
 
 std::uint32_t LayoutForChannels(const std::uint32_t channels) noexcept {
@@ -411,15 +545,14 @@ bool FillV1Block(Stream& stream, AVFrame* frame, FFF3FP_LSPcmBlock& output,
 }
 
 std::int32_t IsAuthorized(void*, std::int32_t codecId) noexcept {
-    if (!IsSupportedCodec(codecId)) return 0;
-    return AuthDeniedByTestHook() ? 0 : 1;
+    return ModuleAuthorized(codecId) ? 1 : 0;
 }
 
 std::int32_t OpenV2(void*, const FFF3FP_SIOpenDesc* desc, void** stream) noexcept {
     if (desc == nullptr || stream == nullptr || desc->version != FFF3FP_SI_API_VERSION ||
         desc->size < sizeof(FFF3FP_SIOpenDesc)) return FFF3FP_SI_INVALID_ARGUMENT;
     if (!IsSupportedCodec(desc->codecId)) return FFF3FP_SI_NOT_SUPPORTED;
-    if (AuthDeniedByTestHook()) return FFF3FP_SI_NOT_AUTHORIZED;
+    if (!ModuleAuthorized(desc->codecId)) return FFF3FP_SI_NOT_AUTHORIZED;
     auto state = std::make_unique<Stream>();
     state->sourceChannels = desc->sourceChannels;
     state->sourceRate = desc->sourceSampleRate;
@@ -532,7 +665,7 @@ std::int32_t OpenV1(void*, const FFF3FP_LSStreamDesc* desc, void** stream) noexc
     if (desc == nullptr || stream == nullptr || desc->version != FFF3FP_LS_API_VERSION ||
         desc->size < sizeof(FFF3FP_LSStreamDesc)) return FFF3FP_LS_INVALID_ARGUMENT;
     if (!IsSupportedCodec(desc->codecId)) return FFF3FP_LS_NOT_SUPPORTED;
-    if (AuthDeniedByTestHook()) return FFF3FP_LS_NOT_AUTHORIZED;
+    if (!ModuleAuthorized(desc->codecId)) return FFF3FP_LS_NOT_AUTHORIZED;
     auto state = std::make_unique<Stream>();
     state->sourceChannels = desc->sourceChannels;
     state->sourceRate = desc->sampleRate;

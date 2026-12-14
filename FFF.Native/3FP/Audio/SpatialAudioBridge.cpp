@@ -497,6 +497,10 @@ void SpatialAudioBridge::DiscardSpatialBatch() noexcept {
     impl_->DiscardTrial();
 }
 
+void SpatialAudioBridge::ClearSpatialScene() noexcept {
+    impl_->engine.ClearSpatialScene();
+}
+
 bool SpatialAudioBridge::ShouldProcess(const AVFrame* const frame) const noexcept {
     if (frame == nullptr || frame->nb_samples <= 0) return false;
     if (impl_->config.sampleRate == 0 || impl_->config.outputChannels == 0) return false;

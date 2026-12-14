@@ -634,6 +634,7 @@ bool SpatialEngine::ProcessFrame(const SpatialFrame& frame, SpatialRenderBuffer&
     }
     const auto inputPeak = FrameInputPeak(frame);
     if (frame.frames == 0) {
+        PublishElementMeters({});
         CaptureMeter(frame, output, inputPeak, 0.0f, 0.0f);
         PublishScene(frame, frame.route != Route::Unknown ? frame.route : Route::Native);
         return true;
@@ -642,6 +643,7 @@ bool SpatialEngine::ProcessFrame(const SpatialFrame& frame, SpatialRenderBuffer&
     if (frame.preSpatialized != PreSpatializedMode::None) {
         if (!RenderPreSpatialized(frame, output, error)) return false;
         if (reference && !MeasureSpatialProgramme(frame, error)) return false;
+        PublishElementMeters({});
         if (frame.preSpatialized != PreSpatializedMode::Binaural && !config_.headphone &&
             !deviceProcessingEnabled_) {
             if (config_.bassManagement) ApplyBassManagement(output);
@@ -757,10 +759,6 @@ void SpatialEngine::ResetMonitor() noexcept {
         monitorState_.clear();
         soloCount_ = 0;
     }
-    {
-        std::lock_guard lock(elementMeterMutex_);
-        elementMeters_.clear();
-    }
     if (elementLoudnessEnabled_.load(std::memory_order_relaxed)) {
         std::lock_guard lock(elementLoudnessMutex_);
         elementLoudness_.clear();
@@ -771,12 +769,14 @@ void SpatialEngine::ResetMonitor() noexcept {
         loudnessSnapshot_ = {};
     }
     if (binaural_ != nullptr) binaural_->Reset(0, 0);
-    {
-        std::lock_guard lock(meterMutex_);
-        meter_ = {};
-    }
-    std::lock_guard lock(sceneMutex_);
+    ClearSpatialScene();
+}
+
+void SpatialEngine::ClearSpatialScene() noexcept {
+    std::scoped_lock lock(sceneMutex_, elementMeterMutex_, meterMutex_);
     scene_ = {};
+    elementMeters_.clear();
+    meter_ = {};
 }
 
 void SpatialEngine::Flush() noexcept {
@@ -1987,7 +1987,8 @@ void SpatialEngine::PublishScene(const SpatialFrame& frame, const Route route) n
     scene.capabilities.hrtfPersonalization = config_.headphone;
     scene.capabilities.headTracking = false; // no sensor node is connected
     scene.capabilities.bedUpmix = true;
-    scene.capabilities.bassManagement = true;
+    scene.capabilities.bassManagement = !config_.headphone &&
+        FindSpeaker(GetLayout(config_.outputLayout), SpeakerId::LowFrequency) >= 0;
     scene.capabilities.loudness = true;
     scene.capabilities.limiter = true;
     scene.capabilities.preSpatialized = scene.preSpatialized;

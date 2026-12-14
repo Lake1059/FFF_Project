@@ -3945,10 +3945,8 @@ FFFResult PlayerSession::GetSpatialScene(FFF3FPSpatialScene* const scene) noexce
         }
     }
 
-    // A licensed track that is waiting for its module (or failed to open one)
-    // is reported as Locked. The UI must not draw an editable scene for it: the
-    // kernel has neither decoded nor parsed the carrier.
-    if (audioStream_ >= 0 && format_ != nullptr &&
+    // A native fallback exposes a PCM bed even before its first rendered frame.
+    if (!licensedNativeFallbackActive_ && audioStream_ >= 0 && format_ != nullptr &&
         audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
         const auto decision = FFFPlayer::Spatial::ClassifyCodec(
             format_->streams[audioStream_]->codecpar->codec_id);
@@ -4148,31 +4146,25 @@ FFFResult PlayerSession::GetSpatialRenderCapabilities(
     FFF3FPSpatialRenderCapabilities out{};
     out.size = sizeof(out);
     out.version = FFF3FP_SPATIAL_RENDER_API_VERSION;
-    // The engine implements all three nodes for every endpoint; only the
-    // binaural specialization depends on the endpoint being a stereo pair.
-    out.bassManagement = 1;
-    out.limiter = 1;
-    out.hrtf = 1;
-    out.bedPolicy = 1;
-    out.hoa = 1;
-    out.objectWidth = 1;
-    out.objectDivergence = 1;
-    out.meter = 1;
-    out.monoMonitor = 1;
     {
         std::lock_guard lock(spatialRenderMutex_);
-        out.headphone = spatialRenderHeadphone_ ? 1u : 0u;
-        out.hrtfPersonalization =
-            (spatialRenderEndpointReady_ && spatialRenderHeadphone_) ? 1u : 0u;
-        out.outputChannels = spatialRenderOutputChannels_;
-        out.renderChannels = spatialRenderHeadphone_ ? 12u : spatialRenderOutputChannels_;
-        out.sampleRate = spatialRenderSampleRate_;
+        if (spatialRenderEndpointReady_ && !ptLane_.Engaged()) {
+            using namespace FFFPlayer::Spatial;
+            const auto& layout = GetLayout(LayoutForChannels(spatialRenderOutputChannels_));
+            const auto end = layout.speakers.begin() + layout.channels;
+            out.outputChannels = layout.channels;
+            out.sampleRate = spatialRenderSampleRate_;
+            out.headphone = spatialRenderHeadphone_ && layout.channels == 2;
+            out.renderChannels = out.headphone ? GetLayout(LayoutId::Layout7_1_4).channels : layout.channels;
+            out.bassManagement = !out.headphone &&
+                std::find(layout.speakers.begin(), end, SpeakerId::LowFrequency) != end;
+            // Parametric HRTF remains available without a measured SOFA file.
+            out.hrtf = out.hrtfPersonalization = out.headphone;
+            out.limiter = out.meter = out.loudness = 1;
+            out.bedPolicy = out.hoa = 1;
+            out.monoMonitor = out.objectWidth = out.objectDivergence = layout.channels > 1;
+        }
     }
-    // Reserved until the corresponding nodes exist; the GUI must not draw them.
-    out.headTracking = 0;
-    out.roomCorrection = 0;
-    out.loudness = 1;
-    out.reserved = 0;
     *capabilities = out;
     return FFFResult::Success;
 }
@@ -5483,6 +5475,16 @@ void PlayerSession::ReleaseSpatialAudioBridge() noexcept {
     RevokeMonitorControls();
     spatialAudioBridge_->Reset();
     spatialAudioBridge_.reset();
+}
+
+void PlayerSession::ClearFallbackSpatialScene() noexcept {
+    if (spatialAudioBridge_) spatialAudioBridge_->ClearSpatialScene();
+    std::scoped_lock lock(spatialElementMutex_, spatialMeterMutex_,
+        spatialElementMeterMutex_, spatialElementLoudnessMutex_);
+    spatialElementsCache_.clear();
+    spatialMeter_ = {};
+    spatialElementMetersCache_.clear();
+    spatialElementLoudnessCache_.clear();
 }
 
 void PlayerSession::PublishSpatialMeter() noexcept {
@@ -7336,10 +7338,11 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         setFailure("The requested stream has the wrong media type.");
         return FFFResult::InvalidArgument;
     }
-    if (!video && FFFPlayer::Spatial::IsLicensedCodec(stream->codecpar->codec_id)) {
-        // Defense in depth: even a caller that forgot the CodecRouter policy
-        // cannot open a Dolby/DTS decoder in this build. The only valid route is
-        // the licensed module host, which never comes through OpenDecoder.
+    if (!video && !licensedNativeFallbackActive_ &&
+        FFFPlayer::Spatial::IsLicensedCodec(stream->codecpar->codec_id)) {
+        // Defense in depth: an accidental caller still cannot open a Dolby/DTS
+        // decoder. The only legitimate native call is the basic path in
+        // TryOpenNativeLicensedDecode, which sets the flag just before this.
         setFailure("This audio codec is authorization-gated; the kernel does not open a decoder for it.");
         return FFFResult::NotSupported;
     }
@@ -8494,12 +8497,11 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
     // before any module negotiates its target rate/channels against it.
     if (audioRenderer_ && audioRenderer_->BitstreamActive()) audioRenderer_.reset();
     if (audioStream_ >= 0) {
-        // Codec policy comes before every decoder attempt. Dolby/DTS (and any
-        // other authorization-gated carrier) must never reach the kernel's
-        // FFmpeg decoder, even when this build happens to contain one: the
-        // kernel is only allowed to route a module's PCM or passthrough. A
-        // module-less build therefore reports the track as locked rather than
-        // decoding it silently.
+        // Codec policy comes before every decoder attempt. Authorization-gated
+        // carriers are first offered to the licensed module. When that route is
+        // missing, refuses the codec, or fails to open, the kernel opens its own
+        // FFmpeg decoder as the basic path; the track stops only when FFmpeg
+        // cannot decode it either.
         const auto codecDecision = FFFPlayer::Spatial::ClassifyCodec(
             format_->streams[audioStream_]->codecpar->codec_id);
         if (codecDecision.route == FFFPlayer::Spatial::CodecRoute::Licensed) {
@@ -8523,13 +8525,20 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
                 auto moduleReason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE;
                 const auto moduleCodecId = static_cast<std::int32_t>(
                     format_->streams[audioStream_]->codecpar->codec_id);
-                if (!EnsureLicensedSpatialModule(moduleCodecId, false, moduleError, moduleReason)) {
-                    BlockLicensedAudioTrack(moduleReason, moduleError.empty()
-                        ? "This track needs an authorized spatial module, but no module route is available."
-                        : moduleError);
-                    licensedSpatialPending_ = false;
-                } else {
+                licensedNativeFallbackActive_ = false;
+                if (EnsureLicensedSpatialModule(moduleCodecId, false, moduleError, moduleReason)) {
                     licensedSpatialPending_ = true;
+                } else {
+                    licensedSpatialPending_ = false;
+                    // The authorized module is the enhanced route; the basic FF
+                    // path must still play the carrier. The track stops only
+                    // when FFmpeg cannot decode it either.
+                    std::string nativeError;
+                    if (!TryOpenNativeLicensedDecode(nativeError, moduleReason)) {
+                        BlockLicensedAudioTrack(moduleReason, moduleError.empty()
+                            ? "The authorized spatial module is unavailable and FFmpeg cannot decode this carrier: " + nativeError
+                            : moduleError + " FFmpeg could not decode this carrier either: " + nativeError);
+                    }
                 }
             }
         } else if (TryOpenIamfAudioDecoder()) {
@@ -10684,18 +10693,25 @@ void PlayerSession::PumpIamfAudio() noexcept {
     // One spatial frame is emitted per decoded frame. Only replace the final
     // libiamf PCM when every frame rendered: a partial replacement would make
     // the element path and the legacy path interleave and double-render.
-    if (!renderedFrames.empty() && renderedFrames.size() == frames.size()) {
+    const bool useElements = !renderedFrames.empty() && renderedFrames.size() == frames.size();
+    if (useElements) {
+        iamfPcmFallback_ = false;
         for (auto& entry : frames) av_frame_free(&entry.first);
         frames = std::move(renderedFrames);
         renderedFrames.clear();
         spatialAudioBridge_->CommitSpatialBatch(programmeObserver_);
         PublishSpatialMeter();
-    } else if (spatialBatch) {
-        spatialAudioBridge_->DiscardSpatialBatch();
+    } else {
+        if (spatialBatch) spatialAudioBridge_->DiscardSpatialBatch();
+        // Empty pumps (including EOF) have no replacement audio. Preserve the
+        // last committed scene until a real PCM batch takes over.
         if (!frames.empty()) {
-            std::scoped_lock lock(spatialElementMeterMutex_, spatialElementLoudnessMutex_);
-            spatialElementMetersCache_.clear();
-            spatialElementLoudnessCache_.clear();
+            ClearFallbackSpatialScene();
+            if (!iamfPcmFallback_) {
+                iamfPcmFallback_ = true;
+                Emit(FFF3FPEvent::DeviceChanged,
+                    "{\"type\":\"audio\",\"iamf\":true,\"fallback\":true,\"fallbackTo\":\"libiamf-pcm\"}");
+            }
         }
     }
     for (auto& entry : renderedFrames) av_frame_free(&entry.first);
@@ -10718,7 +10734,7 @@ void PlayerSession::PumpIamfAudio() noexcept {
     // Publish the element table for the API side. The decoder owns the handles;
     // the cache is a plain copy guarded by spatialElementMutex_, so a host can
     // enumerate elements without touching libiamf from another thread.
-    {
+    if (useElements) {
         std::lock_guard lock(spatialElementMutex_);
         spatialElementsCache_.clear();
         const auto count = iamfDecoder_->ElementCount();
@@ -10766,6 +10782,7 @@ void PlayerSession::PumpIamfAudio() noexcept {
 // layouts); the alternative is silence.
 void PlayerSession::FallBackFromIamf(const std::string& reason) noexcept {
     ReleaseIamfDecoder();
+    ClearFallbackSpatialScene();
     Emit(FFF3FPEvent::DeviceChanged,
         "{\"type\":\"audio\",\"iamf\":true,\"fallback\":true,\"reason\":\"" +
         EscapeJson(reason) + "\"}");
@@ -10786,6 +10803,7 @@ void PlayerSession::FallBackFromIamf(const std::string& reason) noexcept {
 void PlayerSession::ReleaseIamfDecoder() noexcept {
     iamfDecoder_.reset();
     snapshot_.iamfActive = false;
+    iamfPcmFallback_ = false;
     iamfProducedAnyAudio_ = false;
     snapshot_.iamfChannels = 0;
     snapshot_.iamfSoundSystem = -1;
@@ -10798,6 +10816,7 @@ void PlayerSession::ReleaseIamfDecoder() noexcept {
 
 void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {
     licensedSpatialPending_ = false;
+    licensedNativeFallbackActive_ = false;
     if (spatialInput_ != nullptr) spatialInput_->Close();
     spatialInput_.reset();
     if (licensedSpatial_ != nullptr) licensedSpatial_->Close();
@@ -10807,6 +10826,46 @@ void PlayerSession::ReleaseLicensedSpatialDecoder() noexcept {
         licensedSceneCache_ = {};
         licensedSceneValid_ = false;
     }
+}
+
+bool PlayerSession::TryOpenNativeLicensedDecode(std::string& error,
+    const FFF3FPAudioModuleReason moduleReason) noexcept {
+    error.clear();
+    if (format_ == nullptr || audioStream_ < 0 ||
+        audioStream_ >= static_cast<std::int32_t>(format_->nb_streams)) {
+        error = "No audio stream is selected.";
+        return false;
+    }
+    if (!FFFPlayer::Spatial::IsLicensedCodec(
+            format_->streams[audioStream_]->codecpar->codec_id)) {
+        return false;
+    }
+    // One carrier, one owner: drop the module route before the native decoder
+    // starts, so a remaining module host can never receive the same packets.
+    ReleaseLicensedSpatialDecoder();
+    ClearFallbackSpatialScene();
+    if (audioDecoder_ != nullptr) FreeDecoderContext(&audioDecoder_);
+    licensedNativeFallbackActive_ = true;
+    AVCodecContext* decoder = nullptr;
+    if (OpenDecoder(format_, audioStream_, false, &decoder) != FFFResult::Success) {
+        licensedNativeFallbackActive_ = false;
+        error = "FFmpeg has no usable decoder for this licensed audio carrier.";
+        return false;
+    }
+    audioDecoder_ = decoder;
+    // The caller knows why the module route was unusable: a missing module and a
+    // refused authorization are different stories for the host, and the old
+    // hardcoded "module-unavailable" erased that distinction.
+    ClearAudioNeedsModule();
+    Emit(FFF3FPEvent::DeviceChanged,
+        "{\"type\":\"audio\",\"licensed\":true,\"basicPath\":true,"
+        "\"fallbackTo\":\"native-pcm\",\"moduleReason\":" +
+        std::to_string(static_cast<std::uint32_t>(moduleReason)) + "}");
+    UpdateAudioDiagnostics();
+    // Clearing the gate must be visible without waiting for the next poll: the
+    // host banner is driven by this snapshot field.
+    PublishSnapshot();
+    return true;
 }
 
 void PlayerSession::RefreshLicensedSpatialSceneCache() noexcept {
@@ -10862,15 +10921,17 @@ void PlayerSession::OpenPendingLicensedSpatialAudioDecoder() noexcept {
     if (audioRenderer_ == nullptr) return;
     licensedSpatialPending_ = false;
     if (audioStream_ >= 0 && TryOpenLicensedSpatialAudioDecoder()) {
-        audioDecoder_ = nullptr;
+        // Module-owned streams keep the FFmpeg decoder closed; the basic path
+        // leaves its own decoder open for the carrier.
+        if (!licensedNativeFallbackActive_) audioDecoder_ = nullptr;
     } else if (audioStream_ >= 0) {
-        // A module that vanished between probe and stream open must still stop
-        // the track instead of leaving it silently selected with no owner.
+        // The module and FFmpeg both failed; TryOpen... already published the
+        // reason. Stop the track instead of leaving it selected with no owner.
         const auto moduleReason = snapshot_.audioModuleReason == 0
             ? FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED
             : static_cast<FFF3FPAudioModuleReason>(snapshot_.audioModuleReason);
         BlockLicensedAudioTrack(moduleReason,
-            "The authorized spatial module could not open this track.");
+            "The authorized spatial module and the FFmpeg basic path both failed on this track.");
     }
     snapshot_.selectedAudioStream = audioStream_;
 }
@@ -11022,18 +11083,19 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder(const bool preferV1) noex
         decision.route != FFFPlayer::Spatial::CodecRoute::Passthrough) return false;
     if (licensedSpatial_ != nullptr && licensedSpatial_->HasStream()) return true;
     if (spatialInput_ != nullptr && spatialInput_->HasStream()) return true;
+    // The basic FF path already owns this carrier; do not reopen it.
+    if (licensedNativeFallbackActive_ && audioDecoder_ != nullptr) return true;
 
+    // This call attempts the authorized module first. A successful module open
+    // leaves the flag false and owns the carrier; the basic FF path at the end
+    // sets it when the module route is unavailable or failed.
+    licensedNativeFallbackActive_ = false;
     const auto codecId = static_cast<std::int32_t>(
         format_->streams[audioStream_]->codecpar->codec_id);
     licensedModuleCodecId_ = codecId;
     std::string error;
     auto reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE;
-    if (!EnsureLicensedSpatialModule(codecId, preferV1, error, reason)) {
-        MarkAudioNeedsModule(reason, error.empty()
-            ? "This track needs an authorized spatial module, but no module route is available."
-            : error);
-        return false;
-    }
+    const bool moduleReady = EnsureLicensedSpatialModule(codecId, preferV1, error, reason);
 
     const auto* stream = format_->streams[audioStream_];
     const auto* parameters = stream->codecpar;
@@ -11046,96 +11108,119 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder(const bool preferV1) noex
     if (targetChannels == 0) targetChannels = 2;
     if (targetRate == 0) targetRate = 48000;
 
-    // v2 first: the module decodes the carrier into elements and 3FP renders
-    // them through the same SpatialEngine as every open input.
-    if (spatialInput_ != nullptr && spatialInput_->Loaded()) {
-        FFF3FP_SIOpenDesc inputDesc{};
-        inputDesc.size = sizeof(inputDesc);
-        inputDesc.version = FFF3FP_SI_API_VERSION;
-        inputDesc.codecId = codecId;
-        inputDesc.sourceSampleRate = static_cast<std::uint32_t>(
-            std::max(0, parameters->sample_rate));
-        inputDesc.sourceChannels = static_cast<std::uint32_t>(
-            std::max(0, parameters->ch_layout.nb_channels));
-        inputDesc.sourceLayout = static_cast<std::uint32_t>(
-            FFFPlayer::Spatial::LayoutForChannels(inputDesc.sourceChannels));
-        inputDesc.outputSampleRate = targetRate;
-        inputDesc.outputChannels = targetChannels;
-        inputDesc.outputLayout = static_cast<std::uint32_t>(
-            FFFPlayer::Spatial::LayoutForChannels(targetChannels));
-        inputDesc.headphone = targetChannels == 2 ? 1u : 0u;
-        inputDesc.extradata = parameters->extradata;
-        inputDesc.extradataSize = static_cast<std::uint32_t>(
-            std::max(0, parameters->extradata_size));
-        std::string inputError;
-        if (spatialInput_->OpenStream(inputDesc, inputError)) {
-            licensedSpatial_.reset();
-            ClearAudioNeedsModule();
-            RefreshLicensedSpatialSceneCache();
-            std::uint32_t capabilities = 0;
-            std::uint32_t latencyFrames = 0;
-            spatialInput_->GetCapabilities(capabilities);
-            spatialInput_->GetLatency(latencyFrames);
-            Emit(FFF3FPEvent::DeviceChanged,
-                "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"inputV2\":true,\"module\":\"" +
-                EscapeJson(spatialInput_->Name()) + "\",\"codec\":\"" +
-                EscapeJson(decision.family) + "\",\"capabilities\":" +
-                std::to_string(capabilities) + ",\"latencyFrames\":" +
-                std::to_string(latencyFrames) + "}");
-            return true;
+    if (moduleReady) {
+        // v2 first: the module decodes the carrier into elements and 3FP renders
+        // them through the same SpatialEngine as every open input.
+        if (spatialInput_ != nullptr && spatialInput_->Loaded()) {
+            FFF3FP_SIOpenDesc inputDesc{};
+            inputDesc.size = sizeof(inputDesc);
+            inputDesc.version = FFF3FP_SI_API_VERSION;
+            inputDesc.codecId = codecId;
+            inputDesc.sourceSampleRate = static_cast<std::uint32_t>(
+                std::max(0, parameters->sample_rate));
+            inputDesc.sourceChannels = static_cast<std::uint32_t>(
+                std::max(0, parameters->ch_layout.nb_channels));
+            inputDesc.sourceLayout = static_cast<std::uint32_t>(
+                FFFPlayer::Spatial::LayoutForChannels(inputDesc.sourceChannels));
+            inputDesc.outputSampleRate = targetRate;
+            inputDesc.outputChannels = targetChannels;
+            inputDesc.outputLayout = static_cast<std::uint32_t>(
+                FFFPlayer::Spatial::LayoutForChannels(targetChannels));
+            inputDesc.headphone = targetChannels == 2 ? 1u : 0u;
+            inputDesc.extradata = parameters->extradata;
+            inputDesc.extradataSize = static_cast<std::uint32_t>(
+                std::max(0, parameters->extradata_size));
+            std::string inputError;
+            if (spatialInput_->OpenStream(inputDesc, inputError)) {
+                licensedSpatial_.reset();
+                ClearAudioNeedsModule();
+                RefreshLicensedSpatialSceneCache();
+                std::uint32_t capabilities = 0;
+                std::uint32_t latencyFrames = 0;
+                spatialInput_->GetCapabilities(capabilities);
+                spatialInput_->GetLatency(latencyFrames);
+                Emit(FFF3FPEvent::DeviceChanged,
+                    "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"inputV2\":true,\"module\":\"" +
+                    EscapeJson(spatialInput_->Name()) + "\",\"codec\":\"" +
+                    EscapeJson(decision.family) + "\",\"capabilities\":" +
+                    std::to_string(capabilities) + ",\"latencyFrames\":" +
+                    std::to_string(latencyFrames) + "}");
+                return true;
+            }
+            error = inputError.empty()
+                ? "The spatial module could not open this track." : inputError;
+            reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED;
+            spatialInput_->Close();
+            spatialInput_.reset();
         }
-        error = inputError;
-        spatialInput_->Close();
-        spatialInput_.reset();
+
+        // v1: module renders and hands back finished PCM. Reuse anything the
+        // probe already loaded; otherwise load it now (the v2 stream may have
+        // refused this particular track).
+        if (licensedSpatial_ == nullptr || !licensedSpatial_->Loaded()) {
+            std::string pcmError;
+            auto host = std::make_unique<FFFPlayer::Spatial::LicensedSpatialHost>();
+            if (!host->Open(LicensedSpatialModulePathUtf8(), pcmError)) {
+                error = pcmError.empty()
+                    ? "The spatial module could not be loaded." : pcmError;
+                reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED;
+            } else {
+                licensedSpatial_ = std::move(host);
+            }
+        }
+        if (licensedSpatial_ != nullptr) {
+            if (!licensedSpatial_->IsAuthorized(codecId)) {
+                error = std::string(
+                    "The spatial module is present but is not authorized for ") +
+                    decision.family + ".";
+                reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NOT_AUTHORIZED;
+            } else {
+                std::uint32_t route = targetChannels == 2
+                    ? FFF3FP_LS_ROUTE_PCM_BINAURAL : FFF3FP_LS_ROUTE_PCM_BED;
+                FFF3FP_LSStreamDesc desc{};
+                desc.size = sizeof(desc);
+                desc.version = FFF3FP_LS_API_VERSION;
+                desc.codecId = codecId;
+                desc.sampleRate = static_cast<std::uint32_t>(
+                    std::max(0, parameters->sample_rate));
+                desc.sourceChannels = static_cast<std::uint32_t>(
+                    std::max(0, parameters->ch_layout.nb_channels));
+                desc.targetChannels = targetChannels;
+                desc.targetSampleRate = targetRate;
+                desc.route = route;
+                desc.extradata = parameters->extradata;
+                desc.extradataSize = static_cast<std::uint32_t>(
+                    std::max(0, parameters->extradata_size));
+                if (licensedSpatial_->OpenStream(desc, error)) {
+                    spatialInput_.reset();
+                    ClearAudioNeedsModule();
+                    RefreshLicensedSpatialSceneCache();
+                    Emit(FFF3FPEvent::DeviceChanged,
+                        "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"module\":\"" +
+                        EscapeJson(licensedSpatial_->Name()) + "\",\"codec\":\"" +
+                        EscapeJson(decision.family) + "\"}");
+                    return true;
+                }
+                if (error.empty())
+                    error = "The spatial module could not open this track.";
+                reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED;
+            }
+        }
     }
 
-    // v1: module renders and hands back finished PCM. Reuse anything the probe
-    // already loaded; otherwise load it now (the v2 stream may have refused this
-    // particular track).
-    if (licensedSpatial_ == nullptr || !licensedSpatial_->Loaded()) {
-        std::string pcmError;
-        auto host = std::make_unique<FFFPlayer::Spatial::LicensedSpatialHost>();
-        if (!host->Open(LicensedSpatialModulePathUtf8(), pcmError)) {
-            MarkAudioNeedsModule(FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED,
-                pcmError.empty() ? "The spatial module could not be loaded." : pcmError);
-            return false;
-        }
-        licensedSpatial_ = std::move(host);
-    }
-    if (!licensedSpatial_->IsAuthorized(codecId)) {
-        MarkAudioNeedsModule(FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NOT_AUTHORIZED,
-            std::string("The spatial module is present but is not authorized for ") +
-                decision.family + ".");
-        return false;
-    }
+    // Basic FF path: the module is the authorized route, not the only route.
+    // Missing, refused, and failed module openings all fall through here; the
+    // carrier stops only when FFmpeg cannot decode it either.
+    std::string nativeError;
+    if (TryOpenNativeLicensedDecode(nativeError, reason)) return true;
 
-    std::uint32_t route = targetChannels == 2
-        ? FFF3FP_LS_ROUTE_PCM_BINAURAL : FFF3FP_LS_ROUTE_PCM_BED;
-    FFF3FP_LSStreamDesc desc{};
-    desc.size = sizeof(desc);
-    desc.version = FFF3FP_LS_API_VERSION;
-    desc.codecId = codecId;
-    desc.sampleRate = static_cast<std::uint32_t>(std::max(0, parameters->sample_rate));
-    desc.sourceChannels = static_cast<std::uint32_t>(
-        std::max(0, parameters->ch_layout.nb_channels));
-    desc.targetChannels = targetChannels;
-    desc.targetSampleRate = targetRate;
-    desc.route = route;
-    desc.extradata = parameters->extradata;
-    desc.extradataSize = static_cast<std::uint32_t>(std::max(0, parameters->extradata_size));
-    if (!licensedSpatial_->OpenStream(desc, error)) {
-        MarkAudioNeedsModule(FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED,
-            error.empty() ? "The spatial module could not open this track." : error);
-        return false;
-    }
-    spatialInput_.reset();
-    ClearAudioNeedsModule();
-    RefreshLicensedSpatialSceneCache();
-    Emit(FFF3FPEvent::DeviceChanged,
-        "{\"type\":\"audio\",\"spatial\":true,\"licensed\":true,\"module\":\"" +
-        EscapeJson(licensedSpatial_->Name()) + "\",\"codec\":\"" +
-        EscapeJson(decision.family) + "\"}");
-    return true;
+    if (reason == FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE)
+        reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED;
+    if (error.empty())
+        error = "This track needs an authorized spatial module, but no module route is available.";
+    error += " FFmpeg could not decode this carrier either: " + nativeError;
+    MarkAudioNeedsModule(reason, std::move(error));
+    return false;
 }
 
 bool PlayerSession::FallBackFromSpatialInput(const std::string& reason) noexcept {
@@ -11151,7 +11236,8 @@ bool PlayerSession::FallBackFromSpatialInput(const std::string& reason) noexcept
             ? FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED
             : static_cast<FFF3FPAudioModuleReason>(snapshot_.audioModuleReason);
         BlockLicensedAudioTrack(moduleReason,
-            "The spatial module failed on this track and no finished-PCM fallback opened.");
+            "The spatial module failed on this track; neither its finished-PCM "
+            "fallback nor FFmpeg could take over.");
         return false;
     }
     return true;
@@ -11169,8 +11255,8 @@ bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept
                 position, 0, error)) {
             ++snapshot_.decodeErrors;
             // The module's element contract failed mid-track. The same carrier
-            // still has a v1 finished-PCM contract; try it before locking the
-            // track. Never fall through to FFmpeg.
+            // still has a v1 finished-PCM contract, then the basic FF path;
+            // only both failing locks the track.
             FallBackFromSpatialInput(error.empty()
                 ? "The spatial input module failed to decode."
                 : error);
@@ -11597,9 +11683,10 @@ void PlayerSession::FallBackFromPassthrough(const char* reason) noexcept {
         }
     }
 
-    // Restore the PCM owner for this track. Licensed carriers must never go
-    // through OpenDecoder; they use the v2 element input or the v1 finished
-    // PCM route. Native codecs keep the ordinary FFmpeg decoder/shadow.
+    // Restore the PCM owner for this track. Licensed carriers first use the v2
+    // element input or the v1 finished-PCM route; when neither is available the
+    // basic FF path opens the kernel decoder. Native codecs keep the ordinary
+    // FFmpeg decoder/shadow.
     bool decoderReady = audioDecoder_ != nullptr;
     std::string fallbackTo = decoderReady ? "native-pcm" : "none";
     const bool rendererReady = audioRenderer_ != nullptr;
@@ -11609,9 +11696,14 @@ void PlayerSession::FallBackFromPassthrough(const char* reason) noexcept {
             format_->streams[audioStream_]->codecpar->codec_id);
         if (decision.route == FFFPlayer::Spatial::CodecRoute::Licensed) {
             if (TryOpenLicensedSpatialAudioDecoder()) {
-                audioDecoder_ = nullptr;
+                if (licensedNativeFallbackActive_) {
+                    // The basic path left its own decoder open.
+                    fallbackTo = "native-pcm";
+                } else {
+                    audioDecoder_ = nullptr;
+                    fallbackTo = "module-pcm";
+                }
                 decoderReady = true;
-                fallbackTo = "module-pcm";
             }
         } else {
             AVCodecContext* replacement = nullptr;
@@ -11631,9 +11723,9 @@ void PlayerSession::FallBackFromPassthrough(const char* reason) noexcept {
             snapshot_.selectedAudioStream = -1;
         }
         // TryOpenLicensedSpatialAudioDecoder already published the precise module
-        // reason when it failed. Only an otherwise-unexplained dead end needs the
-        // generic passthrough reason; either way the host sees NeedsModule, not a
-        // silent PCM route.
+        // reason when both the module and the basic FF path failed. Only an
+        // otherwise-unexplained dead end needs the generic passthrough reason;
+        // either way the host sees NeedsModule, not a silent PCM route.
         if (snapshot_.audioNeedsModule == 0) {
             MarkAudioNeedsModule(FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_PASSTHROUGH_FAILED,
                 "Passthrough failed and no authorized PCM fallback is available.");
@@ -12810,9 +12902,10 @@ void PlayerSession::DecodePendingPacket(const bool video) noexcept {
         av_packet_free(&packet);
         return;
     }
-    // Licensed spatial module next: it owns the carrier and its element decode.
-    // The kernel must not hand a Dolby/DTS access unit to a decoder it is not
-    // licensed to run.
+    // Licensed spatial module next: while it owns the carrier it also owns the
+    // element decode, so the kernel never sees these access units. It is the
+    // preferred route only -- when it is absent or fails, the packets fall
+    // through to the FFmpeg basic path under the one-owner rule.
     if (!video && HandleLicensedSpatialPacket(packet)) {
         av_packet_free(&packet);
         return;
@@ -13756,6 +13849,19 @@ bool PlayerSession::HandleInternalAudioDecodeFailure(const FFFResult result, std
             licensedSpatial_->Flush(flushError);
         }
         return false;
+    }
+    // A module-owned stream that keeps failing is not the end of the track: the
+    // FFmpeg basic path may still decode this carrier. Try it once before the
+    // track is disabled, and only when the module -- not FFmpeg -- was the owner,
+    // so a failing native decode does not reopen the same decoder in a loop.
+    if (!licensedNativeFallbackActive_) {
+        std::string nativeError;
+        if (TryOpenNativeLicensedDecode(nativeError, moduleReason)) {
+            internalAudioDecodeErrorCount_ = 0;
+            internalAudioFailurePending_ = false;
+            internalAudioFailureResult_ = FFFResult::Success;
+            return true;
+        }
     }
     DisableFailedInternalAudio(result, std::move(message), moduleReason);
     return true;
@@ -15757,8 +15863,9 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
     if (licensedAudioSelected) {
         // Switching onto a licensed track is a module handoff, not an FFmpeg
         // decoder switch. Tear down the previous owner first, then let the host
-        // open the new stream against the live endpoint. On failure the track is
-        // locked; there is deliberately no FFmpeg fallback.
+        // open the new stream against the live endpoint. When the module route is
+        // unusable the FFmpeg basic path takes the carrier; the track is locked
+        // only when both routes fail.
         if (audioDecoder_) FreeDecoderContext(&audioDecoder_);
         ReleaseIamfDecoder();
         // Stop the burst lane before the module host is released: the PT table
@@ -15792,20 +15899,31 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
             ClearAudioNeedsModule();
             ArmPassthroughForTrack(format_->streams[audioStream_]);
         } else if (audioRenderer_ != nullptr) {
-            if (!TryOpenLicensedSpatialAudioDecoder()) audioStream_ = -1;
+            // The module route and the FFmpeg basic path are both attempted here;
+            // a failure means neither could take the carrier.
+            if (!TryOpenLicensedSpatialAudioDecoder()) {
+                const auto failedReason = snapshot_.audioModuleReason == 0
+                    ? FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED
+                    : static_cast<FFF3FPAudioModuleReason>(snapshot_.audioModuleReason);
+                BlockLicensedAudioTrack(failedReason,
+                    "The authorized spatial module and the FFmpeg basic path both failed on this track.");
+            }
         } else {
             // Exclusive mode released the renderer while paused. Wait for the
             // real endpoint negotiation before pinning the module's target, but
-            // module presence/authorization is endpoint-independent: fail the
-            // gate now rather than carrying a track nobody can decode.
+            // module presence/authorization is endpoint-independent: probe now,
+            // and fall back to the FFmpeg basic path when the probe fails.
             std::string moduleError;
             auto moduleReason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE;
             if (!EnsureLicensedSpatialModule(static_cast<std::int32_t>(
                     format_->streams[audioStream_]->codecpar->codec_id), false,
                     moduleError, moduleReason)) {
-                BlockLicensedAudioTrack(moduleReason, moduleError.empty()
-                    ? "This track needs an authorized spatial module, but no module route is available."
-                    : moduleError);
+                std::string nativeError;
+                if (!TryOpenNativeLicensedDecode(nativeError, moduleReason)) {
+                    BlockLicensedAudioTrack(moduleReason, moduleError.empty()
+                        ? "The authorized spatial module is unavailable and FFmpeg cannot decode this carrier: " + nativeError
+                        : moduleError + " FFmpeg could not decode this carrier either: " + nativeError);
+                }
             } else {
                 licensedSpatialPending_ = true;
             }
@@ -17259,4 +17377,3 @@ bool PlayerSession::NormalizeLocalPath(const char* path, std::string& normalized
 bool PlayerSession::NormalizeNetworkPath(const char* path, std::string& normalized, std::string& error) noexcept {
     return NormalizeMediaPath(path, true, normalized, error);
 }
-

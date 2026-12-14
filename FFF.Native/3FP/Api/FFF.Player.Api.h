@@ -518,13 +518,15 @@ struct FFF3FPSnapshot {
     // Appended at the end for the offset reason above.
     std::uint32_t decodeSkipRung;
     std::uint32_t decodeSkipReason;
-    // Authorization-module gate for the selected audio track. The kernel never
-    // decodes a carrier that CodecRouter classifies as licensed; if no authorized
-    // module owns the track, it stops there instead of falling back to FFmpeg.
-    //   audioNeedsModule - 1 when the selected track is licensed and no module
-    //     route is active. Open-coded tracks always report 0.
-    //   audioModuleReason - FFF3FPAudioModuleReason explaining the gate. 0 when
-    //     audioNeedsModule is 0.
+    // Authorization-module gate for the selected audio track. The licensed module
+    // is the preferred route, not the only route: when no authorized module owns
+    // the track the kernel opens its own FFmpeg decoder (the basic path) and
+    // reports that transition through the audio route event.
+    //   audioNeedsModule - 1 only when the selected track is licensed AND both the
+    //     module route and the FFmpeg basic path failed. Open-coded tracks always
+    //     report 0.
+    //   audioModuleReason - FFF3FPAudioModuleReason explaining why the module route
+    //     was not used. 0 when audioNeedsModule is 0.
     std::uint32_t audioNeedsModule;
     std::uint32_t audioModuleReason;
 };

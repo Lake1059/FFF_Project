@@ -66,6 +66,8 @@ public:
     void CommitSpatialBatch();
     void CommitSpatialBatch(const ProgrammeFrameCallback& onReference);
     void DiscardSpatialBatch() noexcept;
+    // Worker-only, after discarding a batch on confirmed spatial fallback.
+    void ClearSpatialScene() noexcept;
 
     // Applies the host-tunable post-stage fields (bass / limiter / HRTF / master
     // trim) on top of the current endpoint geometry. Endpoint fields in `tuning`

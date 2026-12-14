@@ -86,6 +86,9 @@ public:
     // discarded batch produces no callback. Runs without the snapshot mutex.
     void CommitSpatialBatch(const ProgrammeFrameCallback& onReference);
     void DiscardSpatialBatch() noexcept;
+    // Invalidate the published scene and instantaneous meters on route loss.
+    // Call between batches. Programme, monitor controls and DSP history survive.
+    void ClearSpatialScene() noexcept;
     void Reset(bool preserveProgramme = false) noexcept;
     void Flush() noexcept;
 

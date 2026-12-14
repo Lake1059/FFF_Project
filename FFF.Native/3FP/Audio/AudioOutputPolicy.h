@@ -40,11 +40,12 @@ constexpr bool CanUsePassthrough(const bool exclusive, const bool tableInstalled
         codecId != FFF3FP_PT_CODEC_NONE;
 }
 
+// Try FFmpeg after both module routes. Only lock once basic decode fails too.
 constexpr AudioOutputRoute LicensedFallbackRoute(const bool moduleInput,
-    const bool modulePcm) noexcept {
+    const bool modulePcm, const bool nativePcmAvailable = true) noexcept {
     if (moduleInput) return AudioOutputRoute::ModuleInput;
     if (modulePcm) return AudioOutputRoute::ModulePreSpatialized;
-    return AudioOutputRoute::Locked;
+    return nativePcmAvailable ? AudioOutputRoute::NativePcm : AudioOutputRoute::Locked;
 }
 
 // FORCE is all-or-nothing, except when the host explicitly leaves the route

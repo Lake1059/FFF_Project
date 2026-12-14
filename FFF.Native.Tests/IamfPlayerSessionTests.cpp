@@ -19,7 +19,7 @@ bool WaitForState(FFF3FPHandle player, FFF3FPState wanted, int timeoutMs) {
     while (GetTickCount64() < deadline) {
         FFF3FPSnapshot snapshot{};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = 25;
         if (FFF3FP_GetSnapshot(player, &snapshot) == FFFResult::Success &&
             snapshot.state == wanted) return true;
         Sleep(10);
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
 
     FFF3FPSnapshot snapshot{};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 23;
+    snapshot.version = 25;
     result = FFF3FP_GetSnapshot(player, &snapshot);
     std::printf("snapshot=%d iamfActive=%u iamfChannels=%u content=%u\n",
         static_cast<int>(result), snapshot.iamfActive, snapshot.iamfChannels,

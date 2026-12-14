@@ -190,10 +190,33 @@ void PlayerSession::SyncMonitorControls() noexcept {
                     monitorProcessingSnapshot_ = snapshot;
                 }
             } else {
-                std::lock_guard lock(monitorControlMutex_);
-                if (monitorProcessingPreparing_ == prepareRequest) {
-                    monitorProcessingPreparing_ = 0;
-                    monitorProcessingFailed_ = prepareRequest;
+                // A failed (re)prepare must not leave the previous processor in
+                // the chain: the host would report the new request as failed
+                // while the device kept applying an older calibration. Bypass
+                // first, then record the failure and surface why.
+                bool bypassInstalled = false;
+                {
+                    std::lock_guard lock(monitorControlMutex_);
+                    if (monitorProcessingPreparing_ == prepareRequest) {
+                        monitorProcessingPreparing_ = 0;
+                        monitorProcessingFailed_ = prepareRequest;
+                    }
+                    if (monitorProcessingInstalledRequest_ != 0) {
+                        monitorProcessingPrepared_.reset();
+                        monitorProcessingInstalledRequest_ = 0;
+                        monitorProcessingSnapshot_ = {};
+                        monitorProcessingEnabled_ = false;
+                        bypassInstalled = true;
+                    }
+                }
+                if (bypassInstalled) {
+                    (void)audioRenderer_->SetMonitorProcessing(nullptr);
+                    ReportError(FFFResult::InvalidArgument,
+                        error.empty()
+                            ? std::string("The monitor processing configuration could not be applied; device calibration was bypassed instead of keeping the previous filter.")
+                            : std::string("The monitor processing configuration could not be applied (") +
+                                error + "); device calibration was bypassed instead of keeping the previous filter.",
+                        "monitor-processing");
                 }
             }
         }
