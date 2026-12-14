@@ -362,6 +362,7 @@ HRESULT D3D12VideoRenderer::Begin(Slot& slot) noexcept {
     if (FAILED(hr)) return hr;
     Reclaim();
     hr = slot.allocator->Reset();
+    if (SUCCEEDED(hr)) viewportDirty_ = true;
     return FAILED(hr) ? hr : commands_->Reset(slot.allocator.Get(), nullptr);
 }
 
@@ -878,6 +879,29 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         directFence_.Reset();
         av_buffer_unref(&directFrameRef_);
     }
+    // Pure direct-import frame: no CPU planes and no owned-copy work means the
+    // command list below would be submitted empty (the decoder fence waits are
+    // queue operations, not command-list records). Skip the whole
+    // reset/close/execute cycle and issue the queue waits here; the draw's
+    // submission is enqueued afterwards, so the ordering is unchanged. This
+    // removes one full command-list submit per frame from the default path.
+    if (end == 0 && surface && direct && (!elSurface || elDirect)) {
+        if (directFence_ && directFence_->GetCompletedValue() < directFenceValue_)
+            hr = queue_->Wait(directFence_.Get(), directFenceValue_);
+        if (SUCCEEDED(hr) && elSurface && elDirectFence_ &&
+            elDirectFence_->GetCompletedValue() < elDirectFenceValue_)
+            hr = queue_->Wait(elDirectFence_.Get(), elDirectFenceValue_);
+        if (FAILED(hr)) return hr;
+        if (replacePicture) {
+            decodedActive_ = decoded != nullptr;
+            elPacked_ = elSurface != nullptr;
+            ++pictureGeneration_;
+        } else {
+            backdropGeneration_ = 0;
+        }
+        uploadIndex_ = (uploadIndex_ + 1u) % UploadSlots;
+        return hr;
+    }
     if (end == 0 && !surface && !elSurface) return replacePicture ? E_INVALIDARG : S_OK;
     // A 4:4:4/float still can be larger than the two-slot budget. Reuse one slot
     // rather than allocating an equally large second staging buffer on redraw.
@@ -1377,8 +1401,17 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12VideoRenderer::Rtv(const UINT index, const UINT
 void D3D12VideoRenderer::SetViewport(const D3D12_VIEWPORT viewport, const UINT width,
     const UINT height) noexcept {
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
-    commands_->RSSetViewports(1, &viewport);
-    commands_->RSSetScissorRects(1, &scissor);
+    // The command list resets state, so the cache is invalidated in Begin();
+    // within a frame the scale chain and overlay loop often re-issue identical
+    // viewport/scissor pairs, which the driver would otherwise revalidate.
+    if (viewportDirty_ || memcmp(&viewport, &lastViewport_, sizeof(viewport)) != 0 ||
+        memcmp(&scissor, &lastScissor_, sizeof(scissor)) != 0) {
+        commands_->RSSetViewports(1, &viewport);
+        commands_->RSSetScissorRects(1, &scissor);
+        lastViewport_ = viewport;
+        lastScissor_ = scissor;
+        viewportDirty_ = false;
+    }
 }
 
 HRESULT D3D12VideoRenderer::PrepareScale(const Picture& picture,
@@ -1530,17 +1563,39 @@ void D3D12VideoRenderer::RecordScale(const UINT index, UINT& viewOffset, UINT& r
                     std::bit_cast<UINT>(static_cast<float>(dh)), pass.axis, picture.scaleFilter, 0, 0};
                 commands_->SetGraphicsRoot32BitConstants(1, ARRAYSIZE(constants), constants, 0);
                 auto* target = pass.texture.resource.Get();
-                Transition(target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if (p > 0) {
+                    // The previous pass's render target hands back as an SRV exactly
+                    // when this pass's input is promoted to an RT: independent
+                    // resources, so both directions ride in one barrier call.
+                    D3D12_RESOURCE_BARRIER pair[2]{};
+                    auto& back = pair[0];
+                    back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    back.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    back.Transition = {chain.passes[p - 1].texture.resource.Get(),
+                        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    auto& forward = pair[1];
+                    forward.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    forward.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    forward.Transition = {target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+                    commands_->ResourceBarrier(2, pair);
+                } else {
+                    Transition(target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
                 const auto rtv = Rtv(index, rtvOffset++, target);
                 commands_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 SetViewport({0, 0, static_cast<float>(dw), static_cast<float>(dh), 0, 1}, dw, dh);
                 commands_->DrawInstanced(3, 1, 0, 0);
-                Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 view = {target, chain.format};
                 sw = dw;
                 sh = dh;
                 ++stats_.scalePasses;
             }
+            // Hand the final pass's render target back as the picture shader's input.
+            if (chain.count != 0)
+                Transition(chain.passes[chain.count - 1].texture.resource.Get(),
+                    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
         inputs[i] = {chain.passes[chain.count - 1].texture.resource.Get(), chain.format};
     }
@@ -2022,30 +2077,33 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
     }
     hr = Begin(slot);
     if (FAILED(hr)) return hr;
-    if (directNeedsTransition)
-        Transition(directDecoded_.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    if (elDirectSource)
-        Transition(elDirectDecoded_.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // Entry transitions all touch independent resources, so a single
+    // ResourceBarrier call carries them (each call has driver-side validation
+    // cost; the default direct frame previously issued these one by one).
+    const bool elNeedsTransition = picture != nullptr && picture->auxiliary.enabled &&
+        elPacked_ && elTexture_.resource != nullptr;
+    {
+        D3D12_RESOURCE_BARRIER entry[4]{};
+        UINT entryCount = 0;
+        const auto borrowAsSrv = [&](ID3D12Resource* resource) noexcept {
+            if (resource == nullptr) return;
+            auto& barrier = entry[entryCount++];
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        };
+        if (directNeedsTransition) borrowAsSrv(directDecoded_.Get());
+        if (elDirectSource) borrowAsSrv(elDirectDecoded_.Get());
+        if (decodedNeedsTransition) borrowAsSrv(decodedTexture_.resource.Get());
+        if (elNeedsTransition) borrowAsSrv(elTexture_.resource.Get());
+        if (nvidiaActive) borrowAsSrv(nvidiaOutput_);
+        if (entryCount) commands_->ResourceBarrier(entryCount, entry);
+    }
     if (directFallbackPending_) {
         hr = RecordDirectFallbackCopy();
         if (FAILED(hr)) return hr;
     }
-    if (decodedNeedsTransition)
-        Transition(decodedTexture_.resource.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    // The auxiliary surface was left in COMMON by its copy (Upload() always parks it
-    // there); borrow it as an SRV for exactly this draw, the way the base picture is
-    // borrowed above.
-    const bool elNeedsTransition = picture != nullptr && picture->auxiliary.enabled &&
-        elPacked_ && elTexture_.resource != nullptr;
-    if (elNeedsTransition)
-        Transition(elTexture_.resource.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    if (nvidiaActive)
-        Transition(nvidiaOutput_, D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     const auto timing = timestamps_ && index < bufferCount_;
     if (timing) commands_->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * 2);
     UINT viewOffset = 0, rtvOffset = 0;
@@ -2146,7 +2204,10 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
     }
 
     if (!overlays.empty()) {
-        commands_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        // The picture draw above already bound this RTV; only rebind when the
+        // picture was skipped entirely (no OMSetRenderTargets happened yet).
+        if (!picture || skipPicture)
+            commands_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         commands_->SetGraphicsRootSignature(overlayRoot_.Get());
         commands_->SetPipelineState(overlayPipelines_[formatIndex].Get());
         for (const auto& overlay : overlays) {
@@ -2161,32 +2222,47 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
             commands_->DrawInstanced(3, 1, 0, 0);
         }
     }
-    Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, final);
-    if (nvidiaActive)
-        Transition(nvidiaOutput_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    else if (decodedNeedsTransition)
-        // Upload() always begins from COMMON. The shader path borrowed the
-        // decoded texture as an SRV for this draw, so hand it back in the
-        // state the next frame's upload expects instead of leaving it
-        // PIXEL_SHADER_RESOURCE (which made the next COPY_DEST transition
-        // invalid and failed playback after the first frame).
-        Transition(decodedTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    else if (directNeedsTransition)
-        // The direct decoder texture is handed back to COMMON for the next
-        // decode. Leaving it as an SRV makes the decoder's COMMON ->
-        // VIDEO_DECODE_WRITE barrier invalid after the first frame.
-        Transition(directDecoded_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    if (elNeedsTransition)
-        // Same hand-back for the auxiliary surface: its copy always starts from COMMON.
-        Transition(elTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    if (elDirectSource)
-        // Hand the borrowed EL decoder slice back to COMMON for the next decode.
-        Transition(elDirectDecoded_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
+    // Exit transitions: backbuffer hand-back plus every borrowed surface parked
+    // to COMMON for the next decode/upload. Independent resources — one call.
+    {
+        D3D12_RESOURCE_BARRIER exit[5]{};
+        UINT exitCount = 0;
+        const auto park = [&](ID3D12Resource* resource, const D3D12_RESOURCE_STATES before,
+            const D3D12_RESOURCE_STATES after) noexcept {
+            if (resource == nullptr || before == after) return;
+            auto& barrier = exit[exitCount++];
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+        };
+        park(target, D3D12_RESOURCE_STATE_RENDER_TARGET, final);
+        if (nvidiaActive)
+            park(nvidiaOutput_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        else if (decodedNeedsTransition)
+            // Upload() always begins from COMMON. The shader path borrowed the
+            // decoded texture as an SRV for this draw, so hand it back in the
+            // state the next frame's upload expects instead of leaving it
+            // PIXEL_SHADER_RESOURCE (which made the next COPY_DEST transition
+            // invalid and failed playback after the first frame).
+            park(decodedTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        else if (directNeedsTransition)
+            // The direct decoder texture is handed back to COMMON for the next
+            // decode. Leaving it as an SRV makes the decoder's COMMON ->
+            // VIDEO_DECODE_WRITE barrier invalid after the first frame.
+            park(directDecoded_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        if (elNeedsTransition)
+            // Same hand-back for the auxiliary surface: its copy always starts from COMMON.
+            park(elTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        if (elDirectSource)
+            // Hand the borrowed EL decoder slice back to COMMON for the next decode.
+            park(elDirectDecoded_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        if (exitCount) commands_->ResourceBarrier(exitCount, exit);
+    }
     if (timing) {
         commands_->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * 2 + 1);
         commands_->ResolveQueryData(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
