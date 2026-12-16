@@ -24,7 +24,7 @@ distributed 32x32 sample. A sampled error over `1e-3` fails the run.
 Build and run serially from PowerShell:
 
 ```powershell
-cd C:\PLAN\3FCompare\d3d12-opt-wt\tools\3fp-filter-bench
+cd <repo-root>\tools\3fp-filter-bench
 .\build.bat
 .\run.ps1
 ```
@@ -37,18 +37,21 @@ GPU state are stored under `results`.
 ## RTX 4060 Laptop result (2026-12-17)
 
 Three complete serial reruns; the table uses the median of each run's seven-trial
-median per-dispatch time. Transfers are excluded. The full three-run range is in
-`results/summary.csv`.
+median per-dispatch time. The current development copy includes an additional
+repeat for CUDA's downscale case (`0.831 ms`, median 2.357 ms/3) and results are
+stored in the latest `results/3fp_filter_<timestamp>.txt` files. The full range is
+in `results/summary.csv`.
 
 | Source -> destination | CUDA FP32 | D3D12 PS 5.0 baseline | D3D12 CS 6.10 (no matrix ops) |
 |---|---:|---:|---:|
-| 1920x1080 -> 3840x2160 | 2.683 ms | **1.976 ms** | 2.002 ms |
-| 3840x2160 -> 1920x1080 | 0.831 ms | **0.781 ms** | 0.807 ms |
+| 1920x1080 -> 3840x2160 | 2.663 ms | **1.975 ms** | 2.093 ms |
+| 3840x2160 -> 1920x1080 | 2.357 ms | **0.792 ms** | 0.796 ms |
 
-The pixel-shader baseline wins the 2x upscale by about 1.36x over this CUDA
-kernel. For the downscale, CUDA and the D3D12 variants are close; run-to-run
-variation is similar to the small differences. SM 6.10 compute did not produce
-a meaningful gain over the existing PS path.
+The pixel-shader baseline wins the 2x upscale by about 1.35x over this CUDA
+kernel. It also stays about 2.98x faster than this CUDA kernel for the
+downscale case measured in the final development repeat; earlier repeats put
+that difference closer and show more run-to-run variation. SM 6.10 compute did
+not produce a meaningful gain over the existing PS path.
 
 ## Scope and interpretation
 
