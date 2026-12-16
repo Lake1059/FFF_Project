@@ -1,3 +1,6 @@
+# Fourth serial validation run on 2026-12-17 is stored in
+# results/3fp_filter_20261217_062351.txt; it is a development copy, not yet
+# part of the recorded median-of-runs summary.
 Source,Destination,Backend,MedianOf3RunAverage_ms,MinOf3RunAverage_ms,MaxOf3RunAverage_ms,Output_MPixels_s,RelativeTo_PS5_Baseline
 1920x1080,3840x2160,CUDA_FP32,2.682880,2.680800,2.808491,3091.60,1.358
 1920x1080,3840x2160,D3D12_PS5.0_baseline,1.976320,1.975637,1.977003,4196.89,1.000
