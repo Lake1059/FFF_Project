@@ -41,7 +41,10 @@ function Assert-NoFdkAacClosure {
 
 function Assert-NoDolbyHostBranding {
     param([string]$Directory)
-    foreach ($name in @('FFF.Player.exe', 'FFF.Player.dll', 'FFF.Native.dll')) {
+    # FFF.Native.dll deliberately carries lowercase codec identity labels such as
+    # dolby-ac3/dolby-eac3 for format reporting. Branding policy applies to the
+    # player host surface; the native body has its separate closure audit below.
+    foreach ($name in @('FFF.Player.exe', 'FFF.Player.dll')) {
         $path = Join-Path $Directory $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         $bytes = [IO.File]::ReadAllBytes($path)

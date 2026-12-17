@@ -585,6 +585,7 @@ Public Class Form1
         按钮图标.应用(MB_剪辑区间模式, 播放器按钮图标.剪辑区间)
         按钮图标.应用(MB_查看当前媒体信息, 播放器按钮图标.元数据)
         按钮图标.应用(MB_选择流, 播放器按钮图标.流选择)
+        按钮图标.应用(MB_空间音频, 播放器按钮图标.空间音频)
     End Sub
 
     Private Sub 创建图层呈现器()
@@ -1456,6 +1457,10 @@ Public Class Form1
 
     Private Sub MB_选择流_Click(sender As Object, e As EventArgs) Handles MB_选择流.Click
         If Not 正在关闭 Then 流选择器?.显示()
+    End Sub
+
+    Private Sub MB_空间音频_Click(sender As Object, e As EventArgs) Handles MB_空间音频.Click
+        If Not 正在关闭 Then 打开声航模式()
     End Sub
 
     Private Sub MB_查看当前媒体信息_MouseClick(sender As Object, e As MouseEventArgs) Handles MB_查看当前媒体信息.MouseClick

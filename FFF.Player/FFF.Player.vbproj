@@ -121,6 +121,7 @@
     <EmbeddedResource Include="Resources\播放器按钮\剪辑区间.png" LogicalName="FFF.Player.Resources.PlayerButtons.ClipRange.png" />
     <EmbeddedResource Include="Resources\播放器按钮\元数据.png" LogicalName="FFF.Player.Resources.PlayerButtons.Metadata.png" />
     <EmbeddedResource Include="Resources\播放器按钮\流选择.png" LogicalName="FFF.Player.Resources.PlayerButtons.Streams.png" />
+    <EmbeddedResource Include="Resources\播放器按钮\空间音频.png" LogicalName="FFF.Player.Resources.PlayerButtons.SpatialAudio.png" />
   </ItemGroup>
 
   <ItemGroup>
