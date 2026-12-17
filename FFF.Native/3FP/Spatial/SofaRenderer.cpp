@@ -1,44 +1,29 @@
 #include "pch.h"
 #include "3FP/Spatial/SofaRenderer.h"
+#include "3FP/Audio/MonitorFir.h"
 
 #include <cmath>
 #include <filesystem>
 #include <iterator>
-#include <type_traits>
-extern "C" {
-#include <libavfilter/avfilter.h>
-#include <libavfilter/buffersink.h>
-#include <libavfilter/buffersrc.h>
-#include <libavutil/opt.h>
-}
+#include <mysofa.h>
 
 namespace FFFPlayer::Spatial {
 namespace {
-constexpr AVChannelLayout kBus = AV_CHANNEL_LAYOUT_7POINT1POINT4_BACK;
-constexpr AVChannelLayout kStereo = AV_CHANNEL_LAYOUT_STEREO;
 constexpr SpeakerId kOrder[] = {
     SpeakerId::FrontLeft, SpeakerId::FrontRight, SpeakerId::FrontCenter, SpeakerId::LowFrequency,
     SpeakerId::BackLeft, SpeakerId::BackRight, SpeakerId::SideLeft, SpeakerId::SideRight,
     SpeakerId::TopFrontLeft, SpeakerId::TopFrontRight, SpeakerId::TopBackLeft, SpeakerId::TopBackRight
 };
-static_assert(std::size(kOrder) == kBus.nb_channels);
+static_assert(std::size(kOrder) == 12);
+constexpr std::uint32_t kMaxResponseFrames = 4096;
+constexpr float kMatrixGain = 0.5f / 3.4641016151377544f; // 0.5 / sqrt(12)
 
 void Require(bool condition, const char* why) {
     if (!condition) throw std::runtime_error(why);
 }
-void Check(int rc, const char* step) {
-    if (rc >= 0) return;
-    char text[AV_ERROR_MAX_STRING_SIZE]{};
-    av_strerror(rc, text, sizeof(text));
-    throw std::runtime_error(std::string(step) + ": " + text + " (" + std::to_string(rc) + ")");
-}
-const AVFilter* Filter(const char* name) {
-    auto* f = avfilter_get_by_name(name);
-    if (!f) throw std::runtime_error(std::string("Unavailable FFmpeg filter: ") + name);
-    return f;
-}
-// Keep a read-only handle through both builds; don't accept a changed asset
-// between the validation graph and the clean graph used for playback.
+
+// Keep a read-only handle across validation and publication so the model cannot
+// be replaced between the worker's validation pass and the graph it publishes.
 struct Asset {
     HANDLE handle;
     explicit Asset(const wchar_t* name) : handle(CreateFileW(name, GENERIC_READ, FILE_SHARE_READ,
@@ -48,180 +33,128 @@ struct Asset {
 } // namespace
 
 struct SofaRenderer::State {
-    AVFilterGraph* graph = nullptr;
-    AVFilterContext *source = nullptr, *sink = nullptr;
-    AVFrame *input = nullptr, *output = nullptr;
-    std::int64_t position = 0;
+    MonitorFir convolver;
     std::uint32_t rate = 0;
-    // SOFA datasets are authored at one rate (44.1 kHz for the common MIT KEMAR
-    // set). The graph may therefore run sofalizer at its native rate and let
-    // FFmpeg resample on both sides of the node. Resampling makes the sink
-    // produce a variable number of frames per input block, so the renderer
-    // keeps a short stereo FIFO and still hands the caller exactly N frames.
-    std::vector<float> fifo;
-    std::uint32_t fifoFrames = 0;
-    std::uint32_t fifoOffset = 0;
     std::atomic<bool> failed{false};
 
-    ~State() {
-        if (input) av_frame_free(&input);
-        if (output) av_frame_free(&output);
-        if (graph) avfilter_graph_free(&graph);
-    }
-
-    AVFilterContext* Add(const char* name, const std::string& args) {
-        AVFilterContext* node = nullptr;
-        Check(avfilter_graph_create_filter(&node, Filter(name), name, args.c_str(), nullptr, graph), name);
-        return node;
-    }
-
-    void Build(const char* path, std::uint32_t hz) {
+    void Build(const char* data, long dataSize, std::uint32_t hz) {
         rate = hz;
-        graph = avfilter_graph_alloc();
-        Require(graph != nullptr, "Cannot allocate SOFA filter graph");
-        graph->nb_threads = 1;
-        avfilter_graph_set_auto_convert(graph,
-            static_cast<unsigned>(AVFILTER_AUTO_CONVERT_ALL));
-        const auto frequency = std::to_string(rate);
-        char layout[128]{};
-        Check(av_channel_layout_describe(&kBus, layout, sizeof(layout)), "Describe 7.1.4");
-        source = Add("abuffer", "time_base=1/" + frequency + ":sample_rate=" + frequency +
-            ":sample_fmt=flt:channel_layout=" + layout);
-        auto* sofa = avfilter_graph_alloc_filter(graph, Filter("sofalizer"), "sofalizer");
-        Require(sofa != nullptr, "Cannot allocate sofalizer");
-        Check(av_opt_set(sofa, "sofa", path, AV_OPT_SEARCH_CHILDREN), "Set SOFA path");
-        Check(av_opt_set(sofa, "type", "time", AV_OPT_SEARCH_CHILDREN), "SOFA time mode");
-        Check(avfilter_init_str(sofa, nullptr), "Open SOFA asset");
-        auto* format = Add("aformat", "sample_fmts=flt:channel_layouts=stereo:sample_rates=" + frequency);
-        sink = Add("abuffersink", "");
-        Check(avfilter_link(source, 0, sofa, 0), "Link 7.1.4 input");
-        Check(avfilter_link(sofa, 0, format, 0), "Link stereo output");
-        Check(avfilter_link(format, 0, sink, 0), "Link output sink");
-        // FFmpeg inserts the two resamplers around sofalizer; source and sink
-        // remain exactly engine-rate packed 7.1.4 / stereo float.
-        Check(avfilter_graph_config(graph, nullptr), "SOFA native sample rate / layout negotiation");
-        const auto* in = source->outputs[0];
-        const auto* out = sink->inputs[0];
-        Require(in->format == AV_SAMPLE_FMT_FLT && out->format == AV_SAMPLE_FMT_FLT &&
-            in->sample_rate == static_cast<int>(rate) && out->sample_rate == static_cast<int>(rate) &&
-            av_channel_layout_compare(&in->ch_layout, &kBus) == 0 && av_channel_layout_compare(&out->ch_layout, &kStereo) == 0,
-            "SOFA requires engine-rate packed float 7.1.4 -> stereo");
-        input = av_frame_alloc();
-        output = av_frame_alloc();
-        Require(input && output, "Cannot allocate SOFA frames");
-        input->format = AV_SAMPLE_FMT_FLT;
-        input->sample_rate = static_cast<int>(rate);
-        input->ch_layout = kBus;
-        input->nb_samples = static_cast<int>(MaxFrames);
-        Check(av_frame_get_buffer(input, 0), "Allocate SOFA input buffer");
+        int filterLength = 0;
+        int sofaError = MYSOFA_OK;
+        std::unique_ptr<MYSOFA_EASY, decltype(&mysofa_close)> easy(
+            mysofa_open_data(data, dataSize, static_cast<float>(hz), &filterLength, &sofaError), mysofa_close);
+        Require(easy && sofaError == MYSOFA_OK, "Cannot parse or resample SOFA asset");
+        Require(filterLength > 0 && filterLength <= static_cast<int>(kMaxResponseFrames),
+            "SOFA impulse response exceeds 4096-frame limit");
+
+        std::vector<std::vector<std::vector<float>>> matrix(
+            2, std::vector<std::vector<float>>(std::size(kOrder)));
+        std::vector<float> left(static_cast<std::size_t>(filterLength));
+        std::vector<float> right(static_cast<std::size_t>(filterLength));
+        const auto makeDelayedResponse = [this, filterLength](const float* source, float delaySeconds) {
+            Require(std::isfinite(delaySeconds) && delaySeconds >= 0.0f,
+                "SOFA contains an invalid receiver delay");
+            const double delay = static_cast<double>(delaySeconds) * rate;
+            Require(std::isfinite(delay) && delay <= kMaxResponseFrames - filterLength,
+                "SOFA response plus receiver delay exceeds 4096 frames");
+            const auto whole = static_cast<std::size_t>(std::floor(delay));
+            const double fraction = delay - whole;
+            const auto length = static_cast<std::size_t>(filterLength) + whole +
+                (fraction > 1e-7 ? 1u : 0u);
+            std::vector<float> response(length, 0.0f);
+            for (int i = 0; i < filterLength; ++i) {
+                Require(std::isfinite(source[i]) && std::abs(source[i]) <= 8.0f,
+                    "SOFA contains an invalid impulse response");
+                const float value = source[i] * kMatrixGain;
+                response[whole + static_cast<std::size_t>(i)] +=
+                    static_cast<float>(value * (1.0 - fraction));
+                if (fraction > 1e-7) {
+                    response[whole + static_cast<std::size_t>(i) + 1] +=
+                        static_cast<float>(value * fraction);
+                }
+            }
+            return response;
+        };
+
+        for (std::size_t channel = 0; channel < std::size(kOrder); ++channel) {
+            const auto direction = SpeakerPosition(kOrder[channel], LayoutId::Layout7_1_4);
+            const float length = std::sqrt(direction.x * direction.x + direction.y * direction.y +
+                direction.z * direction.z);
+            Require(std::isfinite(length) && length > 0.0f, "Invalid 7.1.4 speaker position");
+            // Engine space is right/up/front; SOFA listener space is front/left/up.
+            const float x = direction.z / length;
+            const float y = -direction.x / length;
+            const float z = direction.y / length;
+            float delayLeft = 0.0f, delayRight = 0.0f;
+            mysofa_getfilter_float(easy.get(), x, y, z, left.data(), right.data(), &delayLeft, &delayRight);
+            matrix[0][channel] = makeDelayedResponse(left.data(), delayLeft);
+            matrix[1][channel] = makeDelayedResponse(right.data(), delayRight);
+        }
+        std::string error;
+        Require(convolver.LoadImpulseResponseMatrix(matrix, hz, error), error.c_str());
     }
 
     const char* Render(const SpatialRenderBuffer& bus, SpatialRenderBuffer& stereo) noexcept {
-        const auto frames = bus.Frames();
-        if (!av_frame_is_writable(input)) return "SOFA retained input beyond block";
-        input->nb_samples = static_cast<int>(frames);
-        input->pts = position;
-        auto* packed = reinterpret_cast<float*>(input->data[0]);
-        for (std::uint32_t c = 0; c < bus.Channels(); ++c) {
-            const auto* plane = bus.Plane(c);
-            for (std::uint32_t i = 0; i < frames; ++i) {
-                if (!std::isfinite(plane[i])) return "Non-finite SOFA input";
-                packed[i * bus.Channels() + c] = plane[i];
+        std::array<const float*, std::size(kOrder)> inputs{};
+        std::array<float*, 2> outputs{stereo.Plane(0), stereo.Plane(1)};
+        for (std::size_t channel = 0; channel < inputs.size(); ++channel) {
+            inputs[channel] = bus.Plane(static_cast<std::uint32_t>(channel));
+            if (!inputs[channel]) return "Missing SOFA input channel";
+            for (std::uint32_t frame = 0; frame < bus.Frames(); ++frame) {
+                if (!std::isfinite(inputs[channel][frame])) return "Non-finite SOFA input";
             }
         }
-        if (av_buffersrc_add_frame_flags(source, input, AV_BUFFERSRC_FLAG_KEEP_REF) < 0)
-            return "SOFA rejected input block";
-        // Resamplers around sofalizer may emit zero, one or several frames per
-        // submitted block. Drain what is ready and carry the remainder.
-        for (int guard = 0; guard < 8; ++guard) {
-            const int rc = av_buffersink_get_frame(sink, output);
-            if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
-            if (rc < 0) return "SOFA filter failed";
-            if (output->sample_rate != static_cast<int>(rate) ||
-                output->format != AV_SAMPLE_FMT_FLT ||
-                av_channel_layout_compare(&output->ch_layout, &kStereo) != 0 || !output->data[0]) {
-                av_frame_unref(output);
-                return "SOFA changed sample rate or stereo layout";
-            }
-            Append(reinterpret_cast<const float*>(output->data[0]),
-                static_cast<std::uint32_t>(output->nb_samples));
-            av_frame_unref(output);
-        }
-        const auto available = (std::min)(frames, fifoFrames);
-        auto* left = stereo.Plane(0);
-        auto* right = stereo.Plane(1);
-        for (std::uint32_t i = 0; i < available; ++i) {
-            const auto index = (fifoOffset + i) * 2u;
-            left[i] = fifo[index];
-            right[i] = fifo[index + 1];
-        }
-        // Startup latency is silence, not a failed take: keep the caller's
-        // fixed block width and let the FIFO fill on the next blocks.
-        for (std::uint32_t i = available; i < frames; ++i) {
-            left[i] = 0.0f;
-            right[i] = 0.0f;
-        }
-        fifoOffset += available;
-        fifoFrames -= available;
-        if (fifoFrames == 0) {
-            fifo.clear();
-            fifoOffset = 0;
-        }
-        position += frames;
-        return nullptr;
+        if (!outputs[0] || !outputs[1]) return "Missing SOFA output channel";
+        return convolver.ProcessMatrix(inputs.data(), inputs.size(), outputs.data(), outputs.size(), bus.Frames())
+            ? nullptr : "SOFA FIR matrix rejected block";
     }
 
-    void Append(const float* data, std::uint32_t frames) {
-        if (frames == 0) return;
-        if (fifoOffset != 0) {
-            fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(fifoOffset) * 2);
-            fifoOffset = 0;
-        }
-        const auto oldFrames = fifoFrames;
-        fifo.resize((static_cast<std::size_t>(oldFrames) + frames) * 2);
-        std::copy_n(data, static_cast<std::size_t>(frames) * 2,
-            fifo.begin() + static_cast<std::ptrdiff_t>(oldFrames) * 2);
-        fifoFrames += frames;
-    }
-
-    // Offline only: reject missing LFE, silent ears, aliased directions and
-    // long tails outside this node's supported response window. Not a claim
-    // of perceptual accuracy or zero acoustic delay.
+    // Offline checks reject silent/aliased channel directions and ensure each
+    // response fits the supported window; they do not claim perceptual accuracy.
     void Validate() {
-        SpatialRenderBuffer bus, stereo;
-        constexpr std::uint32_t window = 4096;
-        std::vector<std::vector<float>> responses;
-        for (std::uint32_t frames : {256u, 1024u, window}) {
-            bus.Resize(12, frames);
-            stereo.Resize(2, frames);
-            bus.Clear();
-            if (const char* reason = Render(bus, stereo)) throw std::runtime_error(reason);
+        constexpr std::uint32_t window = kMaxResponseFrames;
+        std::array<std::vector<float>, std::size(kOrder)> inputData;
+        std::array<std::vector<float>, 2> outputData;
+        std::array<const float*, std::size(kOrder)> inputs{};
+        std::array<float*, 2> outputs{};
+        for (std::size_t i = 0; i < inputData.size(); ++i) {
+            inputData[i].resize(window);
+            inputs[i] = inputData[i].data();
         }
-        for (std::uint32_t c = 0; c < 12; ++c) {
-            bus.Clear();
-            bus.Plane(c)[0] = 0.5f;
-            if (const char* reason = Render(bus, stereo)) throw std::runtime_error(reason);
+        for (std::size_t i = 0; i < outputData.size(); ++i) {
+            outputData[i].resize(window);
+            outputs[i] = outputData[i].data();
+        }
+        std::vector<std::vector<float>> responses;
+        for (std::size_t channel = 0; channel < inputData.size(); ++channel) {
+            for (auto& input : inputData) std::fill(input.begin(), input.end(), 0.0f);
+            for (auto& output : outputData) std::fill(output.begin(), output.end(), 0.0f);
+            inputData[channel][0] = 0.5f;
+            convolver.Reset();
+            Require(convolver.ProcessMatrix(inputs.data(), inputs.size(), outputs.data(), outputs.size(), window),
+                "Cannot validate SOFA response matrix");
             std::vector<float> response;
-            for (std::uint32_t ear = 0; ear < 2; ++ear) {
-                const auto* p = stereo.Plane(ear);
-                if (std::none_of(p, p + window, [](float v) { return std::abs(v) >= 1e-6f; }))
-                    throw std::runtime_error(std::string("Silent SOFA response: ") + SpeakerName(kOrder[c]));
-                response.insert(response.end(), p, p + window);
+            for (std::size_t ear = 0; ear < outputData.size(); ++ear) {
+                const auto* samples = outputData[ear].data();
+                if (std::none_of(samples, samples + window,
+                    [](float value) { return std::abs(value) >= 1e-6f; })) {
+                    throw std::runtime_error(std::string("Silent SOFA response: ") + SpeakerName(kOrder[channel]));
+                }
+                if (!std::all_of(samples, samples + window,
+                    [](float value) { return std::isfinite(value); })) {
+                    throw std::runtime_error("Non-finite SOFA impulse response");
+                }
+                response.insert(response.end(), samples, samples + window);
             }
             for (const auto& prior : responses) {
                 if (std::equal(prior.begin(), prior.end(), response.begin(),
-                    [](float a, float b) { return std::abs(a-b) < 1e-7f; }))
-                    throw std::runtime_error(std::string("Duplicate SOFA response: ") + SpeakerName(kOrder[c]));
+                    [](float a, float b) { return std::abs(a - b) < 1e-7f; })) {
+                    throw std::runtime_error(std::string("Duplicate SOFA response: ") + SpeakerName(kOrder[channel]));
+                }
             }
             responses.push_back(std::move(response));
-            bus.Clear();
-            if (const char* reason = Render(bus, stereo)) throw std::runtime_error(reason);
-            for (std::uint32_t ear = 0; ear < 2; ++ear) {
-                const auto* p = stereo.Plane(ear);
-                Require(std::none_of(p, p + window, [](float v) { return std::abs(v) >= 1e-6f; }),
-                    "SOFA response exceeds supported 4096-frame window");
-            }
         }
+        convolver.Reset();
     }
 };
 
@@ -237,7 +170,8 @@ bool SofaRenderer::Prepare(const std::wstring& absoluteFile, std::uint32_t sampl
         Require(sampleRate == 44100 || sampleRate == 48000 || sampleRate == 96000,
             "SOFA supports 44100, 48000 or 96000 Hz only");
         const auto& layout = GetLayout(LayoutId::Layout7_1_4);
-        Require(layout.channels == std::size(kOrder) && std::equal(std::begin(kOrder), std::end(kOrder), layout.speakers.begin()),
+        Require(layout.channels == std::size(kOrder) &&
+            std::equal(std::begin(kOrder), std::end(kOrder), layout.speakers.begin()),
             "Unsupported 7.1.4 channel order");
         const std::filesystem::path path(absoluteFile);
         Require(absoluteFile.find(L'\0') == std::wstring::npos && path.is_absolute() &&
@@ -248,20 +182,17 @@ bool SofaRenderer::Prepare(const std::wstring& absoluteFile, std::uint32_t sampl
         Require(asset.handle != INVALID_HANDLE_VALUE && GetFileType(asset.handle) == FILE_TYPE_DISK &&
             GetFileSizeEx(asset.handle, &length) && length.QuadPart > 0 && length.QuadPart <= 128ll * 1024 * 1024,
             "SOFA asset missing, inaccessible, empty or larger than 128 MiB");
-        // 3FP delay-loads both libraries; check availability on this worker first.
-        const auto load = [](const wchar_t* dll) { return LoadLibraryW(dll); };
-        std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> util(load(L"avutil-61.dll"), FreeLibrary);
-        std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> filter(load(L"avfilter-12.dll"), FreeLibrary);
-        Require(util && filter, "Missing FFmpeg SOFA runtime or its dependencies");
-        const auto utf8 = path.u8string();
-        const auto* name = reinterpret_cast<const char*>(utf8.c_str());
+        std::vector<char> data(static_cast<std::size_t>(length.QuadPart));
+        DWORD bytesRead = 0;
+        Require(ReadFile(asset.handle, data.data(), static_cast<DWORD>(data.size()), &bytesRead, nullptr) &&
+            bytesRead == data.size(), "Cannot read complete SOFA asset");
         {
             State probe;
-            probe.Build(name, sampleRate);
+            probe.Build(data.data(), static_cast<long>(data.size()), sampleRate);
             probe.Validate();
         }
         auto next = std::make_unique<State>();
-        next->Build(name, sampleRate);
+        next->Build(data.data(), static_cast<long>(data.size()), sampleRate);
         Publish(next.release());
         return true;
     } catch (const std::exception& ex) {
@@ -271,6 +202,11 @@ bool SofaRenderer::Prepare(const std::wstring& absoluteFile, std::uint32_t sampl
 }
 
 void SofaRenderer::Publish(State* next) noexcept {
+    publicationEpoch_.fetch_add(1); // enter odd publication epoch
+    // Ready is an identity-only readiness query: compare this pointer, never
+    // dereference it. Announce next before it can be acquired by Process, so a
+    // render failure cannot be overwritten by a late readiness publication.
+    ready_.store(next);
     // Single-reader hazard pointer. Seq-cst order ensures the reader either
     // protects old before our scan, or observes the replacement on recheck.
     auto* old = current_.exchange(next);
@@ -281,6 +217,7 @@ void SofaRenderer::Publish(State* next) noexcept {
     }
     if (old && old == active) retired_ = old;
     else delete old;
+    publicationEpoch_.fetch_add(1); // publish stable even epoch
 }
 
 void SofaRenderer::CollectRetired() noexcept {
@@ -293,26 +230,37 @@ void SofaRenderer::CollectRetired() noexcept {
 void SofaRenderer::Disable() noexcept { Publish(nullptr); }
 
 bool SofaRenderer::Ready() const noexcept {
-    const auto* state = current_.load();
-    return state && !state->failed.load();
+    return ready_.load() != nullptr;
 }
 
 bool SofaRenderer::Process(const SpatialRenderBuffer& bus, LayoutId layout, std::uint32_t sampleRate,
     SpatialRenderBuffer& stereo) noexcept {
+    const auto epochBefore = publicationEpoch_.load();
     auto* state = current_.load();
     inUse_.store(state);
     const char* reason = nullptr;
     if (!state) reason = "SOFA not configured";
-    else if (state != current_.load()) reason = "SOFA graph changed during block acquisition";
-    else if (state->failed.load()) reason = "SOFA graph invalid; reprepare required";
-    else {
+    // Do not touch state until the hazard pointer and identity have both been
+    // rechecked. The epoch also prevents allocator-reuse ABA if Publish
+    // reclaimed the first pointer before inUse_ was visible.
+    const auto currentAfter = current_.load();
+    const auto epochAfter = publicationEpoch_.load();
+    const bool protectedState = state && !(epochBefore & 1u) &&
+        epochBefore == epochAfter && state == currentAfter;
+    if (state && !protectedState) reason = "SOFA graph changed during block acquisition";
+    else if (protectedState && state->failed.load()) reason = "SOFA graph invalid; reprepare required";
+    else if (protectedState) {
         if (layout != LayoutId::Layout7_1_4 || bus.Channels() != 12 || stereo.Channels() != 2)
             reason = "SOFA requires 7.1.4 input and stereo destination";
         else if (sampleRate != state->rate) reason = "SOFA sample rate changed";
         else if (!bus.Frames() || bus.Frames() > MaxFrames || bus.Frames() != stereo.Frames())
             reason = "Unsupported SOFA frame count";
         else reason = state->Render(bus, stereo);
-        if (reason) state->failed.store(true);
+        if (reason && protectedState) {
+            state->failed.store(true);
+            auto* expected = state;
+            ready_.compare_exchange_strong(expected, nullptr);
+        }
     }
     inUse_.store(nullptr);
     lastError_.store(reason ? reason : "");

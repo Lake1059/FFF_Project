@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     3FP 宿主侧回归编排：VB 控制器/适配器/设置/高级页/外部模块 ABI 套件 + D3D12 seek 压力 +（可选）原生矩阵。
 
@@ -36,7 +36,10 @@ param(
     [switch]$AllNative,
 
     # 可覆盖工程默认的 .NET 目标框架（透传给 dotnet build）。
-    [string]$NetTFM = ""
+    [string]$NetTFM = "",
+
+    # 覆盖 FFmpeg、vcpkg、LibRaw 与 libiamf 的统一依赖根。
+    [string]$NativeDependencyRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -51,6 +54,11 @@ $ScriptDirectory = if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
     Split-Path -Parent $MyInvocation.MyCommand.Path
 } else { $PSScriptRoot }
 $ProjectRoot = [IO.Path]::GetFullPath((Join-Path $ScriptDirectory ".."))
+$NativeDependencyRoot = if ([string]::IsNullOrWhiteSpace($NativeDependencyRoot)) {
+    Join-Path $ProjectRoot ".deps\native"
+} elseif ([IO.Path]::IsPathRooted($NativeDependencyRoot)) {
+    [IO.Path]::GetFullPath($NativeDependencyRoot)
+} else { [IO.Path]::GetFullPath((Join-Path $ProjectRoot $NativeDependencyRoot)) }
 
 $vbFailed = $false
 $seekFailed = $false
@@ -89,6 +97,7 @@ if (-not $SkipVb) {
     $tfmArgs = @()
     if (-not [string]::IsNullOrWhiteSpace($NetTFM)) { $tfmArgs += "-p:NetTFM=$NetTFM" }
     if ($SkipNativeRuntime) { $tfmArgs += "-p:SkipNativeRuntime=true" }
+    $tfmArgs += "-p:NativeDependencyRoot=$NativeDependencyRoot"
 
     & $dotnet.Source build $testProject -c $Configuration --nologo @tfmArgs
     if ($LASTEXITCODE -ne 0) {
@@ -105,13 +114,21 @@ if (-not $SkipVb) {
 
     # 外部模块 ABI 套件不进公开 CI：模块测试依赖内核运行时与假模块，
     # 只在自托管/本地验证，不作为公开发布内容的一部分。
-    foreach ($suite in $vbSuites) {
-        Write-Step "VB 套件：$($suite.Name)"
-        & $exe.FullName $suite.Switch
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "VB 套件 $($suite.Name) 失败（退出码 $LASTEXITCODE）。"
-            $vbFailed = $true
+    $previousNativeDependencyRoot = $env:FFF_NATIVE_DEPENDENCY_ROOT
+    try {
+        $env:FFF_NATIVE_DEPENDENCY_ROOT = $NativeDependencyRoot
+        foreach ($suite in $vbSuites) {
+            Write-Step "VB 套件：$($suite.Name)"
+            & $exe.FullName $suite.Switch
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "VB 套件 $($suite.Name) 失败（退出码 $LASTEXITCODE）。"
+                $vbFailed = $true
+            }
         }
+    } finally {
+        if ($null -eq $previousNativeDependencyRoot) {
+            Remove-Item Env:FFF_NATIVE_DEPENDENCY_ROOT -ErrorAction SilentlyContinue
+        } else { $env:FFF_NATIVE_DEPENDENCY_ROOT = $previousNativeDependencyRoot }
     }
 }
 
@@ -142,7 +159,7 @@ if (-not $SkipSeek) {
             Write-Host "环境前置缺失：seek 压力 runner 不存在：$runner"
             exit $ExitEnvironment
         }
-        python $runner --d3d12
+        python $runner --d3d12 --native-dependency-root $NativeDependencyRoot
         if ($LASTEXITCODE -ne 0) {
             Write-Host "seek 压力回归失败（退出码 $LASTEXITCODE）。"
             $seekFailed = $true
@@ -161,6 +178,7 @@ if ($AllNative) {
 
     $nativeArgs = @("-File", "`"$nativeRunner`"")
     if ($SkipSeek) { $nativeArgs += "-SkipSeek" }
+    $nativeArgs += @("-NativeDependencyRoot", $NativeDependencyRoot)
 
     $pwsh = (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $pwsh) { $pwsh = "powershell.exe" }

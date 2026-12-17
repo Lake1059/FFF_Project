@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "3FP/Audio/WasapiRenderer.h"
+#include "3FP/Audio/AudioPipeline.h"
 #include "3FP/Core/ThreadNaming.h"
 #include "3FP/Audio/MonitorPlaybackSubmission.h"
 
@@ -207,6 +208,7 @@ PlayerWasapiRenderer::PlayerWasapiRenderer(std::wstring endpointId, const bool e
       residentBytes_(0),
       reusableBufferTargetCount_(MaximumReusableAudioBuffers),
       reusableBufferTargetBytes_(MaximumReusableAudioBufferBytes),
+      reusableBufferCapacityLimit_(MaximumReusableAudioBuffers * MaximumReusableAudioBufferBytes),
       resampler_(nullptr),
       inputChannelLayout_{}, inputSampleRate_(0), inputSampleFormat_(-1),
       outputSampleRate_(0), outputChannels_(0), outputBlockAlign_(0), outputBitsPerSample_(0),
@@ -347,6 +349,7 @@ void PlayerWasapiRenderer::Stop() noexcept {
     ClearMonitorProcessingRuntime();
     if (runtimeState_) runtimeState_->monitorProcessingDrained.store(true, std::memory_order_release);
     reusableBuffers_.clear(); queuedBytes_ = 0; residentBytes_ = 0; pendingMediaFrames_ = 0;
+    UpdatePcmPressureLocked();
 }
 
 void PlayerWasapiRenderer::CloseEvents() noexcept {
@@ -511,41 +514,15 @@ void PlayerWasapiRenderer::SetAudioRenderPlug(const FFF3FPAudioRenderPlug* const
     PublishRuntimeDiagnostics();
 }
 
-void PlayerWasapiRenderer::SetAsrTap(std::shared_ptr<AsrAudioTap> tap) noexcept {
-    // Runs on the session worker -- the same thread that calls Enqueue -- so
-    // this swap cannot race a Produce. Held by reference for exactly as long as
-    // it is installed: the session's authoritative shared_ptr can be replaced or
-    // dropped at any time, and the object survives until this copy goes away
-    // (cleared here, or with the renderer at teardown).
-    asrTap_ = std::move(tap);
-}
-
 PlayerWasapiRenderer::BedRoute PlayerWasapiRenderer::SelectBedRoute(const AVFrame* const frame) noexcept {
-    // A licensed module that already produced binaural/bed PCM has done the
-    // spatialization. The kernel must only resample/route that handoff, never
-    // hand it to the bed plug for a second placement.
-    if (frame != nullptr &&
-        av_dict_get(frame->metadata, "FFF3FP_SPATIAL_PROCESSED", nullptr, 0) != nullptr)
-        return BedRoute::Native;
-    if (monoAudio_ || !plugInstalled_.load(std::memory_order_acquire)) return BedRoute::Native;
-    // The seam renders a stereo pair, so it owns the bed only against a 2-channel
-    // endpoint. A multichannel device keeps today's route, unchanged.
-    if (outputChannels_ != 2) return BedRoute::Native;
-    // Product default (2026-11-12): a 2-channel endpoint defaults to binaural and
-    // a multichannel endpoint falls back to the matrix fold-down -- regardless of
-    // the EndpointFormFactor Windows reports, which calls most USB DACs "digital
-    // audio devices" even though their mix format is stereo. The forced policies
-    // still override the default in both directions.
-    if (!BinauralWanted()) return BedRoute::Native;
+    if (frame == nullptr) return BedRoute::Native;
     const auto channels = frame->ch_layout.nb_channels;
-    if (channels <= 0) return BedRoute::Native;
-    // 2.0 already is the device target: the route could only reproduce swr's
-    // passthrough, so it is not a bed and it is never a decline.
-    if (channels == 2) return BedRoute::Native;
-    // Wider than the ABI can describe: the bed struct carries 16 positions, so the
-    // plug is never asked. Reported as a decline -- the seam had this bed and did
-    // not render it -- rather than hidden, which is what made the old field useless.
-    if (channels > static_cast<int>(FFF3FP_AUDIO_PLUG_MAX_CHANNELS)) return BedRoute::Declined;
+    const auto disposition = FFFPlayer::AudioPipeline::PlanBed({frame->nb_samples,
+        channels, av_dict_get(frame->metadata, "FFF3FP_SPATIAL_PROCESSED", nullptr, 0) != nullptr},
+        {monoAudio_, plugInstalled_.load(std::memory_order_acquire), outputChannels_,
+            BinauralWanted(), static_cast<int>(FFF3FP_AUDIO_PLUG_MAX_CHANNELS)});
+    if (disposition == FFFPlayer::AudioPipeline::BedDisposition::Native) return BedRoute::Native;
+    if (disposition == FFFPlayer::AudioPipeline::BedDisposition::Declined) return BedRoute::Declined;
     const BedIdentity identity{frame->sample_rate, channels,
         static_cast<std::int32_t>(frame->format), BedPositionsFingerprint(frame->ch_layout)};
     if (!(identity == plugBedIdentity_)) {
@@ -639,10 +616,9 @@ FFFResult PlayerWasapiRenderer::EnsureBedConverter(const AVFrame* const frame) n
 }
 
 FFFResult PlayerWasapiRenderer::EnsureFoldResampler(const AVFrame* const frame) noexcept {
-    // The frame the plug bailed on must fold exactly the way the body folded it
-    // before the seam existed: same source layout, same device target, same
-    // rematrix layer as EnsureResampler. Hence its own slot -- the plug-fed
-    // resampler_ must not be torn down for a single frame.
+    // This slot only makes the fallback's stereo planes at the source rate. The
+    // final resampler_ remains shared with plug output, preserving one output-rate
+    // phase/history when render() alternates between success and decline.
     const auto inputFormat = static_cast<std::int32_t>(frame->format);
     if (foldResampler_ != nullptr && foldSampleRate_ == frame->sample_rate &&
         foldSampleFormat_ == inputFormat &&
@@ -656,11 +632,9 @@ FFFResult PlayerWasapiRenderer::EnsureFoldResampler(const AVFrame* const frame) 
     foldSampleRate_ = frame->sample_rate;
     foldSampleFormat_ = inputFormat;
     AVChannelLayout outputLayout{};
-    av_channel_layout_default(&outputLayout, outputChannels_);
-    const auto outputFormat = outputFloat_ ? AV_SAMPLE_FMT_FLT :
-        (outputBitsPerSample_ == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_S32);
-    const auto result = swr_alloc_set_opts2(&foldResampler_, &outputLayout, outputFormat,
-        outputSampleRate_, &frame->ch_layout, static_cast<AVSampleFormat>(frame->format),
+    av_channel_layout_default(&outputLayout, 2);
+    const auto result = swr_alloc_set_opts2(&foldResampler_, &outputLayout, AV_SAMPLE_FMT_FLTP,
+        frame->sample_rate, &frame->ch_layout, static_cast<AVSampleFormat>(frame->format),
         frame->sample_rate, 0, nullptr);
     av_channel_layout_uninit(&outputLayout);
     if (result < 0 || foldResampler_ == nullptr) {
@@ -769,12 +743,9 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
     // Refuse loudly instead of interleaving bursts and PCM on one device.
     if (bitstreamActive_) return FFFResult::InvalidState;
     endOfStream_ = false;
-    // ASR tap: the raw decoded bed, ahead of any bed route, fold-down, resample
-    // or gain (FFF.Player.AudioTap.h). One pointer load while the tap is off;
-    // Produce copies and never blocks, so a stalled consumer costs itself
-    // dropped blocks and never playback. Runs on this (session worker) thread,
-    // the only thread that also swaps the tap in via SetAsrTap.
-    if (auto* tap = asrTap_.get()) tap->Produce(frame, position100ns);
+    // Source tapping occurs at the TempoAudio ingress. This sink also receives
+    // resumed tempo output, so tapping here would expose post-tempo PCM instead
+    // of the selected route's input.
     // Enqueue, reset and volume changes are serialized by PlayerSession's worker.
     // Do not take the PCM queue mutex while resampling or applying gain: the
     // WASAPI event thread must be able to take that mutex every device period.
@@ -862,13 +833,14 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
         // plug was shown one channel and said it would not place it.
         if (route == BedRoute::Declined) ++plugFramesDeclined_;
     }
-    // Which slot and which input planes this frame converts. Native and Declined
-    // hand over exactly the decoded bed at the same offset as before this seam
-    // existed; a rendered frame hands over the plug's stereo pair; a frame the plug
-    // bailed on mid-stream folds through its own slot so the plug-fed one survives.
+    // Which input planes this frame converts. Native and Declined retain the
+    // decoded-bed path; a rendered frame hands over the plug's stereo pair. A
+    // per-frame decline first folds to source-rate stereo, then shares resampler_'s
+    // final output-rate history with plug output.
     SwrContext* convert = resampler_;
     std::array<const std::uint8_t*, 64> input{};
     int convertSamples = inputSamples;
+    bool foldPlugFrame = false;
     if (route == BedRoute::Plug && plugProduced > 0) {
         const auto trim = static_cast<int>(std::min<std::int64_t>(skipSamples, plugProduced));
         convertSamples = plugProduced - trim;
@@ -880,7 +852,7 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
         if (route == BedRoute::Plug) {
             const auto folded = EnsureFoldResampler(frame);
             if (folded != FFFResult::Success) return folded;
-            convert = foldResampler_;
+            foldPlugFrame = true;
         }
         const auto inputFormat = static_cast<AVSampleFormat>(frame->format);
         const auto bytesPerSample = av_get_bytes_per_sample(inputFormat);
@@ -895,6 +867,24 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
         for (int plane = 0; plane < inputPlanes; ++plane) {
             input[plane] = frame->extended_data[plane] + byteOffset;
         }
+    }
+    if (foldPlugFrame) {
+        const auto foldCapacity = swr_get_out_samples(foldResampler_, convertSamples);
+        if (foldCapacity <= 0) return FFFResult::FfmpegFailure;
+        bedPlaneStrideFrames_ = static_cast<std::size_t>(foldCapacity);
+        bedPlaneScratch_.resize(2 * bedPlaneStrideFrames_);
+        std::array<std::uint8_t*, 2> foldedOutput{
+            reinterpret_cast<std::uint8_t*>(bedPlaneScratch_.data()),
+            reinterpret_cast<std::uint8_t*>(bedPlaneScratch_.data() + bedPlaneStrideFrames_)};
+        const auto foldedFrames = swr_convert(foldResampler_, foldedOutput.data(), foldCapacity,
+            input.data(), convertSamples);
+        if (foldedFrames < 0) {
+            SetError("FFmpeg failed to fold a declined bed to stereo.");
+            return FFFResult::FfmpegFailure;
+        }
+        convertSamples = foldedFrames;
+        input[0] = foldedOutput[0];
+        input[1] = foldedOutput[1];
     }
     if (convertSamples <= 0) {
         // Only reachable when the plug produced no more frames than the trim asked
@@ -923,12 +913,9 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
     const auto enqueueBytes = gapBytes + converted.size();
     {
         std::lock_guard lock(mutex_);
-        // Dynamic pool: accept every decoded block. A gap larger than the old
-        // hard cap used to reject forever because the timeline never advanced;
-        // that is exactly the failure this replaces. The pool bounds resident PCM
-        // by compacting the oldest content to logical silence, preserving the
-        // timeline and letting the producer keep running. Long gaps allocate no
-        // PCM at all and therefore never consume pool budget.
+        // Accept this whole batch without altering queued PCM. Pressure is a
+        // signal to the session before its next producer batch, so a single batch
+        // may exceed the soft budget. Genuine timestamp gaps allocate no PCM.
         AudioChunk chunk;
         chunk.silenceBytes = gapBytes;
         chunk.bytes = std::move(converted);
@@ -950,7 +937,7 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
         queue_.push_back(std::move(chunk));
         producedTimelineFrames_ += gapFrames + static_cast<std::uint64_t>(frames);
         if (frames > 0) hasSubmittedAudio_ = true;
-        CompactPoolLocked();
+        UpdatePcmPressureLocked();
     }
     PublishRuntimeDiagnostics();
     if (controlEvent_ != nullptr) SetEvent(controlEvent_);
@@ -1103,13 +1090,17 @@ FFFResult PlayerWasapiRenderer::Finish() noexcept {
             // The device cancels its own EOS state when it consumes this PCM.
             if (runtimeState_) runtimeState_->monitorProcessingDrained.store(false, std::memory_order_release);
             producedTimelineFrames_ += static_cast<std::uint64_t>(frames);
-            CompactPoolLocked();
+            UpdatePcmPressureLocked();
         }
     } catch (...) {
         SetError("Could not drain the audio resampler.");
         return FFFResult::NativeFailure;
     }
-    endOfStream_ = true;
+    {
+        std::lock_guard lock(mutex_);
+        endOfStream_ = true;
+        UpdatePcmPressureLocked();
+    }
     PublishRuntimeDiagnostics();
     if (controlEvent_ != nullptr) SetEvent(controlEvent_);
     return FFFResult::Success;
@@ -1147,6 +1138,7 @@ void PlayerWasapiRenderer::Reset(const std::int64_t position100ns, const bool pr
         // A-07: release the deque's peak block capacity on seek as well.
         std::deque<AudioChunk>{}.swap(queue_);
         queuedBytes_ = 0; residentBytes_ = 0; timelineAnchored_ = false; producedTimelineFrames_ = 0;
+        UpdatePcmPressureLocked();
         lastQueuedProcessing_.reset();
         ++processingSegment_; // The device handles ResetDevice on its reset wakeup.
         processingQueuedChunks_ = 0;
@@ -1303,44 +1295,57 @@ std::uint64_t PlayerWasapiRenderer::DiscontinuityCount() const noexcept { return
 std::uint64_t PlayerWasapiRenderer::InsertedSilenceFrames() const noexcept { return insertedSilenceFrames_.load(); }
 std::uint64_t PlayerWasapiRenderer::DroppedOverlapFrames() const noexcept { return droppedOverlapFrames_.load(); }
 
-void PlayerWasapiRenderer::CompactPoolLocked() noexcept {
-    const auto limit = pcmPoolLimitBytes_.load(std::memory_order_relaxed);
-    if (limit == 0 || residentBytes_ <= limit) return;
-    // Hysteresis: once the ceiling is crossed, drain back to the adaptive target
-    // rather than stopping at the ceiling and compacting again on the next block.
-    const auto target = pcmTargetBytes_ == 0 ? limit
-        : (std::min)(pcmTargetBytes_, limit);
-    const auto blockAlign = std::max<std::size_t>(outputBlockAlign_, 1);
-    // Oldest first: the front is the audio about to be heard, while the newest
-    // blocks are the live edge a stalled producer just added. Silencing the oldest
-    // preserves the most recent decode and, crucially, the media timeline.
-    for (auto& chunk : queue_) {
-        if (residentBytes_ <= target) break;
-        if (chunk.offset >= chunk.bytes.size()) continue;
-        const auto remaining = chunk.bytes.size() - chunk.offset;
-        chunk.silenceBytes += remaining;   // timeline duration is preserved
-        chunk.offset = chunk.bytes.size();
-        residentBytes_ -= remaining;
-        pcmPoolCompactedFrames_.fetch_add(
-            static_cast<std::uint64_t>(remaining / blockAlign), std::memory_order_relaxed);
-        // Return the block to the reuse pool when it fits; otherwise actually
-        // release it. clear() alone leaves the peak allocation resident.
-        if (chunk.bytes.capacity() <= reusableBufferTargetBytes_ &&
-            reusableBuffers_.size() < reusableBufferTargetCount_) {
-            try { reusableBuffers_.push_back(std::move(chunk.bytes)); } catch (...) {}
-        }
-        if (!chunk.bytes.empty() || chunk.bytes.capacity() != 0)
-            std::vector<std::uint8_t>{}.swap(chunk.bytes);
-        chunk.offset = 0;   // duration now lives entirely in silenceBytes
+void PlayerWasapiRenderer::UpdatePcmPressureLocked() noexcept {
+    const auto high = pcmPoolLimitBytes_.load(std::memory_order_relaxed);
+    if (high == 0) {
+        pcmFeedBlocked_ = false;
+        return;
     }
+    // Compute floor(high * 3 / 4) without overflowing even at UINT64_MAX.
+    const auto fallbackLow = (high / 4) * 3 + (high % 4) * 3 / 4;
+    const auto low = pcmTargetBytes_ == 0 ? fallbackLow
+        : (std::min)(pcmTargetBytes_, fallbackLow);
+    if (residentBytes_ >= high) pcmFeedBlocked_ = true;
+    else if (residentBytes_ <= low) pcmFeedBlocked_ = false;
+}
+
+void PlayerWasapiRenderer::TrimReusableBuffersLocked() noexcept {
+    auto available = reusableBufferCapacityLimit_;
+    std::size_t retained = 0;
+    for (auto buffer = reusableBuffers_.begin(); buffer != reusableBuffers_.end();) {
+        const auto capacity = buffer->capacity();
+        if (capacity == 0 || capacity > reusableBufferTargetBytes_ ||
+            retained >= reusableBufferTargetCount_ || capacity > available) {
+            buffer = reusableBuffers_.erase(buffer);
+        } else {
+            available -= capacity;
+            ++retained;
+            ++buffer;
+        }
+    }
+}
+
+void PlayerWasapiRenderer::CacheReusableBufferLocked(std::vector<std::uint8_t>& bytes) noexcept {
+    const auto capacity = bytes.capacity();
+    if (capacity == 0 || capacity > reusableBufferTargetBytes_ ||
+        reusableBuffers_.size() >= reusableBufferTargetCount_) return;
+    auto available = reusableBufferCapacityLimit_;
+    for (const auto& buffer : reusableBuffers_) {
+        if (buffer.capacity() > available) return;
+        available -= buffer.capacity();
+    }
+    if (capacity > available) return;
+    bytes.clear();
+    // Recycling is optional. An idle-cache allocation failure must not terminate
+    // the noexcept device thread or interrupt consumption of already queued PCM.
+    try { reusableBuffers_.push_back(std::move(bytes)); } catch (...) {}
 }
 
 void PlayerWasapiRenderer::SetPcmBudgetBytes(const std::uint64_t poolLimitBytes,
     const std::uint64_t targetBytes) noexcept {
     std::lock_guard lock(mutex_);
-    // The target is the adaptive low-load watermark; the ceiling is the point at
-    // which the pool starts compacting. Never let a caller set a ceiling below
-    // the watermark, or every enqueue would immediately silence itself.
+    // Preserve enough admission room for the requested target/preroll. Changing
+    // this soft budget never edits queued PCM, even when it is already over high.
     pcmTargetBytes_ = targetBytes;
     const auto effectiveLimit = poolLimitBytes == 0 ? 0
         : (std::max)(poolLimitBytes, targetBytes);
@@ -1349,21 +1354,27 @@ void PlayerWasapiRenderer::SetPcmBudgetBytes(const std::uint64_t poolLimitBytes,
         // Unbounded: restore the historical 8 x 1 MiB reuse pool.
         reusableBufferTargetCount_ = MaximumReusableAudioBuffers;
         reusableBufferTargetBytes_ = MaximumReusableAudioBufferBytes;
-        return;
+        reusableBufferCapacityLimit_ = MaximumReusableAudioBuffers * MaximumReusableAudioBufferBytes;
+    } else {
+        const auto align = outputBlockAlign_ == 0
+            ? std::size_t{1} : static_cast<std::size_t>(outputBlockAlign_);
+        // Retain the adaptive cache shape, but clamp its block size and depth to
+        // the budget as well as checking actual total vector capacity on return.
+        const auto perBlock = (std::min<std::uint64_t>)(effectiveLimit,
+            std::max<std::size_t>(MaximumReusableAudioBufferBytes, align * 4096u));
+        const auto depth = effectiveLimit / (perBlock * 4u);
+        reusableBufferTargetBytes_ = static_cast<std::size_t>(perBlock);
+        reusableBufferTargetCount_ = static_cast<std::size_t>((std::min)(
+            std::clamp<std::uint64_t>(depth, 2, 16), effectiveLimit / perBlock));
+        reusableBufferCapacityLimit_ = effectiveLimit;
     }
-    // A-06: scale the reuse pool to the ceiling. Block size floors at 1 MiB and
-    // grows with the device block alignment (blockAlign * 4096); pool depth is
-    // the ceiling divided by four block sizes, clamped to [2,16]. If the device is
-    // not open yet outputBlockAlign_ is 0 and the block size falls back to 1 MiB.
-    const auto align = outputBlockAlign_ == 0
-        ? std::size_t{1} : static_cast<std::size_t>(outputBlockAlign_);
-    const auto perBlock = std::max<std::size_t>(MaximumReusableAudioBufferBytes, align * 4096u);
-    const auto depth = std::max<std::uint64_t>(effectiveLimit / (perBlock * 4u), 1ULL);
-    reusableBufferTargetBytes_ = perBlock;
-    reusableBufferTargetCount_ = static_cast<std::size_t>(std::clamp(depth, 2ULL, 16ULL));
-    // A lower ceiling takes effect immediately; a higher one simply gives the
-    // producer more room before the next compaction.
-    CompactPoolLocked();
+    TrimReusableBuffersLocked();
+    UpdatePcmPressureLocked();
+}
+
+bool PlayerWasapiRenderer::PcmFeedBlocked() const noexcept {
+    std::lock_guard lock(mutex_);
+    return pcmFeedBlocked_;
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmHardCapBytes() const noexcept {
@@ -1371,13 +1382,13 @@ std::uint64_t PlayerWasapiRenderer::PcmHardCapBytes() const noexcept {
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmCapRejectedFrames() const noexcept {
-    // Legacy name: there is no longer an enqueue rejection path. Report the
-    // frames the dynamic pool compacted so old diagnostics stay meaningful.
-    return pcmPoolCompactedFrames_.load(std::memory_order_relaxed);
+    // Compatibility only: pressure does not reject the current producer batch.
+    return 0;
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmPoolCompactedFrames() const noexcept {
-    return pcmPoolCompactedFrames_.load(std::memory_order_relaxed);
+    // Compatibility only: real PCM is never converted to logical silence.
+    return 0;
 }
 
 std::size_t PlayerWasapiRenderer::ResidentPcmBytes() const noexcept {
@@ -2034,16 +2045,13 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
                 }
                 if (chunk.silenceBytes == 0 && chunk.offset == chunk.bytes.size()) {
                     if (chunk.processingCounted) --processingQueuedChunks_;
-                    if (chunk.bytes.capacity() <= reusableBufferTargetBytes_ &&
-                        reusableBuffers_.size() < reusableBufferTargetCount_) {
-                        chunk.bytes.clear();
-                        reusableBuffers_.push_back(std::move(chunk.bytes));
-                    }
+                    CacheReusableBufferLocked(chunk.bytes);
                     queue_.pop_front();
                 }
             }
             queuedBytes_ -= copied;
             residentBytes_ = pcmCopied >= residentBytes_ ? 0 : residentBytes_ - pcmCopied;
+            UpdatePcmPressureLocked();
         }
         const bool packetEndsProgramme = endOfStream_.load() &&
             (bitstreamActive_ ? bitstreamQueuedBytes_ == 0 : queuedBytes_ == 0);

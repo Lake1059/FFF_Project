@@ -4,6 +4,7 @@
 #include "3FP/Api/FFF.Player.AudioRenderPlug.h"
 #include "3FP/Api/FFF.Player.AudioPassthrough.h"
 #include "3FP/Audio/WasapiRenderer.h"
+#include "3FP/Audio/AsrAudioTap.h"
 #include "3FP/Audio/AudioPassthrough.h"
 #include "3FP/Core/AvifItemProbe.h"
 #include "3FP/Core/AvifTileGridComposer.h"
@@ -443,6 +444,7 @@ private:
     void TryReleaseAudioAfterVideoPresentation() noexcept;
     void ReleaseAudioWithoutVideo() noexcept;
     void ApplyAudioPlaybackPause(bool playing) noexcept;
+    void ResumeInputAfterDirectRead(bool directRead, int result) noexcept;
     bool PresentAudioBoundary() noexcept;
     void DoOpen(std::string pathUtf8, bool networkInput = false,
         std::uint64_t inputGeneration = 0) noexcept;
@@ -502,6 +504,9 @@ private:
         std::int64_t offset100ns) noexcept;
     FFFResult RecreateAudioRenderer(const std::wstring& endpointId, bool exclusive,
         bool paused, std::string& error) noexcept;
+    // True when any current route can provide output even if it does not use an
+    // FFmpeg AVCodecContext (IAMF and authorized module-owned streams included).
+    bool HasAudioOutputSource() const noexcept;
     void SuspendAudioRenderer(bool releaseExclusive) noexcept;
     FFFResult ResumeAudioRenderer() noexcept;
     bool RecoverAudioDevice() noexcept;
@@ -522,6 +527,7 @@ private:
     // Frees a decoder and releases any per-context hardware-format selection
     // still referenced by FFmpeg's lazy get_format callback.
     void FreeDecoderContext(AVCodecContext** context) noexcept;
+    void FlushDecoderContext(AVCodecContext* context) noexcept;
     FFFResult OpenHardwareVideoDecoder(AVFormatContext* format, std::int32_t streamIndex,
         AVCodecContext** decoder, std::string* failureReason = nullptr) noexcept;
     // The one hardware gate: feed the stream's first packets through a decoder that
@@ -617,7 +623,8 @@ private:
     void BuildImageInfo(FFF3FPImageInfo& info) noexcept;
     FFFResult LoadCoverArt() noexcept;
     FFFResult DecodePacket(AVCodecContext* decoder, AVPacket* packet, bool video,
-        AVFormatContext* owner) noexcept;
+        AVFormatContext* owner, bool receiveOnly = false, bool* reachedEof = nullptr,
+        bool* packetAccepted = nullptr) noexcept;
     FFFResult QueueSoftwareVideoDecode(AVPacket* packet) noexcept;
     void SoftwareVideoDecodeWorker(AVCodecContext* decoder) noexcept;
     bool SoftwareVideoDecodePending() noexcept;
@@ -650,6 +657,11 @@ private:
     void ClearPendingPackets() noexcept;
     static void ClearPacketQueue(std::deque<AVPacket*>& queue, std::size_t& bytes) noexcept;
     void DecodePendingPacket(bool video) noexcept;
+    bool AudioNeedsData() const noexcept;
+    bool PumpPendingAudioOutput() noexcept;
+    bool PumpLicensedSpatialOutput() noexcept;
+    bool PumpTempoOutput() noexcept;
+    void ResolveAudioPrerollPressure() noexcept;
     void NormalizeVideoFrameTimestamp(AVFrame* frame) noexcept;
     std::int64_t VideoFramePosition(const AVFrame* frame) const noexcept;
     void PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
@@ -1119,6 +1131,9 @@ private:
     // describe()/pack(), and writes bursts straight into the renderer's
     // bitstream queue. Falls back on any module or endpoint failure.
     bool HandlePassthroughPacket(const AVPacket* packet) noexcept;
+    bool DrainPassthroughParser() noexcept;
+    bool PackPassthroughAccessUnit(const std::uint8_t* data, int size,
+        std::int64_t pts, std::int64_t duration) noexcept;
     // describe() success path: recreate the renderer in exclusive non-PCM mode
     // with the module's format decision and flip the lane to engaged.
     bool EngagePassthrough(const std::uint8_t* firstFrame, std::uint32_t firstFrameSize) noexcept;
@@ -1151,6 +1166,7 @@ private:
     std::vector<std::uint8_t> ptBurstBuffer_;
     AVCodecParserContext* ptParser_ = nullptr;
     AVCodecContext* ptParserCodecCtx_ = nullptr;   // parser-only scratch, never opened
+    bool ptParserDrained_ = false;
     std::uint32_t ptParserCodecId_ = 0;            // FFF3FPAudioPassthroughCodec the parser is for
     int ptParserAvCodecId_ = -1;                   // AVCodecID the parser was built for (seek rebuild)
     // Armed without engagement yet: the first complete frame feeds describe().
@@ -1273,17 +1289,17 @@ private:
     // ASR audio tap (FFF.Player.AudioTap.h). A shared_ptr rather than the plug's
     // copied struct: the host's pump thread can be inside FFF3FP_ReadAudioTap --
     // holding its own reference -- at the moment a DisableAudioTap drops the
-    // session's, and the object must outlive that call. The renderer borrows a
-    // reference installed on the worker thread (SetAsrTap), which is what makes
-    // a device switch safe without a retire list. asrTapMutex_ guards only the
-    // pointer swaps (API thread) and the copy-outs (worker / API thread); the
-    // audio path never takes it.
+    // session's, and the object must outlive that call. The worker owns its
+    // producer reference independently of replaceable output renderers, so a
+    // device switch needs no retire list. asrTapMutex_ guards only the pointer
+    // swaps (API thread) and the copy-outs (worker / API thread); the audio path
+    // never takes it.
     mutable std::mutex asrTapMutex_;
     std::shared_ptr<AsrAudioTap> asrTap_;
     std::shared_ptr<class AsrAudioReadAhead> asrAhead_;
     std::shared_ptr<class AsrAudioReadAhead> asrAheadWorker_;
-    // Worker-owned reference for shadow decode. Only the worker changes it,
-    // so Produce takes no mutex and API replacement cannot release its ring.
+    // Worker-owned reference for source PCM and shadow decode. Only the worker
+    // changes it, so Produce takes no mutex and API replacement cannot release it.
     std::shared_ptr<AsrAudioTap> asrTapWorker_;
     // Shadow-decode failure policy: TrueHD/DTS-HD opened mid-stream error on
     // every AU until the next major sync, so the threshold is deliberately wide.
@@ -1718,8 +1734,25 @@ private:
     bool draining_;
     bool demuxEnded_;
     bool audioDecoderDrained_;
+    // Decoder/source EOF and the final programme/tempo/resampler tail are
+    // separate phases. audioDecoderDrained_ remains the completed-output flag
+    // consumed by the playback clock and Ended transition.
+    bool audioSourceDrained_ = false;
+    bool audioDecoderFlushSent_ = false;
+    bool audioOutputFinalizationStarted_ = false;
+    bool moduleAudioOutputPending_ = false;
+    bool moduleAudioDrainSent_ = false;
+    // FFmpeg retains the remainder of an accepted packet while PCM is full.
+    bool audioDecoderOutputPending_ = false;
+    bool externalAudioDecoderOutputPending_ = false;
     bool externalAudioDrained_;
+    bool externalAudioInputEnded_ = false;
+    bool externalAudioSourceDrained_ = false;
+    bool externalAudioDecoderFlushSent_ = false;
     bool audioClockFinished_;
+    bool tempoOutputPending_ = false;
+    bool tempoEofSent_ = false;
+    bool tempoDrained_ = false;
     bool staticImage_;
     // A tiled still image: several tile streams that only become the picture once
     // they are placed on the grid's canvas. Set at open from the tile grid group.

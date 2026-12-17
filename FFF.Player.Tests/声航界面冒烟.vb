@@ -10,10 +10,6 @@ Imports System.Windows.Forms
 
 ''' <summary>声航窗口的离屏冒烟：不接播放器，只验证窗口能构建、舞台能绘制、增益控件按路由禁用。</summary>
 Friend Module 声航界面冒烟
-    <DllImport("user32.dll")>
-    Private Function SetForegroundWindow(hWnd As IntPtr) As Boolean
-    End Function
-
     Friend Function 运行() As Integer
         Dim 失败 As Integer = 0
         ' 与播放器一致：按 PerMonitorV2 建窗，否则 150% 缩放下窗口与截图都会错位。
@@ -26,12 +22,23 @@ Friend Module 声航界面冒烟
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException)
         ' 测试进程不跑 Application.Run；手动装同步上下文，LakeUI 的 PrecisionTimer 才会走异步 Join。
         SynchronizationContext.SetSynchronizationContext(New WindowsFormsSynchronizationContext())
+        失败 += 验证离屏绘制拒绝空白()
         ' LakeUI 控件走 GPU 绘制；测试进程没有 MyApplication_Startup，先手动选定后端。
+        Dim Direct3D11请求成功 = False
         Try
-            LakeUI.GlobalOptions.SetRenderBackendAsync(LakeUI.RenderBackend.Direct3D11).
+            Dim 后端结果 = LakeUI.GlobalOptions.SetRenderBackendAsync(LakeUI.RenderBackend.Direct3D11).
                 GetAwaiter().GetResult()
+            Direct3D11请求成功 = 后端结果 = LakeUI.BackendSelectionResult.AlreadyActive OrElse
+                后端结果 = LakeUI.BackendSelectionResult.Switched OrElse
+                后端结果 = LakeUI.BackendSelectionResult.SelectedForStartup
+            Console.WriteLine($"INFO LakeUI Direct3D11 请求结果={后端结果}")
+            If Not Direct3D11请求成功 Then
+                Console.WriteLine($"FAIL LakeUI Direct3D11 后端请求未成功：{后端结果}")
+                失败 += 1
+            End If
         Catch ex As Exception
-            Console.WriteLine($"WARN LakeUI 后端初始化失败：{ex.Message}")
+            Console.WriteLine($"FAIL LakeUI Direct3D11 后端初始化失败：{ex.Message}")
+            失败 += 1
         End Try
         ' 托管结构与 C 侧 FFF3FPSpatialRenderConfig/Capabilities/Meter 必须逐字节一致。
         If Marshal.SizeOf(Of 原生空间渲染配置)() <> 80 Then
@@ -105,9 +112,20 @@ Friend Module 声航界面冒烟
             窗口.Show()
             For i = 1 To 40
                 Application.DoEvents()
-                If LakeUI.GlobalOptions.ActiveBackend.HasValue Then Exit For
+                If LakeUI.GlobalOptions.ActiveBackend.HasValue AndAlso
+                    LakeUI.GlobalOptions.ActiveBackend.Value = LakeUI.RenderBackend.Direct3D11 Then Exit For
                 Thread.Sleep(100)
             Next
+            If Not Direct3D11请求成功 OrElse
+                Not LakeUI.GlobalOptions.ActiveBackend.HasValue OrElse
+                LakeUI.GlobalOptions.ActiveBackend.Value <> LakeUI.RenderBackend.Direct3D11 Then
+                Dim 实际后端 = If(LakeUI.GlobalOptions.ActiveBackend.HasValue,
+                    LakeUI.GlobalOptions.ActiveBackend.Value.ToString(), "未激活")
+                Console.WriteLine($"FAIL LakeUI 后端未就绪：请求成功={Direct3D11请求成功} 实际={实际后端} 期望=Direct3D11")
+                失败 += 1
+            Else
+                Console.WriteLine($"PASS LakeUI GPU 后端：请求成功={Direct3D11请求成功} 实际={LakeUI.GlobalOptions.ActiveBackend.Value}")
+            End If
             Application.DoEvents()
             窗口.刷新场景()
             Application.DoEvents()
@@ -168,14 +186,7 @@ Friend Module 声航界面冒烟
                 失败 += 1
             End If
 
-            Dim 图 As New Bitmap(窗口.ClientSize.Width, 窗口.ClientSize.Height)
-            Using g = Graphics.FromImage(图)
-                g.CopyFromScreen(窗口.PointToScreen(Point.Empty), Point.Empty, 窗口.ClientSize)
-            End Using
-            Dim 路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-ui.png")
-            图.Save(路径, ImageFormat.Png)
-            图.Dispose()
-            Console.WriteLine($"声航界面截图：{路径}")
+            失败 += 保存离屏截图(窗口, 窗口.场景页控件, "soundscape-ui.png")
             窗口.Close()
             Application.DoEvents()
             Thread.Sleep(50)
@@ -436,18 +447,8 @@ Friend Module 声航界面冒烟
                 Console.WriteLine($"FAIL 场景页：元素电平/响度没有显示：{监听窗口.元素电平标签.Text}")
                 失败 += 1
             End If
-            SetForegroundWindow(监听窗口.Handle)
-            监听窗口.Activate()
             Application.DoEvents()
-            Thread.Sleep(200)
-            Dim 监听图 As New Bitmap(监听窗口.ClientSize.Width, 监听窗口.ClientSize.Height)
-            Using g = Graphics.FromImage(监听图)
-                g.CopyFromScreen(监听窗口.PointToScreen(Point.Empty), Point.Empty, 监听窗口.ClientSize)
-            End Using
-            Dim 监听路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-monitor.png")
-            监听图.Save(监听路径, ImageFormat.Png)
-            监听图.Dispose()
-            Console.WriteLine($"场景监听截图：{监听路径}")
+            失败 += 保存离屏截图(监听窗口, 监听窗口.场景页控件, "soundscape-monitor.png")
             监听窗口.Close()
             Application.DoEvents()
             Thread.Sleep(50)
@@ -554,19 +555,9 @@ Friend Module 声航界面冒烟
                 Application.DoEvents()
                 Thread.Sleep(100)
             Next
-            SetForegroundWindow(渲染窗口.Handle)
-            渲染窗口.Activate()
-            渲染窗口.BringToFront()
             Application.DoEvents()
-            Thread.Sleep(300)
-            Dim 渲染图 As New Bitmap(渲染窗口.ClientSize.Width, 渲染窗口.ClientSize.Height)
-            Using g = Graphics.FromImage(渲染图)
-                g.CopyFromScreen(渲染窗口.PointToScreen(Point.Empty), Point.Empty, 渲染窗口.ClientSize)
-            End Using
-            Dim 渲染路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-render.png")
-            渲染图.Save(渲染路径, ImageFormat.Png)
-            渲染图.Dispose()
-            Console.WriteLine($"渲染页截图：{渲染路径}")
+            失败 += 保存离屏截图(渲染窗口, 渲染窗口.渲染页控件, "soundscape-render.png",
+                               AllowUnavailableGpuSnapshot:=True)
 
             ' 滚到电平卡，确认底部不是空白或控件越界。
             Try
@@ -575,18 +566,9 @@ Friend Module 声航界面冒烟
                     Application.DoEvents()
                     Thread.Sleep(60)
                 Next
-                SetForegroundWindow(渲染窗口.Handle)
-                渲染窗口.Activate()
                 Application.DoEvents()
-                Thread.Sleep(200)
-                Dim 底部图 As New Bitmap(渲染窗口.ClientSize.Width, 渲染窗口.ClientSize.Height)
-                Using g = Graphics.FromImage(底部图)
-                    g.CopyFromScreen(渲染窗口.PointToScreen(Point.Empty), Point.Empty, 渲染窗口.ClientSize)
-                End Using
-                Dim 底部路径 = Path.Combine(AppContext.BaseDirectory, "soundscape-render-bottom.png")
-                底部图.Save(底部路径, ImageFormat.Png)
-                底部图.Dispose()
-                Console.WriteLine($"渲染页底部截图：{底部路径}")
+                失败 += 保存离屏截图(渲染窗口, 渲染窗口.渲染页控件, "soundscape-render-bottom.png",
+                                   AllowUnavailableGpuSnapshot:=True)
             Catch ex As Exception
                 Console.WriteLine($"FAIL 渲染页滚动截图：{ex.Message}")
                 失败 += 1
@@ -624,5 +606,119 @@ Friend Module 声航界面冒烟
         End If
         Console.WriteLine($"FAIL 声航界面 {失败} 项")
         Return 1
+    End Function
+
+    ''' <summary>验证页面在控件树内的可见布局与实际绘制内容，不依赖交互桌面或屏幕 DC。</summary>
+    Private Function 保存离屏截图(窗口 As Form, 页面 As Control, 文件名 As String,
+                               Optional AllowUnavailableGpuSnapshot As Boolean = False) As Integer
+        If 页面 Is Nothing OrElse Not 页面.Visible OrElse 页面.ClientSize.Width <= 0 OrElse
+           页面.ClientSize.Height <= 0 Then
+            Console.WriteLine($"FAIL 离屏绘制 {文件名}：页面没有有效可见布局")
+            Return 1
+        End If
+
+        Dim 在窗口内 As Boolean = False
+        Dim 可见区域 = 页面.ClientRectangle
+        Dim 当前 As Control = 页面
+        Do While 当前 IsNot Nothing AndAlso 当前 IsNot 窗口
+            可见区域.Offset(当前.Location)
+            当前 = 当前.Parent
+            If 当前 Is Nothing Then Exit Do
+            可见区域.Intersect(当前.ClientRectangle)
+        Loop
+        在窗口内 = 当前 Is 窗口
+        If Not 在窗口内 OrElse 可见区域.Width < 100 OrElse 可见区域.Height < 100 Then
+            Console.WriteLine($"FAIL 离屏绘制 {文件名}：页面被裁成 {可见区域.Size}")
+            Return 1
+        End If
+
+        ' 逐层绘制目标控件树；不抓桌面，不依赖窗口是否被遮挡或是否有屏幕 DC。
+        Using 图 As New Bitmap(页面.ClientSize.Width, 页面.ClientSize.Height, PixelFormat.Format32bppArgb)
+            Using 背景 = Graphics.FromImage(图)
+                背景.Clear(If(页面.BackColor.A = 0, 窗口.BackColor, 页面.BackColor))
+            End Using
+            Dim 绘制控件数 As Integer = 0
+            绘制控件树(页面, 图, 0, 0, 绘制控件数)
+            Dim 颜色 As New Dictionary(Of Integer, Integer)()
+            Dim 采样数 As Integer = 0
+            Dim 不透明数 As Integer = 0
+            For y = 0 To 页面.ClientSize.Height - 1 Step Math.Max(1, 页面.ClientSize.Height \ 64)
+                For x = 0 To 页面.ClientSize.Width - 1 Step Math.Max(1, 页面.ClientSize.Width \ 64)
+                    Dim 像素 = 图.GetPixel(x, y)
+                    Dim 色值 = 像素.ToArgb()
+                    If Not 颜色.ContainsKey(色值) Then 颜色(色值) = 0
+                    颜色(色值) += 1
+                    采样数 += 1
+                    If 像素.A = 255 Then 不透明数 += 1
+                Next
+            Next
+            Dim 内容数 = 采样数 - 颜色.Values.Max()
+            Dim 有绘制内容 = 绘制控件数 >= 2 AndAlso 不透明数 = 采样数 AndAlso
+                             颜色.Count >= 8 AndAlso 内容数 >= 采样数 \ 100
+            If Not 有绘制内容 AndAlso AllowUnavailableGpuSnapshot AndAlso
+               绘制控件数 >= 2 AndAlso 颜色.Count = 1 Then
+                Console.WriteLine($"SKIP 离屏像素截图 {文件名}：渲染页控件树 DrawToBitmap 仅产出统一背景；显式豁免仅限GPU渲染页像素快照，保留控件布局/交互断言，不伪造截图或回退屏幕抓取")
+                Return 0
+            End If
+            If Not 有绘制内容 Then
+                Console.WriteLine($"FAIL 离屏绘制 {文件名}：controls={绘制控件数} opaque={不透明数}/{采样数} colors={颜色.Count} content={内容数}")
+                Return 1
+            End If
+            Dim 路径 = Path.Combine(AppContext.BaseDirectory, 文件名)
+            图.Save(路径, ImageFormat.Png)
+            Console.WriteLine($"PASS 离屏绘制 {文件名}：layout={可见区域} controls={绘制控件数} colors={颜色.Count} content={内容数}/{采样数}，截图：{路径}")
+        End Using
+        Return 0
+    End Function
+
+    Private Sub 绘制控件树(控件 As Control, 画布 As Bitmap, 偏移X As Integer,
+                          偏移Y As Integer, ByRef 绘制控件数 As Integer)
+        If Not 控件.Visible OrElse 控件.Width <= 0 OrElse 控件.Height <= 0 Then Return
+        Using 图层 As New Bitmap(控件.Width, 控件.Height, PixelFormat.Format32bppArgb)
+            控件.DrawToBitmap(图层, New Rectangle(Point.Empty, 控件.Size))
+            Using g = Graphics.FromImage(画布)
+                g.DrawImageUnscaled(图层, 偏移X, 偏移Y)
+            End Using
+        End Using
+        绘制控件数 += 1
+        For Each 子控件 As Control In 控件.Controls
+            绘制控件树(子控件, 画布, 偏移X + 子控件.Left, 偏移Y + 子控件.Top, 绘制控件数)
+        Next
+    End Sub
+
+    Private Function 验证离屏绘制拒绝空白() As Integer
+        Using 窗口 As New Form With {.StartPosition = FormStartPosition.Manual,
+                                     .Location = New Point(-32000, -32000),
+                                     .Size = New Size(360, 240), .ShowInTaskbar = False}
+            Dim 空白 = New Panel With {.BackColor = Color.Black, .Dock = DockStyle.Fill}
+            Dim 同色子面板 = New Panel With {.BackColor = Color.Black, .Dock = DockStyle.Fill}
+            Dim 同色孙面板 = New Panel With {.BackColor = Color.Black, .Dock = DockStyle.Fill}
+            同色子面板.Controls.Add(同色孙面板)
+            空白.Controls.Add(同色子面板)
+            窗口.Controls.Add(空白)
+            窗口.Show()
+            Application.DoEvents()
+            Dim 结果 As Integer
+            Dim 诊断 As String
+            Dim 原输出 = Console.Out
+            Using 捕获 As New StringWriter()
+                Try
+                    Console.SetOut(捕获)
+                    结果 = 保存离屏截图(窗口, 空白, "soundscape-blank-negative.png")
+                Finally
+                    Console.SetOut(原输出)
+                End Try
+                诊断 = 捕获.ToString()
+            End Using
+            窗口.Close()
+            Application.DoEvents()
+            If 结果 <> 1 OrElse Not 诊断.Contains("FAIL 离屏绘制 soundscape-blank-negative") OrElse
+               Not 诊断.Contains("colors=1") Then
+                Console.WriteLine($"FAIL 离屏空白负例未命中默认拒绝路径：result={结果} diagnostic={诊断.Trim()}")
+                Return 1
+            End If
+            Console.WriteLine("PASS 离屏空白负例：3 层同色控件默认经正向像素验收失败；GPU 豁免未生效")
+            Return 0
+        End Using
     End Function
 End Module

@@ -21,10 +21,10 @@ public:
     bool Prepare(const std::wstring& absoluteFile, std::uint32_t sampleRate, std::string& error);
     void Disable() noexcept;
     void CollectRetired() noexcept;
-    bool Ready() const noexcept; // worker snapshot, not a promise about the next block
+    bool Ready() const noexcept; // atomic snapshot; a concurrent publish may change the next block
 
-    // Spatial processing thread only, NOT the WASAPI callback: FFmpeg may allocate
-    // internally. Output must already be 2 x bus.Frames(). On false output is
+    // Spatial processing thread only. The FIR matrix and its scratch storage are
+    // preallocated. Output must already be 2 x bus.Frames(). On false output is
     // untouched: use the existing parametric renderer for this entire block.
     // A stream/format failure invalidates this graph until Prepare succeeds again.
     bool Process(const SpatialRenderBuffer& bus, LayoutId layout, std::uint32_t sampleRate,
@@ -35,6 +35,13 @@ private:
     struct State;
     void Publish(State* next) noexcept;
     std::atomic<State*> current_{nullptr};
+    // Identity only: Ready never dereferences this pointer. Publishing the next
+    // identity before swapping current prevents an old render failure from
+    // clearing the readiness of a newly prepared graph.
+    std::atomic<State*> ready_{nullptr};
+    // Even values are stable publication snapshots; odd means that the worker
+    // is swapping current_ and scanning the single reader's hazard pointer.
+    std::atomic<std::uint64_t> publicationEpoch_{0};
     std::atomic<State*> inUse_{nullptr};
     State* retired_ = nullptr; // worker-owned
     std::atomic<const char*> lastError_{"SOFA not yet rendered"};

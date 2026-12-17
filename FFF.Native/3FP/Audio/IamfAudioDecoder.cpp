@@ -885,8 +885,18 @@ bool IamfAudioDecoder::OpenFile(const std::string& pathUtf8, std::string& error)
 
 bool IamfAudioDecoder::ConfigureFile(std::string& error) {
     std::vector<std::pair<AVFrame*, std::int64_t>> unused;
-    bool atEnd = false;
-    return PumpFile(0, unused, atEnd, error);
+    constexpr std::size_t MaxConfigurePumps = 8;
+    for (std::size_t attempt = 0; attempt < MaxConfigurePumps; ++attempt) {
+        bool atEnd = false;
+        if (!PumpFile(0, unused, atEnd, error)) return false;
+        if (configured_) return true;
+    }
+    // PumpFile yields after at most 64 decoder calls / 256 KiB offered input.
+    // Give descriptor parsing a finite larger allowance without ever entering
+    // the decode/drain path (maxFrames == 0), and don't report an unopened stream
+    // as successfully configured if this allowance was insufficient.
+    error = "IAMF stream descriptors exceeded the bounded configuration work budget.";
+    return false;
 }
 
 bool IamfAudioDecoder::RestartFileAt(const std::int64_t position100ns, std::string& error) {
@@ -1003,10 +1013,15 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         return false;
     }
     auto* decoder = static_cast<IAMF_DecoderHandle>(handle_);
+    FilePumpBudget budget;
 
     // A zero-frame pump configures descriptors without decoding the first PCM.
     while (!configured_ || out.size() < maxFrames) {
         if (cancelled()) return false;
+        // A fully-read empty buffer can still resolve EOF (or report a truncated
+        // descriptor stream) without another decoder call. Otherwise yield with
+        // the read/decode cursors untouched when this invocation's work is spent.
+        if (budget.Exhausted() && !(fileEnd_ && used_ == filled_)) return true;
         // A rejected queued selection stays pending. A later PumpFile call must
         // report it again rather than accidentally decoding the default mix.
         if (configured_ && !ApplyPendingPresentation(error)) return false;
@@ -1028,10 +1043,11 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         if (!fileEnd_ && filled_ < block_.size()) {
             if (cancelled()) return false;
             DWORD read = 0;
-            const auto want = static_cast<DWORD>(block_.size() - filled_);
+            const auto want = static_cast<DWORD>((std::min)(
+                block_.size() - filled_, budget.RemainingInputBytes()));
             if (ReadFile(file_, block_.data() + filled_, want, &read, nullptr) && read > 0)
                 filled_ += read;
-            else
+            else if (want > 0)
                 fileEnd_ = true;
             if (cancelled()) return false;
         }
@@ -1047,6 +1063,7 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
             }
             while (out.size() < maxFrames) {
                 if (cancelled()) return false;
+                if (!budget.TryBeginCall(0)) return true;
                 std::uint32_t drainConsumed = 0;
                 BeginTapFrame();
                 const auto tail = IAMF_decoder_decode(decoder, nullptr, 0,
@@ -1070,10 +1087,14 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         }
 
         if (!configured_) {
+            const auto inputBytes = budget.LimitInput(available);
+            if (!budget.TryBeginCall(inputBytes)) return true;
             std::uint32_t consumed = 0;
             const auto result = IAMF_decoder_configure(decoder, block_.data(),
-                static_cast<std::uint32_t>(available), &consumed);
+                static_cast<std::uint32_t>(inputBytes), &consumed);
             if (cancelled()) return false;
+            const auto accepted = static_cast<std::uint32_t>((std::min)(
+                static_cast<std::size_t>(consumed), inputBytes));
             if (result == IAMF_OK) {
                 configured_ = true;
                 std::size_t maxFrame = 0;
@@ -1101,10 +1122,10 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
                 error = "libiamf could not configure from this IAMF stream.";
                 return false;
             }
-            Consume(consumed);
+            Consume(accepted);
             // No progress and no more file to read would spin forever; treat it
             // as a malformed stream rather than hanging the player.
-            if (consumed == 0 && fileEnd_) {
+            if (accepted == 0 && fileEnd_) {
                 error = "libiamf could not configure from this IAMF stream.";
                 return false;
             }
@@ -1112,19 +1133,23 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         }
 
         // 解码阶段：一次调用会吃掉若干个完整访问单元
+        const auto inputBytes = budget.LimitInput(available);
+        if (!budget.TryBeginCall(inputBytes)) return true;
         std::uint32_t consumed = 0;
         BeginTapFrame();
         const auto produced = IAMF_decoder_decode(decoder,
-            available > 0 ? block_.data() + used_ : nullptr,
-            available > 0 ? static_cast<std::int32_t>(available) : 0,
+            inputBytes > 0 ? block_.data() + used_ : nullptr,
+            static_cast<std::int32_t>(inputBytes),
             &consumed, pcm_.data());
         if (cancelled()) return false;
+        const auto accepted = static_cast<std::uint32_t>((std::min)(
+            static_cast<std::size_t>(consumed), inputBytes));
         // Stall guard. libiamf can accept a stream at configure time and then never
         // produce anything from it -- measured on conv_bedonly.iamf, where configure
         // succeeds after six retries and decode then answers "0 produced, 0
         // consumed" indefinitely. Without this the player would spin here forever;
         // reporting an error instead hands the track to the FFmpeg fallback.
-        if (produced <= 0 && consumed == 0) {
+        if (produced <= 0 && accepted == 0) {
             if (++stalledRounds_ > 8) {
                 error = "libiamf stalled while decoding this IAMF stream "
                         "(unsupported carriage or layout).";
@@ -1144,7 +1169,7 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
             error = "libiamf failed to decode an IAMF access unit.";
             return false;
         }
-        Consume(consumed);
+        Consume(accepted);
 
         // Nothing left to consume from a fully-read file means the guard at the top
         // of the loop takes over and drains the delay line.

@@ -8,12 +8,15 @@
 #include "pch.h"
 #include "3FP/Audio/IamfAudioDecoder.h"
 #include "3FP/Audio/SpatialAudioBridge.h"
+#include "IamfScanFixture.h"
 
 extern "C" {
 #include <libavutil/frame.h>
 }
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -26,6 +29,13 @@ using FFFPlayer::Spatial::SpatialFrame;
 
 struct TapStats {
     int frames = 0;
+    std::uint64_t scannedSamples = 0;
+    std::uint64_t firstNonSilentSample = UINT64_MAX;
+    std::uint64_t pumps = 0;
+    std::uint32_t scanSampleRate = 0;
+    bool scanComplete = false;
+    bool scanSampleRateChanged = false;
+    float inputPeak = 0.0f;
     int elements = 0;
     int bed = 0;
     int object = 0;
@@ -48,6 +58,8 @@ struct RenderStats {
     float peak = 0.0f;
     std::string lastError;
 };
+
+constexpr std::uint64_t MaxScanSeconds = 3;
 
 void Check(const bool condition, const char* what, int& failures) {
     if (condition) return;
@@ -138,8 +150,14 @@ void InspectFrame(const SpatialFrame& frame, TapStats& stats) {
             for (std::uint32_t channel = 0; channel < element.channels; ++channel) {
                 const auto* plane = element.planar[channel];
                 if (plane == nullptr) continue;
-                for (std::uint32_t sample = 0; sample < element.frames; ++sample)
-                    peak = std::max(peak, std::fabs(plane[sample]));
+                for (std::uint32_t sample = 0; sample < element.frames; ++sample) {
+                    const float magnitude = std::fabs(plane[sample]);
+                    peak = std::max(peak, magnitude);
+                    stats.inputPeak = std::max(stats.inputPeak, magnitude);
+                    if (magnitude > 1.0e-6f)
+                        stats.firstNonSilentSample = (std::min)(
+                            stats.firstNonSilentSample, stats.scannedSamples + sample);
+                }
             }
         }
         if (peak > 1.0e-6f) stats.anyNonSilentPcm = true;
@@ -174,10 +192,38 @@ bool RunFile(const char* path, TapStats& stats, RenderStats* render, int& failur
         return false;
     }
     decoder.SetSpatialFrameSink([&stats, &bridge, render](const SpatialFrame& frame) {
-        InspectFrame(frame, stats);
+        if (stats.scanComplete) return;
+        if (frame.sampleRate == 0 || frame.frames == 0) return;
+        if (stats.scanSampleRate == 0)
+            stats.scanSampleRate = frame.sampleRate;
+        else if (stats.scanSampleRate != frame.sampleRate) {
+            stats.scanSampleRateChanged = true;
+            return;
+        }
+
+        const auto maxSamples = MaxScanSeconds * frame.sampleRate;
+        if (stats.scannedSamples >= maxSamples) {
+            stats.scanComplete = true;
+            return;
+        }
+        const auto remainingSamples = maxSamples - stats.scannedSamples;
+
+        // Limit the final callback at the sample boundary. This keeps the scan
+        // bounded even when one decoder pump produces a whole IAMF access unit.
+        SpatialFrame observed = frame;
+        observed.frames = static_cast<std::uint32_t>((std::min)(
+            static_cast<std::uint64_t>(frame.frames), remainingSamples));
+        for (auto& element : observed.elements)
+            element.frames = (std::min)(element.frames, observed.frames);
+        if (observed.frames == 0) return;
+
+        InspectFrame(observed, stats);
+        stats.scannedSamples += observed.frames;
+        if (stats.scannedSamples >= maxSamples)
+            stats.scanComplete = true;
         if (render == nullptr) return;
         std::string renderError;
-        AVFrame* output = bridge.ProcessSpatialFrame(frame, renderError);
+        AVFrame* output = bridge.ProcessSpatialFrame(observed, renderError);
         if (output == nullptr) {
             ++render->failures;
             render->lastError = renderError;
@@ -196,9 +242,10 @@ bool RunFile(const char* path, TapStats& stats, RenderStats* render, int& failur
 
     bool atEnd = false;
     int pumps = 0;
-    while (!atEnd && stats.frames < 8 && pumps < 64) {
+    constexpr int MaxPumps = 4096;
+    while (!atEnd && !stats.scanComplete && pumps < MaxPumps) {
         std::vector<std::pair<AVFrame*, std::int64_t>> frames;
-        if (!decoder.PumpFile(4, frames, atEnd, error)) {
+        if (!decoder.PumpFile(1, frames, atEnd, error)) {
             std::fprintf(stderr, "[iamf-tap] pump failed: %s (%s)\n", path, error.c_str());
             for (auto& entry : frames) av_frame_free(&entry.first);
             ++failures;
@@ -207,7 +254,16 @@ bool RunFile(const char* path, TapStats& stats, RenderStats* render, int& failur
         for (auto& entry : frames) av_frame_free(&entry.first);
         ++pumps;
     }
+    stats.pumps = static_cast<std::uint64_t>(pumps);
     decoder.SetSpatialFrameSink(nullptr);
+    if (!atEnd && !stats.scanComplete) {
+        std::fprintf(stderr, "[iamf-tap] scan budget exhausted before EOF or 3 seconds (%s)\n", path);
+        ++failures;
+    }
+    if (stats.scanSampleRateChanged) {
+        std::fprintf(stderr, "[iamf-tap] sample rate changed during bounded scan (%s)\n", path);
+        ++failures;
+    }
     const auto& loudness = decoder.Loudness();
     stats.loudnessDeclared = loudness.declared;
     stats.loudnessTruePeak = loudness.hasTruePeak;
@@ -220,12 +276,17 @@ bool RunFile(const char* path, TapStats& stats, RenderStats* render, int& failur
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int failures = 0;
-    const std::string fixtureRoot = "C:/PLAN/3FUI/30-lanes/iamf-a25/tests/data/fate/";
+    if (argc > 4) {
+        std::fprintf(stderr, "usage: IamfElementTapTests [bed.iamf [hoa.iamf [5.1.4-flac.iamf]]]\n");
+        return 2;
+    }
     // IPCM avoids the FLAC carriage, so this checks the tap itself rather than
     // the bundled FLAC decoder's state.
-    const std::string bedPath = fixtureRoot + "iamf-profile-two-ipcm.iamf";
+    IamfScanFixture::ScopedFixture fixture(IamfScanFixture::MakeIamfSessionFixture());
+    const std::string bedPath = argc >= 2 ? argv[1] : fixture.Path();
+    std::printf("[iamf-tap] bed material=%s\n", argc >= 2 ? "caller supplied" : "synthetic dual-element LPCM");
 
     TapStats bedStats;
     RenderStats bedRender;
@@ -233,6 +294,10 @@ int main() {
         Check(bedStats.frames > 0, "tap produced at least one frame", failures);
         Check(bedStats.elements > 0, "tap produced at least one element", failures);
         Check(bedStats.bed > 0, "IPCM content produced a bed element", failures);
+        if (argc == 1)
+            Check(static_cast<unsigned>(bedStats.elements) >=
+                    static_cast<unsigned>(bedStats.frames) * IamfScanFixture::SessionElementCount,
+                "synthetic frames retain both independent stereo beds", failures);
         Check(bedStats.anyNonSilentPcm, "element PCM is not silent", failures);
         Check(bedRender.frames == bedStats.frames,
             "every tapped frame rendered through SpatialAudioBridge", failures);
@@ -240,8 +305,13 @@ int main() {
         Check(bedRender.channels == 2, "monitor output is stereo", failures);
         Check(bedRender.peak > 1.0e-3f, "rendered monitor output is not silent", failures);
     }
-    std::printf("[iamf-tap] bed file: frames=%d elements=%d bed=%d object=%d hoa=%d maxCh=%d rendered=%d ch=%d peak=%.6f\n",
-        bedStats.frames, bedStats.elements, bedStats.bed, bedStats.object,
+    std::printf("[iamf-tap] bed file: frames=%d scanned=%.3fs pumps=%llu inputPeak=%.6f firstNonSilent=%.6fs elements=%d bed=%d object=%d hoa=%d maxCh=%d rendered=%d ch=%d peak=%.6f\n",
+        bedStats.frames,
+        bedStats.scanSampleRate ? static_cast<double>(bedStats.scannedSamples) / bedStats.scanSampleRate : 0.0,
+        static_cast<unsigned long long>(bedStats.pumps), static_cast<double>(bedStats.inputPeak),
+        bedStats.firstNonSilentSample != UINT64_MAX && bedStats.scanSampleRate
+            ? static_cast<double>(bedStats.firstNonSilentSample) / bedStats.scanSampleRate : -1.0,
+        bedStats.elements, bedStats.bed, bedStats.object,
         bedStats.hoa, bedStats.maxChannels, bedRender.frames, bedRender.channels,
         static_cast<double>(bedRender.peak));
     PrintLoudness("bed", bedStats);
@@ -258,8 +328,8 @@ int main() {
     Check(plainPeak > 0.0f && std::fabs(normalizedPeak / plainPeak - 0.5012f) < 0.02f,
         "engine applies the IAMF normalisation trim at the master stage", failures);
 
-    const std::string scenePath =
-        "C:/PLAN/3FUI/30-lanes/iamf-a25/tests/data/fate/iamf-profile-scene-single.iamf";
+    if (argc >= 3) {
+    const std::string scenePath = argv[2];
     TapStats sceneStats;
     RenderStats sceneRender;
     if (RunFile(scenePath.c_str(), sceneStats, &sceneRender, failures)) {
@@ -272,24 +342,33 @@ int main() {
         Check(sceneRender.channels == 2, "HOA monitor output is stereo", failures);
         Check(sceneRender.peak > 1.0e-3f, "HOA monitor output is not silent", failures);
     }
-    std::printf("[iamf-tap] scene file: frames=%d elements=%d bed=%d object=%d hoa=%d maxCh=%d rendered=%d ch=%d peak=%.6f\n",
-        sceneStats.frames, sceneStats.elements, sceneStats.bed, sceneStats.object,
+    std::printf("[iamf-tap] scene file: frames=%d scanned=%.3fs pumps=%llu inputPeak=%.6f firstNonSilent=%.6fs elements=%d bed=%d object=%d hoa=%d maxCh=%d rendered=%d ch=%d peak=%.6f\n",
+        sceneStats.frames,
+        sceneStats.scanSampleRate ? static_cast<double>(sceneStats.scannedSamples) / sceneStats.scanSampleRate : 0.0,
+        static_cast<unsigned long long>(sceneStats.pumps), static_cast<double>(sceneStats.inputPeak),
+        sceneStats.firstNonSilentSample != UINT64_MAX && sceneStats.scanSampleRate
+            ? static_cast<double>(sceneStats.firstNonSilentSample) / sceneStats.scanSampleRate : -1.0,
+        sceneStats.elements, sceneStats.bed, sceneStats.object,
         sceneStats.hoa, sceneStats.maxChannels, sceneRender.frames, sceneRender.channels,
         static_cast<double>(sceneRender.peak));
     PrintLoudness("scene", sceneStats);
     if (!sceneRender.lastError.empty())
         std::printf("[iamf-tap] scene render error: %s\n", sceneRender.lastError.c_str());
     for (const auto& line : sceneStats.details) std::printf("[iamf-tap] %s\n", line.c_str());
+    } else {
+        std::printf("[iamf-tap] SKIP real HOA fixture (supply argument 2)\n");
+    }
 
     // Regression for libiamf's FLAC read callback: it used to ignore the
     // capacity FLAC passed and overrun the decoder buffer on this 5.1.4 file.
+    if (argc >= 4) {
     TapStats flacStats;
     RenderStats flacRender;
-    const std::string flacPath =
-        "C:/PLAN/3FCompare/test/assets/audio-object/astronaut_5.1.4_flac.iamf";
+    const std::string flacPath = argv[3];
     if (RunFile(flacPath.c_str(), flacStats, &flacRender, failures)) {
         Check(flacStats.frames > 0, "FLAC tap produced at least one frame", failures);
         Check(flacStats.bed > 0, "FLAC 5.1.4 content produced a bed element", failures);
+        Check(flacStats.maxChannels >= 10, "FLAC fixture retains 5.1.4 content channels", failures);
         Check(flacStats.anyNonSilentPcm, "FLAC element PCM is not silent", failures);
         Check(flacRender.frames == flacStats.frames,
             "every 5.1.4 frame rendered through SpatialAudioBridge", failures);
@@ -297,8 +376,13 @@ int main() {
         Check(flacRender.channels == 2, "5.1.4 monitor output is stereo", failures);
         Check(flacRender.peak > 1.0e-3f, "5.1.4 monitor output is not silent", failures);
     }
-    std::printf("[iamf-tap] flac file: frames=%d elements=%d bed=%d object=%d hoa=%d maxCh=%d rendered=%d ch=%d peak=%.6f\n",
-        flacStats.frames, flacStats.elements, flacStats.bed, flacStats.object,
+    std::printf("[iamf-tap] flac file: frames=%d scanned=%.3fs pumps=%llu inputPeak=%.6f firstNonSilent=%.6fs elements=%d bed=%d object=%d hoa=%d maxCh=%d rendered=%d ch=%d peak=%.6f\n",
+        flacStats.frames,
+        flacStats.scanSampleRate ? static_cast<double>(flacStats.scannedSamples) / flacStats.scanSampleRate : 0.0,
+        static_cast<unsigned long long>(flacStats.pumps), static_cast<double>(flacStats.inputPeak),
+        flacStats.firstNonSilentSample != UINT64_MAX && flacStats.scanSampleRate
+            ? static_cast<double>(flacStats.firstNonSilentSample) / flacStats.scanSampleRate : -1.0,
+        flacStats.elements, flacStats.bed, flacStats.object,
         flacStats.hoa, flacStats.maxChannels, flacRender.frames, flacRender.channels,
         static_cast<double>(flacRender.peak));
     PrintLoudness("flac", flacStats);
@@ -313,11 +397,14 @@ int main() {
     }
     if (!flacRender.lastError.empty())
         std::printf("[iamf-tap] flac render error: %s\n", flacRender.lastError.c_str());
+    } else {
+        std::printf("[iamf-tap] SKIP real 5.1.4 FLAC fixture (supply argument 3)\n");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "[iamf-tap] %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("[iamf-tap] PASS\n");
+    std::printf("[iamf-tap] PASS bed/tap/normalization contract; optional real fixtures reported above\n");
     return 0;
 }

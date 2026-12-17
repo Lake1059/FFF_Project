@@ -12,7 +12,7 @@ struct DelayLoadedModule {
 };
 
 constexpr DelayLoadedModule Modules[] = {
-    { "bluray-3.dll", L"bluray" },
+    { "bluray-4.dll", L"bluray" },
     { "ass-9.dll", L"ass" },
     { "avcodec-63.dll", L"avcodec" },
     { "avformat-63.dll", L"avformat" },

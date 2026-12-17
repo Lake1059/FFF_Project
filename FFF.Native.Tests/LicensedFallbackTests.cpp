@@ -325,7 +325,7 @@ int main(int argc, char** argv) {
     const std::string exeDir = ExeDirectoryUtf8();
     const std::string mediaPath = exeDir + "\\LicensedFallbackTests.ac3";
     const std::string modulePath = argc > 1 ? argv[1]
-        : exeDir + "\\..\\..\\FFF.Modules\\LicensedSpatialReference\\_out\\FFF.Player.LicensedSpatial.dll";
+        : exeDir + "\\FFF.Player.LicensedSpatial.dll";
     const std::string authCodePath = argc > 3 ? argv[3] : "";
 
     std::string error;

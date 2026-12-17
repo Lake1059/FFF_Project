@@ -1,9 +1,14 @@
-﻿param(
+param(
     [ValidateSet("Release", "Debug")]
     [string]$Configuration = "Debug",
 
     # 可覆盖项目默认的 .NET 11 Windows 目标框架。
     [string]$NetTFM = "",
+
+    [string]$NativeDependencyRoot = "",
+    [string]$NativeDependencyWorkRoot = "",
+    [string]$VcpkgExe = "",
+    [string]$VcpkgRoot = "",
 
     [switch]$SkipDependencyPreparation,
 
@@ -19,6 +24,8 @@ $ScriptDirectory = if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
 $ProjectRoot = [IO.Path]::GetFullPath((Join-Path $ScriptDirectory ".."))
 . (Join-Path $ScriptDirectory "Resolve-Toolchain.ps1")
 . (Join-Path $ScriptDirectory "Resolve-NativeDependencies.ps1")
+$NativeDependencyRoot = Get-NativeDependencyRoot -ProjectRoot $ProjectRoot `
+    -DependencyRoot $NativeDependencyRoot
 
 $MSBuild = Get-MSBuildTool
 $DotNet = Get-DotNetTool
@@ -29,12 +36,16 @@ if (-not (Test-Path -LiteralPath $LakeUIProject -PathType Leaf)) {
 }
 
 Initialize-NativeDependencies -ProjectRoot $ProjectRoot -Configuration $Configuration `
+    -DependencyRoot $NativeDependencyRoot -DependencyWorkRoot $NativeDependencyWorkRoot `
+    -VcpkgExe $VcpkgExe -VcpkgSourceRoot $VcpkgRoot `
     -SkipPreparation:$SkipDependencyPreparation -SkipIamf:$SkipIamf
 
 $TfmArgs = @()
 if (-not [string]::IsNullOrWhiteSpace($NetTFM)) { $TfmArgs += "-p:NetTFM=$NetTFM" }
+$TfmArgs += "-p:NativeDependencyRoot=$NativeDependencyRoot"
 
-Invoke-ProductNativeBuild -MSBuild $MSBuild -ProjectRoot $ProjectRoot -Configuration $Configuration -SkipIamf:$SkipIamf
+Invoke-ProductNativeBuild -MSBuild $MSBuild -ProjectRoot $ProjectRoot -Configuration $Configuration `
+    -DependencyRoot $NativeDependencyRoot -SkipIamf:$SkipIamf
 
 & $DotNet build (Join-Path $ProjectRoot "FFF.Player\FFF.Player.vbproj") `
     -c $Configuration --nologo @TfmArgs

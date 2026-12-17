@@ -181,10 +181,24 @@ bool run(int rate, const std::string& file, bool automatic) {
 
 int wmain(int argc, wchar_t** argv) try {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
-    // The build script runs from sofa_probe_out. Pin both public DLLs even if
-    // the developer PATH contains another FFmpeg. Keep loaded until process exit.
+    // Pin both public DLLs from the configured dependency root even if the
+    // developer PATH contains another FFmpeg. Keep loaded until process exit.
+    const DWORD dependencyRootSize = GetEnvironmentVariableW(L"FFF_NATIVE_DEPENDENCY_ROOT", nullptr, 0);
+    if (dependencyRootSize == 0) {
+        std::cout << "LOAD ERROR FFF_NATIVE_DEPENDENCY_ROOT is not set\n";
+        return 2;
+    }
+    std::wstring dependencyRoot(dependencyRootSize, L'\0');
+    const DWORD dependencyRootLength = GetEnvironmentVariableW(
+        L"FFF_NATIVE_DEPENDENCY_ROOT", dependencyRoot.data(), dependencyRootSize);
+    if (dependencyRootLength == 0 || dependencyRootLength >= dependencyRootSize) {
+        std::cout << "LOAD ERROR could not read FFF_NATIVE_DEPENDENCY_ROOT\n";
+        return 2;
+    }
+    dependencyRoot.resize(dependencyRootLength);
+    const auto ffmpegBin = std::filesystem::path(dependencyRoot) / L"ffmpeg" / L"bin" / L"x64";
     for (auto dll : {"avutil-61.dll", "avfilter-12.dll"}) {
-        auto path = std::filesystem::absolute("../../third_party/ffmpeg/bin/x64") / dll;
+        auto path = ffmpegBin / dll;
         auto module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (!module) {
             auto error = GetLastError();

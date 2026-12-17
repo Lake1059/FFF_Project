@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -108,8 +109,9 @@ int main(int argc, char** argv) {
     const char* sofaB = argc >= 5 ? argv[4] : std::getenv("FFF_SOUNDSCAPE_SOFA_B");
     const char* endpointA = argc >= 6 ? argv[5] : std::getenv("FFF_SOUNDSCAPE_ENDPOINT_A");
     const char* endpointB = argc >= 7 ? argv[6] : std::getenv("FFF_SOUNDSCAPE_ENDPOINT_B");
-    if (!iamfPath || !sofaA || !sofaB || !endpointA || !endpointB) {
-        std::fprintf(stderr, "[session-accept] missing IAMF/SOFA/endpoint arguments\n");
+    if (!iamfPath || !*iamfPath || !sofaA || !*sofaA || !sofaB || !*sofaB ||
+        !endpointA || !*endpointA || !endpointB || !*endpointB) {
+        std::fprintf(stderr, "[session-accept] SKIP real IAMF/SOFA/device acceptance: requires dual-element IAMF, two real SOFA files and two endpoint IDs; set arguments 2..6 or FFF_SOUNDSCAPE_IAMF/SOFA_A/SOFA_B/ENDPOINT_A/ENDPOINT_B. Synthetic LPCM is not SOFA validation\n");
         return 3;
     }
     const auto module = LoadLibraryExW(std::filesystem::u8path(argv[1]).c_str(), nullptr,

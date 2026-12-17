@@ -1,15 +1,18 @@
-// Link SofaRenderer.cpp, SpatialTypes.cpp, avfilter-12.lib and avutil-61.lib.
+// Link SofaRenderer.cpp, SpatialTypes.cpp, MonitorFir.cpp, mysofa.lib and libzs.lib.
 // No device, playback session, file creation or network. To require a real
 // positive result: SofaRendererTests.exe C:\absolute\profile.sofa 48000
 #include "3FP/Spatial/SofaRenderer.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace FFFPlayer::Spatial;
@@ -64,6 +67,7 @@ void TestProfile(const std::wstring& path, std::uint32_t rate) {
     prepare();
     Expect(!node.Prepare(L"", rate, error) && node.Ready(), "Failed replacement discarded valid graph");
     SpatialRenderBuffer bus, output;
+    std::array<std::array<double, 2>, 12> energy{};
     bus.Resize(12, 4096);
     output.Resize(2, 4096);
     for (std::uint32_t channel = 0; channel < 12; ++channel) {
@@ -77,13 +81,27 @@ void TestProfile(const std::wstring& path, std::uint32_t rate) {
                 const float sample = output.Plane(ear)[i];
                 Expect(std::isfinite(sample), "Non-finite output");
                 peak = (std::max)(peak, std::abs(sample));
+                energy[channel][ear] += static_cast<double>(sample) * sample;
             }
             Expect(peak >= 1e-6f, "Silent impulse response");
-            std::printf("%s ear=%u peak=%g\n", SpeakerName(GetLayout(layout).speakers[channel]), ear, peak);
+            std::printf("%s ear=%u peak=%g energy=%g\n",
+                SpeakerName(GetLayout(layout).speakers[channel]), ear, peak, energy[channel][ear]);
         }
         bus.Clear();
         Expect(node.Process(bus, layout, rate, output), "Tail block rejected");
+        for (std::uint32_t ear = 0; ear < output.Channels(); ++ear) {
+            for (std::uint32_t i = 0; i < output.Frames(); ++i) {
+                Expect(std::abs(output.Plane(ear)[i]) < 1e-6f,
+                    "SOFA response continued beyond the declared 4096-frame window");
+            }
+        }
     }
+    std::printf("direction rate=%u FL(L/R)=%g/%g FR(L/R)=%g/%g\n", rate,
+        energy[0][0], energy[0][1], energy[1][0], energy[1][1]);
+    Expect(energy[0][0] > energy[0][1] * 1.2,
+        "Front-left SOFA direction did not favour the left ear");
+    Expect(energy[1][1] > energy[1][0] * 1.2,
+        "Front-right SOFA direction did not favour the right ear");
     auto reject = [&](LayoutId id, std::uint32_t hz) {
         Mark(output);
         Expect(!node.Process(bus, id, hz, output) && *node.LastError(), "Invalid block accepted");
@@ -117,6 +135,64 @@ void TestProfile(const std::wstring& path, std::uint32_t rate) {
     Expect(!node.Process(bus, layout, rate, output), "Disabled graph produced samples");
     ExpectUntouched(output);
 }
+
+void TestConcurrentPublication(const std::wstring& path, std::uint32_t rate) {
+    SofaRenderer node;
+    std::string error;
+    Expect(node.Prepare(path, rate, error), "Concurrent test profile could not prepare");
+    std::atomic<bool> observed{false};
+    std::atomic<std::uint32_t> blocks{0};
+    std::atomic<std::uint32_t> invalidBlocks{0};
+    std::atomic<bool> outputValid{true};
+    // The worker prepares/reclaims while exactly one reader queries Ready and
+    // processes blocks; any rejected block must leave the fallback destination
+    // untouched. TestProfile separately verifies invalidation and reprepare.
+    std::jthread reader([&](std::stop_token stop) {
+        SpatialRenderBuffer bus, output;
+        bus.Resize(12, 64);
+        output.Resize(2, 64);
+        bus.Clear();
+        while (!stop.stop_requested()) {
+            const bool ready = node.Ready();
+            observed.store(true);
+            if (!ready) {
+                std::this_thread::yield();
+                continue;
+            }
+            Mark(output);
+            if (node.Process(bus, layout, rate, output)) {
+                blocks.fetch_add(1);
+                for (std::uint32_t ear = 0; ear < 2; ++ear)
+                    for (std::uint32_t i = 0; i < output.Frames(); ++i)
+                        if (!std::isfinite(output.Plane(ear)[i])) outputValid.store(false);
+            } else {
+                invalidBlocks.fetch_add(1);
+                for (std::uint32_t ear = 0; ear < 2; ++ear)
+                    for (std::uint32_t i = 0; i < output.Frames(); ++i)
+                        if (output.Plane(ear)[i] != sentinel) outputValid.store(false);
+            }
+        }
+    });
+    while (!observed.load()) std::this_thread::yield();
+    while (!blocks.load()) std::this_thread::yield();
+    for (int i = 0; i < 8; ++i) {
+        node.Disable();
+        node.CollectRetired();
+        Expect(node.Prepare(path, rate, error), "Concurrent replacement failed");
+    }
+    reader.request_stop();
+    reader.join();
+    node.CollectRetired();
+    Expect(outputValid.load(), "Concurrent render corrupted output or fallback destination");
+    Expect(blocks.load() > 0,
+        "Concurrent test did not complete any render blocks");
+    Expect(node.Prepare(path, rate, error) && node.Ready(),
+        "Old render invalidation disabled the replacement graph");
+    node.Disable();
+    Expect(!node.Ready(), "Concurrent test disable left readiness set");
+    std::printf("PASS SOFA concurrent publication blocks=%u rejected=%u\n",
+        blocks.load(), invalidBlocks.load());
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) try {
@@ -131,6 +207,7 @@ int wmain(int argc, wchar_t** argv) try {
     const auto rate = std::wcstoul(argv[2], &end, 10);
     Expect(end != argv[2] && !*end && (rate == 44100 || rate == 48000 || rate == 96000), "Invalid test rate");
     TestProfile(argv[1], static_cast<std::uint32_t>(rate));
+    TestConcurrentPublication(argv[1], static_cast<std::uint32_t>(rate));
     std::puts("PASS real SOFA supplied profile/rate only");
     return 0;
 } catch (const std::exception& ex) {

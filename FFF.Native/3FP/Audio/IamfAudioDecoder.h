@@ -117,7 +117,9 @@ public:
     /// a whole file up front is not an option.
     bool OpenFile(const std::string& pathUtf8, std::string& error);
     /// Reads stream descriptors and lists/selects presentations before any PCM.
-    /// Uses the file cancellation probe and preserves buffered access units.
+    /// Uses the file cancellation probe and preserves buffered access units. Returns
+    /// true only once configured; an oversized descriptor prefix fails with an
+    /// explicit bounded-work error and leaves the decoder open for a later retry.
     bool ConfigureFile(std::string& error);
     /// Optional cancellation probe, called on the thread driving PumpFile. Install
     /// or clear it on that same thread; the probe may read an atomic cancellation
@@ -129,7 +131,9 @@ public:
     /// Produces up to `maxFrames` frames, appending (frame, position100ns) pairs to
     /// `out`. `atEnd` is set once the file and the decoder's delay line are drained.
     /// Cancellation returns false with `atEnd` false; any frames already in `out`
-    /// remain owned by the caller, as on other decoding errors.
+    /// remain owned by the caller, as on other decoding errors. A call also yields
+    /// successfully with `atEnd` false after a bounded amount of decoder work; all
+    /// file cursors and decoder delay state remain in place for the next call.
     bool PumpFile(std::size_t maxFrames,
         std::vector<std::pair<AVFrame*, std::int64_t>>& out, bool& atEnd,
         std::string& error);
@@ -202,6 +206,38 @@ public:
     bool HasSpatialFrameSink() const noexcept { return static_cast<bool>(spatialSink_); }
 
 private:
+#if defined(FFF_SECURITY_REGRESSION_TESTS)
+    friend struct PlayerSecurityRegression;
+#endif
+
+    // Bounds one PumpFile invocation without changing persistent decoder state.
+    // Input is counted as bytes offered to libiamf (including configure retries).
+    struct FilePumpBudget final {
+        static constexpr std::size_t MaxDecoderCalls = 64;
+        static constexpr std::size_t MaxInputBytes = 256u * 1024u;
+
+        std::size_t decoderCalls = 0;
+        std::size_t inputBytes = 0;
+
+        constexpr std::size_t RemainingInputBytes() const noexcept {
+            return inputBytes < MaxInputBytes ? MaxInputBytes - inputBytes : 0;
+        }
+        constexpr std::size_t LimitInput(const std::size_t requested) const noexcept {
+            const auto remaining = RemainingInputBytes();
+            return requested < remaining ? requested : remaining;
+        }
+        constexpr bool Exhausted() const noexcept {
+            return decoderCalls >= MaxDecoderCalls || inputBytes >= MaxInputBytes;
+        }
+        constexpr bool TryBeginCall(const std::size_t bytes) noexcept {
+            if (decoderCalls >= MaxDecoderCalls || bytes > RemainingInputBytes())
+                return false;
+            ++decoderCalls;
+            inputBytes += bytes;
+            return true;
+        }
+    };
+
     /// Wraps `producedSamples` of interleaved S16 PCM from pcm_ into an AVFrame
     /// and hands it to `sink`. Shared by Decode and the flush path.
     bool Deliver(int producedSamples, std::int64_t pts100ns,

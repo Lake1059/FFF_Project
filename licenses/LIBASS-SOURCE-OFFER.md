@@ -7,7 +7,7 @@
 这些组件以**独立 DLL** 形式随包分发，未静态链接进 `FFF.Player.exe` 或 `FFF.Native.dll`：
 
 - `ass-9.dll`（libass，ISC）
-- `bluray-3.dll`（libbluray，LGPL-2.1-or-later）
+- `bluray-4.dll`（libbluray，LGPL-2.1-or-later）
 - `udfread-3.dll`（libudfread，LGPL-2.1-or-later）
 - `iconv-2.dll`、`charset-1.dll`（libiconv，LGPL）
 - `fribidi-0.dll`（fribidi，LGPL-2.1-or-later）
@@ -16,7 +16,7 @@
 - `brotlicommon.dll`、`brotlidec.dll`（MIT）
 - `bz2.dll`（bzip2-1.0.6）
 - `libpng16.dll`（libpng-2.0）
-- `z.dll`（Zlib）
+- `libz.dll`（zlib Release；Debug 文件为 `libzd.dll`）
 - `libxml2.dll`（MIT）
 
 `libass` 本身是 ISC；LGPL 义务主要来自 libbluray、libudfread、libiconv/charset、fribidi。动态链接的 DLL 可由用户用兼容构建替换，不需要对 3FP 目标文件做重新链接。
@@ -27,20 +27,20 @@
 
 | 组件 | 上游源码/版本入口 |
 |---|---|
-| libass | <https://github.com/libass/libass>（vcpkg 当前 0.17.4） |
-| libbluray | <https://code.videolan.org/videolan/libbluray>（vcpkg 当前 1.4.1#1） |
+| libass | <https://github.com/libass/libass>（vcpkg 当前 0.17.5#1） |
+| libbluray | <https://code.videolan.org/videolan/libbluray>（vcpkg 当前 1.5.2） |
 | libudfread | <https://code.videolan.org/videolan/libudfread>（vcpkg 当前 1.2.0） |
-| libiconv | <https://www.gnu.org/software/libiconv/>（vcpkg 当前 1.18） |
-| fribidi | <https://github.com/fribidi/fribidi>（vcpkg 当前 1.0.16） |
-| freetype | <https://gitlab.freedesktop.org/freetype/freetype>（vcpkg 当前 2.14.3） |
-| harfbuzz | <https://github.com/harfbuzz/harfbuzz>（vcpkg 当前 14.2.0） |
-| brotli | <https://github.com/google/brotli>（vcpkg 当前 1.2.0） |
-| bzip2 | <https://sourceware.org/bzip2/>（vcpkg 当前 1.0.8） |
-| libpng | <https://github.com/pnggroup/libpng>（vcpkg 当前 1.6.58） |
-| zlib | <https://github.com/madler/zlib>（vcpkg 当前 1.3.2） |
-| libxml2 | <https://gitlab.gnome.org/GNOME/libxml2>（vcpkg 当前 2.15.3） |
+| libiconv | <https://www.gnu.org/software/libiconv/>（vcpkg 当前 1.19.1） |
+| fribidi | <https://github.com/fribidi/fribidi>（vcpkg 当前 1.0.18） |
+| freetype | <https://gitlab.freedesktop.org/freetype/freetype>（vcpkg 当前 2.15.0） |
+| harfbuzz | <https://github.com/harfbuzz/harfbuzz>（vcpkg 当前 15.1.0#1） |
+| brotli | <https://github.com/google/brotli>（vcpkg 当前 1.2.1） |
+| bzip2 | <https://sourceware.org/bzip2/>（vcpkg 当前 1.0.8#6） |
+| libpng | <https://github.com/pnggroup/libpng>（vcpkg 当前 1.6.59#1） |
+| zlib | <https://github.com/madler/zlib>（vcpkg 当前 1.4） |
+| libxml2 | <https://gitlab.gnome.org/GNOME/libxml2>（vcpkg 当前 2.15.4） |
 
-具体补丁与编译参数以 `third_party/vcpkg_installed` 的 vcpkg 构建记录和 `tools/准备Libass.ps1` 为准。
+具体补丁与编译参数以 `.deps/native/vcpkg_installed` 的 vcpkg 构建记录和 `tools/准备Libass.ps1` 为准。
 
 ## 3. 书面提供承诺
 

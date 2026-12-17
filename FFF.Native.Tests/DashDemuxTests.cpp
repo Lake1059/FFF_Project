@@ -3,14 +3,17 @@ extern "C" {
 #include <libavutil/error.h>
 }
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 int main() {
-    const char* url = "http://127.0.0.1:18866/dash-test/manifest.mpd";
+    const char* origin = std::getenv("FFF_TEST_BASE_URL");
+    const std::string url = std::string(origin && *origin ? origin : "http://127.0.0.1:18866")
+        + "/dash-test/manifest.mpd";
     AVFormatContext* format = nullptr;
     AVDictionary* options = nullptr;
     av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls,file,crypto,data", 0);
-    const int result = avformat_open_input(&format, url, nullptr, &options);
+    const int result = avformat_open_input(&format, url.c_str(), nullptr, &options);
     av_dict_free(&options);
     if (result < 0) {
         char error[AV_ERROR_MAX_STRING_SIZE]{};

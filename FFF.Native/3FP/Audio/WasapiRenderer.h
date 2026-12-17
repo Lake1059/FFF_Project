@@ -3,7 +3,6 @@
 #include "3FR/Api/FFF.Native.Api.h"
 #include "3FP/Api/FFF.Player.AudioRenderPlug.h"
 #include "3FP/Api/FFF.Player.AudioPassthrough.h"
-#include "3FP/Audio/AsrAudioTap.h"
 #include "3FP/Audio/RealtimeLoudness.h"
 #include "3FP/Audio/MonitorSession.h"
 #include "3FP/Audio/MonitorAnalyzer.h"
@@ -62,6 +61,7 @@ struct PlayerAudioRuntimeState final {
     void ResetDiagnostics() noexcept {
         buffered100ns.store(0, std::memory_order_relaxed);
         underruns.store(0, std::memory_order_relaxed);
+        pcmPoolCompactedFrames.store(0, std::memory_order_relaxed);
         timestampJitterFrames.store(0, std::memory_order_relaxed);
         discontinuities.store(0, std::memory_order_relaxed);
         insertedSilenceFrames.store(0, std::memory_order_relaxed);
@@ -88,6 +88,8 @@ struct PlayerAudioRuntimeState final {
     std::array<std::atomic<float>, MaximumChannels> inputValues{};
     std::atomic<std::int64_t> buffered100ns{0};
     std::atomic<std::uint64_t> underruns{0};
+    // Legacy diagnostic retained for existing readers; PCM is never compacted.
+    std::atomic<std::uint64_t> pcmPoolCompactedFrames{0};
     std::atomic<std::uint64_t> timestampJitterFrames{0};
     std::atomic<std::uint64_t> discontinuities{0};
     std::atomic<std::uint64_t> insertedSilenceFrames{0};
@@ -227,16 +229,18 @@ public:
     // Capture upstream gain/normalization/limiter changes in the next PCM epoch.
     // Reset/Notify/Process on the graph itself are exclusively device producer calls.
     void NotifyMonitorExternalGainChange() noexcept;
-    // A-02: dynamic pool ceiling for resident decoded-PCM bytes. Unlike the old
-    // hard cap, exceeding the ceiling never rejects a decoded frame: the pool
-    // compacts the oldest queued PCM into logical silence (timeline preserved) and
-    // keeps accepting. poolLimitBytes == 0 disables the ceiling and restores the
-    // historical unbounded queue; targetBytes is the adaptive drain watermark the
-    // pool compacts back to after crossing the ceiling. Called on the session worker.
+    // Soft admission budget for unconsumed queued PCM, not a hard RSS/capacity
+    // limit. Each Enqueue/Finish batch is accepted in full; the session checks
+    // PcmFeedBlocked before producing the next batch. poolLimitBytes == 0 disables
+    // pressure; otherwise high is max(poolLimitBytes, targetBytes) for preroll.
+    // Once high is reached, pressure clears at min(targetBytes, high * 3 / 4),
+    // or high * 3 / 4 when targetBytes is 0. Logical gaps consume no PCM budget.
+    // Idle reusable-buffer capacity is limited separately. Session worker only.
     void SetPcmBudgetBytes(std::uint64_t poolLimitBytes, std::uint64_t targetBytes) noexcept;
-    // Legacy aliases kept for existing callers/probes. `PcmHardCapBytes` now
-    // reports the dynamic pool ceiling, and `PcmCapRejectedFrames` reports frames
-    // compacted by the pool (never enqueue rejections).
+    // Thread-safe snapshot of the admission latch.
+    bool PcmFeedBlocked() const noexcept;
+    // Legacy diagnostics: the current effective budget and two constant-zero
+    // counters. Budget pressure never rejects frames or replaces PCM with silence.
     std::uint64_t PcmHardCapBytes() const noexcept;
     std::uint64_t PcmCapRejectedFrames() const noexcept;
     std::uint64_t PcmPoolCompactedFrames() const noexcept;
@@ -313,7 +317,6 @@ public:
     // never race a Produce, exactly like SetAudioRenderPlug. The tap is held by
     // reference for as long as it is installed, which is what lets the session
     // replace or free it across a device switch without a retire list.
-    void SetAsrTap(std::shared_ptr<AsrAudioTap> tap) noexcept;
 
     // ---- bitstream passthrough (FFF.Player.AudioPassthrough.h) ----
     // Arms the non-PCM exclusive route with the module's format decision. Must
@@ -340,6 +343,9 @@ public:
     bool BitstreamFormatRejected() const noexcept { return bitstreamFormatRejected_; }
 
 private:
+#if defined(FFF_SECURITY_REGRESSION_TESTS)
+    friend struct PlayerSecurityRegression;
+#endif
     // Which route one decoded frame takes through the seam.
     enum class BedRoute {
         // Outside the seam: no plug, a 2.0 bed (the device is already stereo), or a
@@ -376,10 +382,9 @@ private:
     void UpdateProcessingDrained(bool endpointEmpty) noexcept; // mutex_ held; device only
     std::uint32_t QueuedProcessingTailFrames() const noexcept; // mutex_ held
     FFFResult EnsureResampler(const AVFrame* frame, const BedRoute route) noexcept;
-    // The same swr allocation the non-seam path builds, but kept in its own slot so
-    // a plug that bails out mid-stream can fold exactly the way today's code folds
-    // (same layout, same rate, same rematrix options) without tearing down the
-    // plug-fed slot. Only ever created for a frame the plug declined.
+    // For a per-frame plug decline, fold the decoded bed to stereo planar float at
+    // the source rate. Its output then enters resampler_, shared with plug output,
+    // so alternating plug/fold frames retain one final rate-conversion history.
     FFFResult EnsureFoldResampler(const AVFrame* frame) noexcept;
     // Bed in its codec format -> the same bed as planar float32, channel layout and
     // sample rate untouched. Skipped entirely when the frame already is FLTP.
@@ -397,14 +402,13 @@ private:
     void CloseEvents() noexcept;
     void SetError(std::string message) noexcept;
     // Current logical queued bytes (PCM + logical silence), used for buffering
-    // duration and external observation. This is NOT the pool's resident-memory
-    // gauge: long edit gaps are represented as silence and allocate no PCM.
-    // Caller must hold mutex_ for a precise value.
+    // duration and external observation. Long edit gaps allocate no PCM.
     std::size_t QueuedPcmBytes() const noexcept;
-    // Convert the oldest queued PCM to logical silence until residentBytes_ is at
-    // or below the dynamic pool ceiling. Caller must hold mutex_. Never rejects
-    // or drops timeline duration; only the audio content becomes silence.
-    void CompactPoolLocked() noexcept;
+    // These helpers require mutex_. Pressure only gates future producer batches;
+    // trimming/recycling touches idle buffers, never queued PCM.
+    void UpdatePcmPressureLocked() noexcept;
+    void TrimReusableBuffersLocked() noexcept;
+    void CacheReusableBufferLocked(std::vector<std::uint8_t>& bytes) noexcept;
 
     std::wstring endpointId_;
     bool exclusive_;
@@ -436,32 +440,30 @@ private:
     // Logical timeline bytes (PCM + silence); drives Buffered100ns and the
     // water-level policy.
     std::size_t queuedBytes_;
-    // Actual resident decoded-PCM bytes, excluding logical silence. This is the
-    // only gauge the dynamic pool may compact against, so a multi-second TrueHD
-    // timestamp gap can never masquerade as allocated memory.
+    // Unconsumed queued PCM bytes, excluding logical silence and consumed prefixes.
+    // This is an admission gauge, not allocated capacity: queued vectors can retain
+    // consumed prefixes/spare capacity, and idle buffers have their own limit.
     std::size_t residentBytes_;
-    // Dynamic pool ceiling and the adaptive target watermark. The ceiling is
-    // atomic because PcmHardCapBytes() may be read on any thread; Enqueue reads
-    // it under mutex_. pcmTargetBytes_ is the high-load drain watermark: crossing
-    // the ceiling compacts back to it, so the pool is not pinned at the ceiling.
+    // Dynamic high watermark and adaptive target. The budget is atomic for the
+    // legacy PcmHardCapBytes accessor; target and pressure latch require mutex_.
     std::atomic<std::uint64_t> pcmPoolLimitBytes_{0};
     std::uint64_t pcmTargetBytes_ = 0;
-    std::atomic<std::uint64_t> pcmPoolCompactedFrames_{0};
-    // A-06 reuse-pool targets, rescaled by SetPcmBudgetBytes_. Defaults reproduce
-    // the historical 8 x 1 MiB pool. The pool itself is never evicted here: a
-    // lower target only stops storing future returns past the cap, so buffers
-    // already lent out drain naturally on their next use.
+    bool pcmFeedBlocked_ = false;
+    // Independent idle-cache limits for count, per-buffer capacity and total
+    // capacity. Budget changes immediately trim idle buffers; queued PCM drains
+    // normally and is cached only if it fits all current limits.
     std::size_t reusableBufferTargetCount_;
     std::size_t reusableBufferTargetBytes_;
+    std::uint64_t reusableBufferCapacityLimit_;
     SwrContext* resampler_;
     bool monoAudio_ = false; // Only accessed by the session worker, like resampler_.
     AVChannelLayout inputChannelLayout_;
     std::int32_t inputSampleRate_;
     std::int32_t inputSampleFormat_;
-    // Seam slots. foldResampler_ mirrors resampler_'s role for one declined frame;
-    // bedConverter_ only ever changes sample format, never layout or rate, because
-    // the plug's contract is planar float32 and handing it the codec's native
-    // format would push av_sample_fmt knowledge across the module boundary.
+    // Seam slots. foldResampler_ only downmixes a declined source frame to stereo
+    // planar float at its original rate; resampler_ owns the shared final rate
+    // conversion for both fallback and plug output. bedConverter_ only changes
+    // sample format, never layout or rate, for the plug's planar-float contract.
     SwrContext* foldResampler_ = nullptr;
     AVChannelLayout foldInputLayout_{};
     std::int32_t foldSampleRate_ = 0;
@@ -495,7 +497,6 @@ private:
     // device switch re-installs it into the successor instead of inheriting an
     // instance's ownership). Touched only on the session worker, like the plug
     // view above; Enqueue reads it there and nowhere else.
-    std::shared_ptr<AsrAudioTap> asrTap_;
     // ---- bitstream passthrough state ----------------------------------------
     // The decision is armed before Start() and never flipped on a live renderer
     // (engagement re-creates the renderer), so the render thread may read

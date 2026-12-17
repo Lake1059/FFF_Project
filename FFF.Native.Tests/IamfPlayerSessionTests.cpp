@@ -4,7 +4,9 @@
 #include <windows.h>
 
 #include "3FP/Api/FFF.Player.Api.h"
+#include "3FP/Api/FFF.Player.Monitor.h"
 #include "3FP/Api/FFF.Player.Spatial.h"
+#include "IamfScanFixture.h"
 
 #include <cstdio>
 #include <string>
@@ -31,10 +33,13 @@ bool WaitForState(FFF3FPHandle player, FFF3FPState wanted, int timeoutMs) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: IamfPlayerSessionTests.exe <file.iamf>\n");
+    if (argc > 2) {
+        std::fprintf(stderr, "usage: IamfPlayerSessionTests.exe [multichannel-file.iamf]\n");
         return 2;
     }
+    IamfScanFixture::ScopedFixture fixture(IamfScanFixture::MakeIamfSessionFixture());
+    const char* path = argc == 2 ? argv[1] : fixture.Path().c_str();
+    std::printf("[iamf-session] material=%s\n", argc == 2 ? "caller supplied multichannel" : "synthetic dual-element LPCM (4 content channels)");
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(com)) {
         std::fprintf(stderr, "CoInitializeEx failed: 0x%08lX\n",
@@ -61,7 +66,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    result = FFF3FP_Open(player, argv[1]);
+    result = FFF3FP_Open(player, path);
     std::printf("open=%d\n", static_cast<int>(result));
     if (result != FFFResult::Success) {
         FFF3FP_Destroy(player);
@@ -70,6 +75,35 @@ int main(int argc, char** argv) {
     }
     if (!WaitForState(player, FFF3FPState::Ready, 3000)) {
         std::fprintf(stderr, "[iamf-session] FAIL: did not reach Ready\n");
+        FFF3FP_Destroy(player);
+        CoUninitialize();
+        return 1;
+    }
+    // Detailed element loudness is opt-in, like the monitor UI subscription.
+    // Querying it without subscribing correctly returns NotFound.
+    FFF3FPMonitorSnapshot monitor{};
+    monitor.size = sizeof(monitor);
+    monitor.version = FFF3FP_MONITOR_VERSION;
+    const auto monitorResult = FFF3FP_GetMonitorSnapshot(player, &monitor);
+    FFF3FPMonitorCommand subscribe{};
+    subscribe.size = sizeof(subscribe);
+    subscribe.version = FFF3FP_MONITOR_VERSION;
+    subscribe.generation = monitor.generation;
+    subscribe.requestId = 1;
+    subscribe.action = 3; // subscribe
+    subscribe.value = 1;
+    const auto subscribeResult = FFF3FP_ApplyMonitorCommand(player, &subscribe);
+    FFF3FPMonitorSnapshot subscribed{};
+    subscribed.size = sizeof(subscribed);
+    subscribed.version = FFF3FP_MONITOR_VERSION;
+    const auto subscribedResult = FFF3FP_GetMonitorSnapshot(player, &subscribed);
+    std::printf("early-subscribe snapshot=%d apply=%d read=%d subscribed=%u (before Play)\n",
+        static_cast<int>(monitorResult), static_cast<int>(subscribeResult),
+        static_cast<int>(subscribedResult), subscribed.subscribed);
+    if (monitorResult != FFFResult::Success || subscribeResult != FFFResult::Success ||
+        subscribedResult != FFFResult::Success || subscribed.subscribed != 1) {
+        std::fprintf(stderr, "[iamf-session] FAIL: monitor subscription snapshot=%d apply=%d\n",
+            static_cast<int>(monitorResult), static_cast<int>(subscribeResult));
         FFF3FP_Destroy(player);
         CoUninitialize();
         return 1;
@@ -165,12 +199,17 @@ int main(int argc, char** argv) {
         static_cast<int>(presentationResult), presentation.id, presentation.elementCount,
         presentation.active);
     FFFResult selectResult = FFFResult::InvalidState;
+    auto targetPresentation = presentation.id;
+    if (argc == 1) targetPresentation = IamfScanFixture::SessionPresentation1;
     if (presentationResult == FFFResult::Success) {
-        selectResult = FFF3FP_SetSpatialIamfPresentation(player, presentation.id);
+        selectResult = FFF3FP_SetSpatialIamfPresentation(player, targetPresentation);
         Sleep(150);
     }
-    std::printf("presentation-select id=%u result=%d\n", presentation.id,
-        static_cast<int>(selectResult));
+    FFF3FPSpatialIamfPresentation selected{};
+    selected.size = sizeof(selected);
+    const auto selectedResult = FFF3FP_GetSpatialIamfPresentation(player, argc == 1 ? 1 : 0, &selected);
+    std::printf("presentation-select id=%u result=%d read=%d active=%u\n", targetPresentation,
+        static_cast<int>(selectResult), static_cast<int>(selectedResult), selected.active);
 
     FFF3FPSpatialElementLoudness elementLoudness{};
     elementLoudness.size = sizeof(elementLoudness);
@@ -204,14 +243,17 @@ int main(int argc, char** argv) {
 
     const bool elementMeterOk = elementCountResult == FFFResult::Success &&
         elementMeterCount > 0 && elementResult == FFFResult::Success &&
-        elementMeter.channels > 0 && elementMeter.peak > 0.0f;
+        elementMeter.channels > 0 && elementMeter.peak > 0.0f &&
+        (argc == 2 || elementMeterCount == IamfScanFixture::SessionElementCount);
     const bool loudnessMeterOk = loudnessResult == FFFResult::Success &&
         loudnessMeter.channelCount > 0 && resetLoudness == FFFResult::Success &&
         resetRead == FFFResult::Success && resetReadback.valid == 0 &&
         resetReadback.integratedLufs <= -119.0f;
     const bool presentationOk = presentationCountResult == FFFResult::Success &&
         presentationCount > 0 && presentationResult == FFFResult::Success &&
-        presentation.id > 0 && selectResult == FFFResult::Success;
+        presentation.id > 0 && selectResult == FFFResult::Success &&
+        selectedResult == FFFResult::Success && selected.active && selected.id == targetPresentation &&
+        (argc == 2 || presentationCount == 2);
     const bool elementLoudnessOk = elementLoudnessResult == FFFResult::Success &&
         elementLoudness.id == elementMeter.id && elementLoudness.channels > 0 &&
         elementLoudness.valid != 0 && elementLoudness.blockCount > 0;
@@ -221,9 +263,11 @@ int main(int argc, char** argv) {
     FFF3FP_Destroy(player);
     CoUninitialize();
 
-    const bool sceneOk = scene.sourceCount > 0;
+    const bool sceneOk = scene.sourceCount > 0 &&
+        (argc == 2 || scene.sourceCount == IamfScanFixture::SessionElementCount);
     const bool meterOk = meter.channelCount > 0 && meter.outputPeak > 0.0f;
-    const bool iamfOk = snapshot.iamfActive != 0 && snapshot.iamfContentChannels > 2;
+    const bool iamfOk = snapshot.iamfActive != 0 && snapshot.iamfContentChannels > 2 &&
+        (argc == 2 || snapshot.iamfContentChannels == IamfScanFixture::SessionContentChannels);
     if (!sceneOk || !meterOk || !iamfOk || !loudnessOk || !elementMeterOk ||
         !loudnessMeterOk || !presentationOk || !elementLoudnessOk) {
         std::fprintf(stderr,

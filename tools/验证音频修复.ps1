@@ -14,6 +14,7 @@ param(
 
     [string]$OutDir = "FFF.Native.Tests\_out-fix1",
     [int]$TimeoutSec = 180,
+    [string]$NativeDependencyRoot = "",
 
     # 已构建过、只想重跑回归时加这个开关。
     [switch]$SkipBuild
@@ -27,12 +28,14 @@ $ProjectRoot = [IO.Path]::GetFullPath((Join-Path $ScriptDirectory ".."))
 
 . (Join-Path $ScriptDirectory "Resolve-Toolchain.ps1")
 . (Join-Path $ScriptDirectory "Resolve-NativeDependencies.ps1")
+$NativeDependencyRoot = Get-NativeDependencyRoot -ProjectRoot $ProjectRoot `
+    -DependencyRoot $NativeDependencyRoot
 
 # 运行器需要 FFmpeg 的 DLL 目录在 PATH 里，否则测试进程会以
 # -1073741515 (DLL_NOT_FOUND) 直接退出。两个候选路径都补上，缺哪个跳哪个。
 $ffmpegCandidates = @(
     "C:\PLAN\FFmpeg",
-    (Join-Path $ProjectRoot "third_party\ffmpeg\bin\x64")
+    (Join-Path $NativeDependencyRoot "ffmpeg\bin\x64")
 )
 $pathParts = @()
 foreach ($candidate in $ffmpegCandidates) {
@@ -45,7 +48,8 @@ if ($pathParts.Count -gt 0) {
 if (-not $SkipBuild) {
     Write-Host "== 构建 FFF.Native $Configuration ==" -ForegroundColor Cyan
     $msbuild = Get-MSBuildTool
-    Invoke-ProductNativeBuild -MSBuild $msbuild -ProjectRoot $ProjectRoot -Configuration $Configuration
+    Invoke-ProductNativeBuild -MSBuild $msbuild -ProjectRoot $ProjectRoot `
+        -Configuration $Configuration -DependencyRoot $NativeDependencyRoot
     Write-Host "构建通过。" -ForegroundColor Green
 } else {
     Write-Host "== 跳过构建（-SkipBuild）==" -ForegroundColor Yellow
@@ -67,7 +71,8 @@ if ([string]::IsNullOrWhiteSpace($pwsh)) {
 $results = @()
 foreach ($name in $Suite) {
     Write-Host "== $name ==" -ForegroundColor Cyan
-    & $pwsh -NoProfile -File $runner -Suite $name -OutDir $OutDir -TimeoutSec $TimeoutSec
+    & $pwsh -NoProfile -File $runner -Suite $name -OutDir $OutDir -TimeoutSec $TimeoutSec `
+        -NativeDependencyRoot $NativeDependencyRoot
     $code = $LASTEXITCODE
     # 运行器约定：0 通过、3 跳过（缺夹具/缺模块）、其它为失败。
     $state = switch ($code) {

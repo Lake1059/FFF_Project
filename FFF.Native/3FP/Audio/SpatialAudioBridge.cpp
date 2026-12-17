@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "3FP/Audio/SpatialAudioBridge.h"
+#include "3FP/Audio/AudioPipeline.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -502,13 +503,13 @@ void SpatialAudioBridge::ClearSpatialScene() noexcept {
 }
 
 bool SpatialAudioBridge::ShouldProcess(const AVFrame* const frame) const noexcept {
-    if (frame == nullptr || frame->nb_samples <= 0) return false;
-    if (impl_->config.sampleRate == 0 || impl_->config.outputChannels == 0) return false;
-    if (frame->ch_layout.nb_channels <= 2) return false;
-    if (frame->metadata != nullptr &&
-        av_dict_get(frame->metadata, kSpatialProcessedMetadata, nullptr, 0) != nullptr)
-        return false;
-    return true;
+    if (frame == nullptr) return false;
+    const bool spatiallyProcessed = frame->metadata != nullptr &&
+        av_dict_get(frame->metadata, kSpatialProcessedMetadata, nullptr, 0) != nullptr;
+    return AudioPipeline::NativeSpatialCandidate({frame->nb_samples,
+        frame->ch_layout.nb_channels,
+        spatiallyProcessed},
+        impl_->config.sampleRate != 0 && impl_->config.outputChannels != 0);
 }
 
 AVFrame* SpatialAudioBridge::Process(const AVFrame* const frame,

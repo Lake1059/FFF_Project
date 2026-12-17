@@ -230,6 +230,7 @@ struct Channel {
 
 struct MonitorFir::State {
     U rate = 0, taps = 0;
+    U matrixInputs = 0, matrixOutputs = 0;
     bool bypass = false;
     std::vector<Channel> filters;
 
@@ -267,27 +268,83 @@ bool MonitorFir::LoadWav(const std::wstring& path, U sampleRate, U channels, std
         std::vector<Byte> bytes;
         Wave wave;
         if (!ReadLocal(path, bytes, error) || !wave.Parse(bytes, sampleRate, channels, error)) return false;
-        auto prepared = std::make_unique<State>();
-        prepared->rate = sampleRate;
-        prepared->taps = wave.taps;
-        prepared->filters.reserve(channels);
-        std::vector<float> ir(wave.taps);
+        std::vector<std::vector<float>> responses(channels, std::vector<float>(wave.taps));
         for (U channel = 0; channel < channels; ++channel) {
-            double norm = 0;
             for (U i = 0; i < wave.taps; ++i) {
                 const double coefficient = wave.Read(i, channel);
                 if (!std::isfinite(coefficient) || std::abs(coefficient) > 8.0)
                     return Fail(error, "Invalid FIR coefficient (maximum magnitude 8)");
-                ir[i] = static_cast<float>(coefficient);
-                norm += std::abs(ir[i]);
+                responses[channel][i] = static_cast<float>(coefficient);
+            }
+        }
+        return LoadImpulseResponses(responses, sampleRate, error);
+    } catch (const std::exception&) {
+        return Fail(error, "Cannot read or prepare FIR");
+    }
+}
+
+bool MonitorFir::LoadImpulseResponses(const std::vector<std::vector<float>>& responses,
+    U sampleRate, std::string& error) {
+    error.clear();
+    if (sampleRate < 8000 || sampleRate > 192000 || responses.empty() || responses.size() > 24)
+        return Fail(error, "Invalid FIR endpoint format");
+    try {
+        auto prepared = std::make_unique<State>();
+        prepared->rate = sampleRate;
+        prepared->filters.reserve(responses.size());
+        for (const auto& ir : responses) {
+            if (ir.empty() || ir.size() > MaxTaps) return Fail(error, "Invalid FIR response length");
+            double norm = 0;
+            for (const float coefficient : ir) {
+                if (!std::isfinite(coefficient) || std::abs(coefficient) > 8.0f)
+                    return Fail(error, "Invalid FIR coefficient (maximum magnitude 8)");
+                norm += std::abs(coefficient);
             }
             if (!(norm > 0 && norm <= 128)) return Fail(error, "Empty or excessive FIR (L1 limit 128)");
             prepared->filters.emplace_back(ir);
+            prepared->taps = (std::max)(prepared->taps, static_cast<U>(ir.size()));
         }
         state_ = std::move(prepared);
         return true;
     } catch (const std::exception&) {
         return Fail(error, "Cannot read or prepare FIR");
+    }
+}
+
+bool MonitorFir::LoadImpulseResponseMatrix(
+    const std::vector<std::vector<std::vector<float>>>& responses,
+    U sampleRate, std::string& error) {
+    error.clear();
+    if (sampleRate < 8000 || sampleRate > 192000 || responses.empty() || responses.size() > 24)
+        return Fail(error, "Invalid FIR output count");
+    const auto inputs = responses.front().size();
+    if (!inputs || inputs > 24 || std::any_of(responses.begin(), responses.end(),
+        [inputs](const auto& output) { return output.size() != inputs; }))
+        return Fail(error, "Invalid FIR matrix dimensions");
+    try {
+        auto prepared = std::make_unique<State>();
+        prepared->rate = sampleRate;
+        prepared->matrixInputs = static_cast<U>(inputs);
+        prepared->matrixOutputs = static_cast<U>(responses.size());
+        prepared->filters.reserve(inputs * responses.size());
+        for (const auto& output : responses) {
+            for (const auto& ir : output) {
+                if (ir.empty() || ir.size() > MaxTaps) return Fail(error, "Invalid FIR response length");
+                double norm = 0;
+                for (const float coefficient : ir) {
+                    if (!std::isfinite(coefficient) || std::abs(coefficient) > 8.0f)
+                        return Fail(error, "Invalid FIR coefficient (maximum magnitude 8)");
+                    norm += std::abs(coefficient);
+                }
+                if (!(norm > 0 && norm <= 128)) return Fail(error, "Empty or excessive FIR (L1 limit 128)");
+                prepared->filters.emplace_back(ir);
+                prepared->taps = (std::max)(prepared->taps, static_cast<U>(ir.size()));
+            }
+        }
+        state_ = std::move(prepared);
+        return true;
+    } catch (const std::exception&) {
+        return Fail(error, "Cannot prepare FIR matrix");
     }
 }
 
@@ -319,4 +376,30 @@ void MonitorFir::Process(std::int16_t* pcm, std::size_t frames) noexcept {
 }
 void MonitorFir::Process(std::int32_t* pcm, std::size_t frames) noexcept {
     if (state_) state_->Process(pcm, frames);
+}
+
+bool MonitorFir::ProcessMatrix(const float* const* inputs, std::size_t inputChannels,
+    float* const* outputs, std::size_t outputChannels, std::size_t frames) noexcept {
+    if (!state_ || state_->bypass || !state_->matrixInputs || !inputs || !outputs ||
+        inputChannels != state_->matrixInputs || outputChannels != state_->matrixOutputs || !frames)
+        return false;
+    for (std::size_t channel = 0; channel < inputChannels; ++channel) {
+        if (!inputs[channel]) return false;
+    }
+    for (std::size_t channel = 0; channel < outputChannels; ++channel) {
+        if (!outputs[channel]) return false;
+    }
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        for (std::size_t output = 0; output < outputChannels; ++output) {
+            double sum = 0.0;
+            const auto offset = output * inputChannels;
+            for (std::size_t input = 0; input < inputChannels; ++input) {
+                const auto sample = inputs[input][frame];
+                sum += state_->filters[offset + input].Push(std::isfinite(sample) ? sample : 0.0f);
+            }
+            outputs[output][frame] = std::abs(sum) <= std::numeric_limits<float>::max()
+                ? static_cast<float>(sum) : 0.0f;
+        }
+    }
+    return true;
 }

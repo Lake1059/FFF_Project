@@ -1,7 +1,9 @@
 param(
     [switch]$Test,
     [switch]$Install,
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [string]$OutDir,
+    [string[]]$RuntimeDirs = @()
 )
 
 Set-StrictMode -Version Latest
@@ -9,11 +11,20 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $includeRoot = Join-Path $repoRoot "FFF.Native"
-$ffmpegRoot = Join-Path $repoRoot "third_party\ffmpeg"
+$nativeDependencyRoot = Join-Path $repoRoot ".deps\native"
+$ffmpegRoot = Join-Path $nativeDependencyRoot "ffmpeg"
 $ffmpegInclude = Join-Path $ffmpegRoot "include"
 $ffmpegLib = Join-Path $ffmpegRoot "lib\x64"
 $ffmpegBin = Join-Path $ffmpegRoot "bin\x64"
-$outDir = Join-Path $PSScriptRoot "_out"
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $PSScriptRoot "_out"
+}
+$outDir = [IO.Path]::GetFullPath($OutDir)
+if ($PSBoundParameters.ContainsKey('OutDir') -and
+    (Test-Path -LiteralPath $outDir) -and
+    @(Get-ChildItem -LiteralPath $outDir -Force).Count -gt 0) {
+    throw "指定的隔离输出目录非空，拒绝覆盖：$outDir"
+}
 $source = Join-Path $PSScriptRoot "LicensedSpatialModule.cpp"
 $dll = Join-Path $outDir "FFF.Player.LicensedSpatial.dll"
 
@@ -52,12 +63,22 @@ $moduleBat = Join-Path $outDir "build-module.bat"
 Invoke-CompileBatch -BatchPath $moduleBat -Lines @(
     "@echo off",
     "call `"$vcvars`" >nul",
-    "cl /nologo /std:c++20 /EHsc /MD /O2 /LD /D_WINDOWS /DWIN32 /I`"$includeRoot`" /I`"$ffmpegInclude`" `"$source`" /Fe:`"$dll`" /link /LIBPATH:`"$ffmpegLib`" avcodec-63.lib avutil-61.lib swresample-7.lib"
+    "cl /nologo /std:c++20 /EHsc /MD /O2 /LD /D_WINDOWS /DWIN32 /I`"$includeRoot`" /I`"$ffmpegInclude`" `"$source`" /Fo:`"$(Join-Path $outDir 'LicensedSpatialModule.obj')`" /Fd:`"$(Join-Path $outDir 'LicensedSpatialModule.pdb')`" /Fe:`"$dll`" /link /IMPLIB:`"$(Join-Path $outDir 'FFF.Player.LicensedSpatial.lib')`" /PDB:`"$(Join-Path $outDir 'FFF.Player.LicensedSpatial.pdb')`" /LIBPATH:`"$ffmpegLib`" avcodec-63.lib avutil-61.lib swresample-7.lib"
 )
 
-# The module is a separate PE and loads FFmpeg from its own directory.
-foreach ($name in @("avcodec-63.dll", "avutil-61.dll", "swresample-7.dll")) {
-    Copy-Item -LiteralPath (Join-Path $ffmpegBin $name) -Destination (Join-Path $outDir $name) -Force
+# The module is a separate PE and loads FFmpeg from its own directory. avcodec's
+# DLL import graph also includes the other FFmpeg components, so stage the whole
+# bundled runtime set instead of relying on an older neighboring _out directory.
+$runtimeSources = @($ffmpegBin) + $RuntimeDirs + @(
+    (Join-Path $nativeDependencyRoot 'vcpkg_installed\x64-windows\bin'))
+foreach ($runtimeSource in $runtimeSources) {
+    if (-not (Test-Path -LiteralPath $runtimeSource -PathType Container)) { continue }
+    foreach ($runtimeDll in Get-ChildItem -LiteralPath $runtimeSource -Filter "*.dll" -File) {
+        $target = Join-Path $outDir $runtimeDll.Name
+        if (-not (Test-Path -LiteralPath $target)) {
+            Copy-Item -LiteralPath $runtimeDll.FullName -Destination $target
+        }
+    }
 }
 
 if ($Install) {
@@ -78,7 +99,7 @@ if ($Test) {
     Invoke-CompileBatch -BatchPath $stubBat -Lines @(
         "@echo off",
         "call `"$vcvars`" >nul",
-        "cl /nologo /std:c++20 /EHsc /MD /O2 /LD /D_WINDOWS /DWIN32 `"$authStubSource`" /Fe:`"$authStubDll`""
+        "cl /nologo /std:c++20 /EHsc /MD /O2 /LD /D_WINDOWS /DWIN32 `"$authStubSource`" /Fo:`"$(Join-Path $outDir 'AuthModuleStub.obj')`" /Fd:`"$(Join-Path $outDir 'AuthModuleStub.pdb')`" /Fe:`"$authStubDll`" /link /IMPLIB:`"$(Join-Path $outDir 'FFF.LSAuthStub.lib')`" /PDB:`"$(Join-Path $outDir 'FFF.LSAuthStub.pdb')`""
     )
 
     $testSource = Join-Path $PSScriptRoot "tests\ModuleSelfTest.cpp"
@@ -88,11 +109,16 @@ if ($Test) {
     Invoke-CompileBatch -BatchPath $testBat -Lines @(
         "@echo off",
         "call `"$vcvars`" >nul",
-        "cl /nologo /std:c++20 /EHsc /MD /O2 /I`"$includeRoot`" /I`"$ffmpegInclude`" `"$testSource`" /Fe:`"$testExe`" /link /LIBPATH:`"$ffmpegLib`" avcodec-63.lib avutil-61.lib swresample-7.lib"
+        "cl /nologo /std:c++20 /EHsc /MD /O2 /I`"$includeRoot`" /I`"$ffmpegInclude`" `"$testSource`" /Fo:`"$(Join-Path $outDir 'ModuleSelfTest.obj')`" /Fd:`"$(Join-Path $outDir 'ModuleSelfTest.pdb')`" /Fe:`"$testExe`" /link /PDB:`"$(Join-Path $outDir 'ModuleSelfTest.link.pdb')`" /LIBPATH:`"$ffmpegLib`" avcodec-63.lib avutil-61.lib swresample-7.lib"
     )
-    $env:PATH = "$ffmpegBin;$outDir;$env:PATH"
-    & $testExe $dll $authStubDll
-    if ($LASTEXITCODE -ne 0) { throw "模块自测失败，退出码 $LASTEXITCODE" }
+    $previousPath = $env:PATH
+    try {
+        $env:PATH = "$ffmpegBin;$outDir;$env:PATH"
+        & $testExe $dll $authStubDll
+        if ($LASTEXITCODE -ne 0) { throw "模块自测失败，退出码 $LASTEXITCODE" }
+    } finally {
+        $env:PATH = $previousPath
+    }
 }
 
 Write-Host "模块输出：$dll"

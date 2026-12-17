@@ -271,6 +271,8 @@ struct FFF3FPSnapshot {
     // by the renderer (including headless/clip-mode sessions); `swapChainPresents`
     // is the count of actual successful DXGI presents.
     std::uint64_t coalescedVideoFrames;
+    // Legacy ABI slot, always zero. PCM pressure delays production without
+    // rejecting frames or replacing queued content with silence.
     std::uint64_t audioRejectedFrames;
     std::uint64_t swapChainPresents;
     std::uint64_t presentWait100ns;

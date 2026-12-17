@@ -68,8 +68,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     const char* iamfPath = argc >= 3 ? argv[2] : std::getenv("FFF_SOUNDSCAPE_IAMF");
-    if (!iamfPath) {
-        std::fprintf(stderr, "[iamf-accept] missing IAMF path\n");
+    if (!iamfPath || !*iamfPath) {
+        std::fprintf(stderr, "[iamf-accept] SKIP real-media acceptance: supply a dual-element IAMF file with two presentations via argument 2 or FFF_SOUNDSCAPE_IAMF; synthetic bed/session contracts run separately\n");
         return 3;
     }
     const auto module = LoadLibraryExW(std::filesystem::u8path(argv[1]).c_str(), nullptr,

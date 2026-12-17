@@ -3,14 +3,14 @@
 # the product without exporting private C++ symbols.
 
 $ErrorActionPreference = 'Stop'
-$kernel = 'C:\PLAN\3FCompare\3fp\kernel'
-$tests = Join-Path $kernel 'FFF.Native.Tests'
-$out = Join-Path $tests '_out'
-$libiamf = Join-Path $kernel 'third_party\libiamf'
-$ffmpeg = Join-Path $kernel 'third_party\ffmpeg'
+$kernel = Split-Path $PSScriptRoot -Parent
+$tests = $PSScriptRoot
+$out = Join-Path $kernel ('.tmp-tests\iamf-element-tap-' + [guid]::NewGuid().ToString('N'))
+$libiamf = Join-Path $kernel '.deps\native\libiamf'
+$ffmpeg = Join-Path $kernel '.deps\native\ffmpeg'
 $libs = Join-Path $libiamf 'lib\x64'
 $build = Join-Path $out 'build'
-New-Item -ItemType Directory -Force -Path $build | Out-Null
+New-Item -ItemType Directory -Path $build | Out-Null
 
 $response = Join-Path $build 'IamfElementTapTests.libs.rsp'
 $entries = @(

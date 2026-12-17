@@ -477,7 +477,7 @@ index 5db351d..d82a004 100644
 +
    sub = def_value_wrap_optional_ptr(array_at(obj->sub_mixes, sub_mix_index));
    if (!sub) {
-     warning("Sub_mix at index %d is NULL", sub_mix_index);
+     warn("Sub_mix at index %d is NULL", sub_mix_index);
 -    return loudness_lkfs;
 +    return 0;
    }

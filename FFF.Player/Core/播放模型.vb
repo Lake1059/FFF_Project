@@ -343,6 +343,7 @@ Public NotInheritable Class 播放器快照
     ''' <summary>模块门原因：0=无，1=未安装，2=未授权，3=打开失败，4=解码失败，5=直通失败。</summary>
     Public ReadOnly Property 音频模块原因 As UInteger
     Public ReadOnly Property 已合并视频帧数 As ULong
+    ''' <summary>保留原生 ABI 兼容槽；当前无损背压机制始终返回 0。</summary>
     Public ReadOnly Property 音频拒绝帧数 As ULong
     Public ReadOnly Property 交换链呈现次数 As ULong
     Public ReadOnly Property 呈现等待时长 As TimeSpan

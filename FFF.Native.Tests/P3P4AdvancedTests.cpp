@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -31,6 +32,8 @@ static FFFPlayer::Stream::HlsSegment MakeSegment(std::uint64_t sequence) {
 
 int main(int argc, char** argv) {
     using namespace FFFPlayer::Stream;
+    const char* origin = std::getenv("FFF_TEST_BASE_URL");
+    const std::string baseUrl = origin && *origin ? origin : "http://127.0.0.1:18866";
     HlsLiveWindow window(3);
     HlsPlaylist playlist;
     playlist.valid = true;
@@ -122,7 +125,7 @@ int main(int argc, char** argv) {
         DashSegmentPlan oversizedPlan;
         DashSegmentDescriptor descriptor;
         descriptor.number = 1;
-        descriptor.url = "http://127.0.0.1:18866/slow-test.mp4";
+        descriptor.url = baseUrl + "/slow-test.mp4";
         descriptor.mediaRange = "0-70000000";
         oversizedPlan.segments.push_back(std::move(descriptor));
         std::string sourceError;
@@ -142,7 +145,7 @@ int main(int argc, char** argv) {
         playlistText << playlistFile.rdbuf();
         HlsPlaylist livePlaylist;
         if (!HlsParser::Parse(playlistText.str(),
-            "http://127.0.0.1:18866/hls-test/playlist.m3u8", livePlaylist, error)) {
+            baseUrl + "/hls-test/playlist.m3u8", livePlaylist, error)) {
             std::fprintf(stderr, "real hls parse failed: %s\n", error.c_str());
             return 1;
         }
@@ -240,7 +243,7 @@ int main(int argc, char** argv) {
         std::ostringstream text;
         text << file.rdbuf();
         const std::string dashBase = argc >= 5
-            ? argv[3] : "http://127.0.0.1:18866/dash-test/manifest.mpd";
+            ? argv[3] : baseUrl + "/dash-test/manifest.mpd";
         DashManifest real;
         if (!DashParser::Parse(text.str(), dashBase, real, error)) {
             std::fprintf(stderr, "real dash parse failed: %s\n", error.c_str());
