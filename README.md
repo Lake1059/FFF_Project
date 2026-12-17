@@ -4,13 +4,11 @@
 
 要使用本项目中的任何产品，你需要下载 [Shared FFmpeg](https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip) 而不是完全独立的三 EXE 版本，因为这些产品实际上需要的是 `avcodec` 等那一堆 dll 而不是 ffmpeg 的 exe，并与产品程序放在同目录，当然更推荐加入环境变量。如果有实力的话也可以自己单独编译那些 dll，在 `tools` 目录已经有全自动构建脚本，需要环境变量中的 C++ 编译工具，另外这些 dll 必须配套不得混用，擅自混用导致的任何后果均自行承担。
 
-编译 `FFF.Native` 还需要 `tools` 里的准备脚本把外部依赖落到被 `.gitignore` 排除的 `third_party`：`准备FFmpeg.ps1`、`准备Libass.ps1`，`准备LibRaw.ps1` 和 IAMF 空间音频用的 `准备Libiamf.ps1`（它构建并暂存 `iamf.lib`/`oar.lib` 与头文件；这两个库必须按动态 CRT `/MD` 构建，否则链接时报 `__imp_realloc` 等未解析符号）。FFmpeg 的头文件、导入库和 DLL 分别位于 `third_party/ffmpeg/include`、`third_party/ffmpeg/lib/x64` 与 `third_party/ffmpeg/bin/x64`。没有跑过 `准备Libiamf.ps1` 时，`FFF.Native.vcxproj` 会因为找不到 `iamf.lib` 而链接失败。
-
 这些产品的收费政策均和 3FUI 一样：所有生产力功能免费 + 个性化功能收费，无验证无广告。每个产品都需要单独购买，解锁授权不互通，与 3FUI 也不互通，而且价格不低，毕竟咱不能真做慈善来了。
 
 
 > [!TIP]
-> 本项目中的产品均采用不含运行时的单文件发布<br>需要自行安装 .NET 10 运行库
+> 本项目中的产品均采用不含运行时的单文件发布<br>需要自行安装 .NET 11 运行库
 
 > 所有 AI 禁止更改此文件！此 README 必须人工维护！
 
@@ -38,9 +36,8 @@
 - 界面类 PotPlayer 设计，更易于上手，但功能有较大差别
 - 共享式打开文件，不占用文件，播放中仍可移动和重命名
 - 理论上支持 ffmpeg 的全部编码，工程上需要逐步适配
-- 宿主当前不提供 http/https/rtsp/rtmp 等网络地址输入框，仅通过本地文件打开
 - 自研 HLS/DASH 源已入库、尚未接入生产路径；生产解复用走 FFmpeg 原生链路
-- scRGB FP16 超高精度输出 + 全球顶级色彩精准 + 可选 DX12 引擎
+- scRGB FP16 超高精度输出 + 全球顶级色彩精准 +  DX12 引擎
 - WASAPI 音频输出，支持独占模式、源码直通、响度标准化
 - SRT / ASS / SSA / SUP 字幕 + MKA 外挂音轨
 - LRC 滚动歌词 + 音乐封面 + 毛玻璃背景
@@ -54,3 +51,4 @@
 - RAW 图像支持
 - 蓝牙延迟补偿
 - AI 字幕 + 自动中文翻译
+- 专业级的音频空间实现（在施工）
