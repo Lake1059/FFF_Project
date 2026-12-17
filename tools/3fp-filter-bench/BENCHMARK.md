@@ -37,21 +37,24 @@ GPU state are stored under `results`.
 ## RTX 4060 Laptop result (2026-12-17)
 
 Three complete serial reruns; the table uses the median of each run's seven-trial
-median per-dispatch time. The current development copy includes an additional
-repeat for CUDA's downscale case (`0.831 ms`, median 2.357 ms/3) and results are
-stored in the latest `results/3fp_filter_<timestamp>.txt` files. The full range is
-in `results/summary.csv`.
+median per-dispatch time. The full range is in `results/summary.csv`.
 
 | Source -> destination | CUDA FP32 | D3D12 PS 5.0 baseline | D3D12 CS 6.10 (no matrix ops) |
 |---|---:|---:|---:|
-| 1920x1080 -> 3840x2160 | 2.663 ms | **1.975 ms** | 2.093 ms |
-| 3840x2160 -> 1920x1080 | 2.357 ms | **0.792 ms** | 0.796 ms |
+| 1920x1080 -> 3840x2160 | 2.683 ms | **1.976 ms** | 2.002 ms |
+| 3840x2160 -> 1920x1080 | 0.831 ms | **0.781 ms** | 0.807 ms |
 
-The pixel-shader baseline wins the 2x upscale by about 1.35x over this CUDA
-kernel. It also stays about 2.98x faster than this CUDA kernel for the
-downscale case measured in the final development repeat; earlier repeats put
-that difference closer and show more run-to-run variation. SM 6.10 compute did
-not produce a meaningful gain over the existing PS path.
+The pixel-shader baseline is about 1.36x faster than CUDA for the 2x upscale
+and about 1.06x faster for downscale in these three-run medians. SM 6.10 compute
+without matrix operations is close to the PS path and does not produce a
+meaningful gain.
+
+A separate fourth serial validation run is stored in
+`results/3fp_filter_20261217_062351.txt`; it is not included in the table or
+`summary.csv`. Its per-dispatch medians were 2.663 / 1.975 / 2.093 ms for upscale
+and 2.357 / 0.792 / 0.796 ms for downscale (CUDA / PS / CS). This run shows
+substantial run-to-run variation for CUDA downscale, so its readings should not
+be mixed with the three-run medians above.
 
 ## Scope and interpretation
 
