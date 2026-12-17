@@ -964,6 +964,17 @@ private:
     mutable std::mutex spatialIamfPresentationMutex_;
     std::vector<FFF3FPSpatialIamfPresentation> spatialIamfPresentations_;
     std::uint32_t spatialIamfDesiredPresentation_ = 0;
+    bool spatialIamfDesiredPresentationValid_ = false;
+    // Rendered IAMF tap output can lead or lag libiamf's final PCM because the
+    // tap is before the renderer/limiter delay. Keep only a bounded history of
+    // committed rendered intervals so a later final frame is not double-rendered.
+    struct IamfRenderedInterval {
+        std::int64_t begin100ns = 0;
+        std::int64_t end100ns = 0;
+        std::uint64_t generation = 0;
+    };
+    std::deque<IamfRenderedInterval> iamfRenderedIntervals_;
+    std::uint64_t iamfSpatialGeneration_ = 1;
     // Host-tunable post-stage parameters. This is the desired state, not a
     // mirror of the bridge: EnsureSpatialAudioBridge applies it before the first
     // rendered frame, and SetSpatialRenderConfig applies it live when a bridge

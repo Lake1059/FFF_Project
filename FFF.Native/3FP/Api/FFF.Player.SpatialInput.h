@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #define FFF3FP_SI_API_VERSION 2u
@@ -104,6 +105,34 @@ enum FFF3FP_SICapability : std::uint32_t {
     FFF3FP_SI_CAP_PRE_SPATIALIZED = 1u << 8,
 };
 
+// Optional per-channel speaker map appended to FFF3FP_SIElement. Values mirror
+// FFFPlayer::Spatial::SpeakerId but remain a plain ABI contract.
+enum FFF3FP_SISpeakerId : std::uint32_t {
+    FFF3FP_SI_SPEAKER_UNKNOWN = 0,
+    FFF3FP_SI_SPEAKER_FRONT_LEFT,
+    FFF3FP_SI_SPEAKER_FRONT_RIGHT,
+    FFF3FP_SI_SPEAKER_FRONT_CENTER,
+    FFF3FP_SI_SPEAKER_LOW_FREQUENCY,
+    FFF3FP_SI_SPEAKER_BACK_LEFT,
+    FFF3FP_SI_SPEAKER_BACK_RIGHT,
+    FFF3FP_SI_SPEAKER_FRONT_LEFT_OF_CENTER,
+    FFF3FP_SI_SPEAKER_FRONT_RIGHT_OF_CENTER,
+    FFF3FP_SI_SPEAKER_BACK_CENTER,
+    FFF3FP_SI_SPEAKER_SIDE_LEFT,
+    FFF3FP_SI_SPEAKER_SIDE_RIGHT,
+    FFF3FP_SI_SPEAKER_TOP_FRONT_LEFT,
+    FFF3FP_SI_SPEAKER_TOP_FRONT_CENTER,
+    FFF3FP_SI_SPEAKER_TOP_FRONT_RIGHT,
+    FFF3FP_SI_SPEAKER_TOP_BACK_LEFT,
+    FFF3FP_SI_SPEAKER_TOP_BACK_CENTER,
+    FFF3FP_SI_SPEAKER_TOP_BACK_RIGHT,
+    FFF3FP_SI_SPEAKER_TOP_SIDE_LEFT,
+    FFF3FP_SI_SPEAKER_TOP_SIDE_RIGHT,
+    FFF3FP_SI_SPEAKER_WIDE_LEFT,
+    FFF3FP_SI_SPEAKER_WIDE_RIGHT,
+    FFF3FP_SI_SPEAKER_LOW_FREQUENCY_2,
+};
+
 // One decoded element. `planar` is owned by the module and is valid until the
 // next read_frame/push_packet/seek/flush/close_stream call on the same stream.
 // The host copies rendered output, never the source planes.
@@ -125,6 +154,10 @@ struct FFF3FP_SIElement {
     float width;
     float divergence;
     float gainDb;
+    // Size-gated extension. A custom layout without this map must be rejected
+    // by the host instead of being guessed as the first speaker.
+    std::uint32_t channelMapCount;
+    std::uint32_t channelMap[FFF3FP_SI_MAX_CHANNELS];
 };
 
 struct FFF3FP_SIFrame {

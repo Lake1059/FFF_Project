@@ -4578,7 +4578,6 @@ FFFResult PlayerSession::GetSpatialIamfPresentation(const std::uint32_t index,
 FFFResult PlayerSession::SetSpatialIamfPresentation(const std::uint32_t presentationId) noexcept {
     {
         std::lock_guard lock(spatialIamfPresentationMutex_);
-        spatialIamfDesiredPresentation_ = presentationId;
         if (!spatialIamfPresentations_.empty()) {
             const auto found = std::find_if(spatialIamfPresentations_.begin(),
                 spatialIamfPresentations_.end(), [presentationId](const auto& item) {
@@ -4586,6 +4585,8 @@ FFFResult PlayerSession::SetSpatialIamfPresentation(const std::uint32_t presenta
                 });
             if (found == spatialIamfPresentations_.end()) return FFFResult::NotFound;
         }
+        spatialIamfDesiredPresentation_ = presentationId;
+        spatialIamfDesiredPresentationValid_ = true;
     }
     if (iamfDecoder_ == nullptr) return FFFResult::Success;
     // Before the descriptor pass populates the list there is no valid id to
@@ -10823,12 +10824,14 @@ bool PlayerSession::TryOpenIamfAudioDecoder() noexcept {
 void PlayerSession::RefreshSpatialIamfPresentations() noexcept {
     std::vector<FFF3FPSpatialIamfPresentation> presentations;
     std::uint32_t desired = 0;
+    bool hasDesired = false;
     {
         std::lock_guard lock(spatialIamfPresentationMutex_);
         desired = spatialIamfDesiredPresentation_;
+        hasDesired = spatialIamfDesiredPresentationValid_;
     }
     if (iamfDecoder_ != nullptr) {
-        if (desired != 0 && desired != iamfDecoder_->ActivePresentationId()) {
+        if (hasDesired && desired != iamfDecoder_->ActivePresentationId()) {
             (void)iamfDecoder_->SetPresentation(desired);
         }
         const auto count = iamfDecoder_->PresentationCount();
@@ -10847,12 +10850,15 @@ void PlayerSession::RefreshSpatialIamfPresentations() noexcept {
     }
     std::lock_guard lock(spatialIamfPresentationMutex_);
     spatialIamfPresentations_ = std::move(presentations);
-    if (spatialIamfDesiredPresentation_ != 0 && !spatialIamfPresentations_.empty()) {
+    if (spatialIamfDesiredPresentationValid_ && !spatialIamfPresentations_.empty()) {
         const auto found = std::find_if(spatialIamfPresentations_.begin(),
             spatialIamfPresentations_.end(), [this](const auto& item) {
                 return item.id == spatialIamfDesiredPresentation_;
             });
-        if (found == spatialIamfPresentations_.end()) spatialIamfDesiredPresentation_ = 0;
+        if (found == spatialIamfPresentations_.end()) {
+            spatialIamfDesiredPresentation_ = 0;
+            spatialIamfDesiredPresentationValid_ = false;
+        }
     }
 }
 
@@ -10967,15 +10973,159 @@ void PlayerSession::PumpIamfAudio() noexcept {
     // pump, so refresh it here -- the open path could only see zeros.
     RefreshSpatialIamfPresentations();
     UpdateSpatialIamfInfo();
-    // One spatial frame is emitted per decoded frame. Only replace the final
-    // libiamf PCM when every frame rendered: a partial replacement would make
-    // the element path and the legacy path interleave and double-render.
-    const bool useElements = !renderedFrames.empty() && renderedFrames.size() == frames.size();
-    if (useElements) {
+    // The element tap is before libiamf's renderer/limiter delay, so it is not
+    // guaranteed to produce one AVFrame per final PCM frame. Pair by timeline
+    // interval instead of vector length. A bounded history also covers the common
+    // case where the tap leads and the delayed final PCM arrives on a later pump.
+    auto frameInterval = [](const AVFrame* frame) {
+        std::pair<std::int64_t, std::int64_t> interval{AV_NOPTS_VALUE, AV_NOPTS_VALUE};
+        if (frame == nullptr || frame->pts == AV_NOPTS_VALUE || frame->sample_rate <= 0 ||
+            frame->nb_samples <= 0) return interval;
+        interval.first = frame->pts;
+        interval.second = frame->pts + av_rescale(
+            frame->nb_samples, TicksPerSecond, frame->sample_rate);
+        return interval;
+    };
+    auto overlaps = [](const std::pair<std::int64_t, std::int64_t>& left,
+        const IamfRenderedInterval& right) {
+        return left.first != AV_NOPTS_VALUE && right.begin100ns < left.second &&
+            left.first < right.end100ns;
+    };
+    std::vector<std::pair<AVFrame*, std::int64_t>> selected;
+    const bool renderedThisPump = !renderedFrames.empty();
+    if (renderedThisPump) {
+        for (auto& entry : renderedFrames) {
+            selected.emplace_back(entry.first, entry.second);
+            entry.first = nullptr;
+            const auto interval = frameInterval(selected.back().first);
+            if (interval.first != AV_NOPTS_VALUE && interval.second > interval.first) {
+                iamfRenderedIntervals_.push_back({interval.first, interval.second,
+                    iamfSpatialGeneration_});
+            }
+        }
+        while (iamfRenderedIntervals_.size() > 256) iamfRenderedIntervals_.pop_front();
+    }
+    const auto makeAudioSegment = [](const AVFrame* source, const int firstSample,
+        const int sampleCount) -> AVFrame* {
+        if (source == nullptr || firstSample < 0 || sampleCount <= 0 ||
+            firstSample + sampleCount > source->nb_samples || source->sample_rate <= 0)
+            return nullptr;
+        const auto sampleFormat = static_cast<AVSampleFormat>(source->format);
+        const auto bytesPerSample = av_get_bytes_per_sample(sampleFormat);
+        if (bytesPerSample <= 0 || source->ch_layout.nb_channels <= 0) return nullptr;
+        auto* segment = av_frame_alloc();
+        if (segment == nullptr) return nullptr;
+        segment->format = source->format;
+        segment->sample_rate = source->sample_rate;
+        segment->nb_samples = sampleCount;
+        segment->pts = source->pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
+            source->pts + av_rescale(firstSample, TicksPerSecond, source->sample_rate);
+        segment->best_effort_timestamp = segment->pts;
+        if (av_channel_layout_copy(&segment->ch_layout, &source->ch_layout) < 0 ||
+            av_frame_get_buffer(segment, 0) < 0) {
+            av_frame_free(&segment);
+            return nullptr;
+        }
+        const auto channels = source->ch_layout.nb_channels;
+        const auto planar = av_sample_fmt_is_planar(sampleFormat) != 0;
+        const auto bytes = static_cast<std::size_t>(sampleCount) *
+            static_cast<std::size_t>(bytesPerSample);
+        if (planar) {
+            for (int channel = 0; channel < channels; ++channel) {
+                if (source->extended_data == nullptr || source->extended_data[channel] == nullptr) {
+                    av_frame_free(&segment);
+                    return nullptr;
+                }
+                std::memcpy(segment->extended_data[channel],
+                    source->extended_data[channel] +
+                        static_cast<std::size_t>(firstSample) * bytesPerSample, bytes);
+            }
+        } else {
+            if (source->extended_data == nullptr || source->extended_data[0] == nullptr) {
+                av_frame_free(&segment);
+                return nullptr;
+            }
+            const auto packedBytes = bytes * static_cast<std::size_t>(channels);
+            std::memcpy(segment->extended_data[0], source->extended_data[0] +
+                static_cast<std::size_t>(firstSample) * packedBytes, packedBytes);
+        }
+        return segment;
+    };
+    for (auto& entry : frames) {
+        const auto interval = frameInterval(entry.first);
+        if (interval.first == AV_NOPTS_VALUE) {
+            selected.emplace_back(entry.first, entry.second);
+            entry.first = nullptr;
+            continue;
+        }
+        std::vector<std::pair<int, int>> coveredSamples;
+        const auto rate = entry.first->sample_rate;
+        const auto totalSamples = entry.first->nb_samples;
+        const auto sampleAt = [&](const std::int64_t time, const enum AVRounding rounding) {
+            if (time <= interval.first) return 0;
+            if (time >= interval.second) return totalSamples;
+            return static_cast<int>((std::clamp<std::int64_t>)(av_rescale_rnd(
+                time - interval.first, rate, TicksPerSecond, rounding), 0, totalSamples));
+        };
+        for (const auto& rendered : iamfRenderedIntervals_) {
+            if (rendered.generation != iamfSpatialGeneration_ || !overlaps(interval, rendered)) continue;
+            const auto first = sampleAt((std::max)(interval.first, rendered.begin100ns), AV_ROUND_DOWN);
+            const auto last = sampleAt((std::min)(interval.second, rendered.end100ns), AV_ROUND_UP);
+            if (last > first) coveredSamples.emplace_back(first, last);
+        }
+        if (coveredSamples.empty()) {
+            selected.emplace_back(entry.first, entry.second);
+            entry.first = nullptr;
+            continue;
+        }
+        // When the tap and final PCM arrive in the same pump, the bridge owns the
+        // complete rendered block. Keep the final block whole only when it is not
+        // covered; partial splitting is reserved for delayed final frames from a
+        // previous pump, where the interval history is the only pairing signal.
+        if (renderedThisPump) {
+            av_frame_free(&entry.first);
+            entry.first = nullptr;
+            continue;
+        }
+        std::sort(coveredSamples.begin(), coveredSamples.end());
+        std::vector<std::pair<int, int>> merged;
+        for (const auto range : coveredSamples) {
+            if (!merged.empty() && range.first <= merged.back().second)
+                merged.back().second = (std::max)(merged.back().second, range.second);
+            else
+                merged.push_back(range);
+        }
+        std::vector<std::pair<AVFrame*, std::int64_t>> uncovered;
+        int cursor = 0;
+        bool segmentFailed = false;
+        for (const auto range : merged) {
+            if (range.first > cursor) {
+                auto* segment = makeAudioSegment(entry.first, cursor, range.first - cursor);
+                if (segment == nullptr) { segmentFailed = true; break; }
+                uncovered.emplace_back(segment, segment->pts);
+            }
+            cursor = (std::max)(cursor, range.second);
+        }
+        if (!segmentFailed && cursor < totalSamples) {
+            auto* segment = makeAudioSegment(entry.first, cursor, totalSamples - cursor);
+            if (segment == nullptr) segmentFailed = true;
+            else uncovered.emplace_back(segment, segment->pts);
+        }
+        if (segmentFailed) {
+            for (auto& segment : uncovered) av_frame_free(&segment.first);
+            selected.emplace_back(entry.first, entry.second);
+        } else {
+            av_frame_free(&entry.first);
+            selected.insert(selected.end(), uncovered.begin(), uncovered.end());
+        }
+        entry.first = nullptr;
+    }
+    std::stable_sort(selected.begin(), selected.end(),
+        [](const auto& left, const auto& right) { return left.second < right.second; });
+    frames = std::move(selected);
+    renderedFrames.clear();
+    if (renderedThisPump) {
         iamfPcmFallback_ = false;
-        for (auto& entry : frames) av_frame_free(&entry.first);
-        frames = std::move(renderedFrames);
-        renderedFrames.clear();
         spatialAudioBridge_->CommitSpatialBatch(programmeObserver_);
         PublishSpatialMeter();
     } else {
@@ -10991,7 +11141,6 @@ void PlayerSession::PumpIamfAudio() noexcept {
             }
         }
     }
-    for (auto& entry : renderedFrames) av_frame_free(&entry.first);
     // The content layout only becomes known once libiamf has configured, which happens
     // inside this first PumpFile -- so TryOpenIamfAudioDecoder cannot publish it at open
     // time and the snapshot would carry 0 forever. Read it *after* the pump, on the one
@@ -11011,7 +11160,7 @@ void PlayerSession::PumpIamfAudio() noexcept {
     // Publish the element table for the API side. The decoder owns the handles;
     // the cache is a plain copy guarded by spatialElementMutex_, so a host can
     // enumerate elements without touching libiamf from another thread.
-    if (useElements) {
+    if (renderedThisPump) {
         std::lock_guard lock(spatialElementMutex_);
         spatialElementsCache_.clear();
         const auto count = iamfDecoder_->ElementCount();
@@ -11044,6 +11193,7 @@ void PlayerSession::PumpIamfAudio() noexcept {
         av_frame_free(&entry.first);
     }
     if (!frames.empty()) iamfProducedAnyAudio_ = true;
+    if (iamfDecoder_->ProducedAnyAudio()) iamfProducedAnyAudio_ = true;
     // A stream that ends without ever producing a frame is content libiamf
     // accepted at configure time but cannot actually render (measured on
     // conv_bedonly.iamf, a HOA fixture). Treat it like a hard failure so the track
@@ -11083,7 +11233,10 @@ void PlayerSession::ReleaseIamfDecoder() noexcept {
     iamfPcmFallback_ = false;
     iamfProducedAnyAudio_ = false;
     snapshot_.iamfChannels = 0;
+    snapshot_.iamfContentChannels = 0;
     snapshot_.iamfSoundSystem = -1;
+    iamfRenderedIntervals_.clear();
+    ++iamfSpatialGeneration_;
     {
         std::lock_guard lock(spatialElementMutex_);
         spatialElementsCache_.clear();
@@ -11154,38 +11307,88 @@ void PlayerSession::RefreshLicensedSpatialSceneCache() noexcept {
 }
 
 namespace {
-std::string LicensedSpatialModulePathUtf8() {
-    wchar_t buffer[32768]{};
-    const auto length = GetEnvironmentVariableW(L"FFF3FP_LICENSED_SPATIAL_MODULE",
-        buffer, static_cast<DWORD>(std::size(buffer)));
-    if (length > 0 && length < std::size(buffer)) {
-        const auto utf8Length = WideCharToMultiByte(CP_UTF8, 0, buffer,
-            static_cast<int>(length), nullptr, 0, nullptr, nullptr);
-        if (utf8Length > 0) {
-            std::string path(static_cast<std::size_t>(utf8Length), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, buffer, static_cast<int>(length),
-                path.data(), utf8Length, nullptr, nullptr);
-            return path;
+bool LicensedSpatialModulePathUtf8(const std::string& configuredPath,
+    std::string& resolvedUtf8, std::string& error) noexcept {
+    try {
+        resolvedUtf8.clear();
+        error.clear();
+        std::wstring path;
+        if (!configuredPath.empty()) {
+            if (!FFFText::TryFromUtf8(configuredPath.c_str(), path) || path.empty()) {
+                error = "The configured licensed spatial module path is not valid UTF-8.";
+                return false;
+            }
+        } else {
+            wchar_t environmentPath[32768]{};
+            SetLastError(ERROR_SUCCESS);
+            const auto length = GetEnvironmentVariableW(
+                L"FFF3FP_LICENSED_SPATIAL_MODULE", environmentPath,
+                static_cast<DWORD>(std::size(environmentPath)));
+            const auto envError = GetLastError();
+            if (length > 0 && length < std::size(environmentPath)) {
+                path.assign(environmentPath, length);
+            } else if (length > 0 || envError != ERROR_ENVVAR_NOT_FOUND) {
+                error = "FFF3FP_LICENSED_SPATIAL_MODULE is set to an invalid path.";
+                return false;
+            } else {
+                // The default module lives beside the player binary.
+                wchar_t modulePath[32768]{};
+                const auto moduleLength = GetModuleFileNameW(nullptr, modulePath,
+                    static_cast<DWORD>(std::size(modulePath)));
+                if (moduleLength == 0 || moduleLength >= std::size(modulePath)) {
+                    error = "The player directory could not be resolved for the spatial module.";
+                    return false;
+                }
+                path.assign(modulePath, moduleLength);
+                const auto slash = path.find_last_of(L"\\/");
+                if (slash == std::wstring::npos) {
+                    error = "The player directory could not be resolved for the spatial module.";
+                    return false;
+                }
+                path.resize(slash + 1);
+                path += L"FFF.Player.LicensedSpatial.dll";
+            }
         }
+
+        const auto required = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+        if (required == 0) {
+            error = "The licensed spatial module path could not be resolved.";
+            return false;
+        }
+        std::wstring absolute(required, L'\0');
+        const auto written = GetFullPathNameW(path.c_str(), required,
+            absolute.data(), nullptr);
+        if (written == 0 || written >= required) {
+            error = "The licensed spatial module path could not be resolved.";
+            return false;
+        }
+        absolute.resize(written);
+        const auto attributes = GetFileAttributesW(absolute.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            error = "The configured licensed spatial module file does not exist.";
+            return false;
+        }
+        const auto utf8Length = WideCharToMultiByte(CP_UTF8, 0, absolute.c_str(),
+            static_cast<int>(absolute.size()), nullptr, 0, nullptr, nullptr);
+        if (utf8Length <= 0) {
+            error = "The licensed spatial module path could not be encoded as UTF-8.";
+            return false;
+        }
+        resolvedUtf8.resize(static_cast<std::size_t>(utf8Length));
+        if (WideCharToMultiByte(CP_UTF8, 0, absolute.c_str(),
+                static_cast<int>(absolute.size()), resolvedUtf8.data(), utf8Length,
+                nullptr, nullptr) != utf8Length) {
+            resolvedUtf8.clear();
+            error = "The licensed spatial module path could not be encoded as UTF-8.";
+            return false;
+        }
+        return true;
+    } catch (...) {
+        resolvedUtf8.clear();
+        error = "The licensed spatial module path could not be resolved.";
+        return false;
     }
-    // Default beside the player binary. A host that installs the module
-    // elsewhere sets the environment variable above.
-    wchar_t modulePath[32768]{};
-    const auto moduleLength = GetModuleFileNameW(nullptr, modulePath,
-        static_cast<DWORD>(std::size(modulePath)));
-    if (moduleLength == 0 || moduleLength >= std::size(modulePath)) return {};
-    std::wstring path(modulePath, moduleLength);
-    const auto slash = path.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) return {};
-    path.resize(slash + 1);
-    path += L"FFF.Player.LicensedSpatial.dll";
-    const auto utf8Length = WideCharToMultiByte(CP_UTF8, 0, path.c_str(),
-        static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
-    if (utf8Length <= 0) return {};
-    std::string utf8(static_cast<std::size_t>(utf8Length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
-        utf8.data(), utf8Length, nullptr, nullptr);
-    return utf8;
 }
 } // namespace
 
@@ -11240,19 +11443,14 @@ bool PlayerSession::EnsureLicensedSpatialModule(const std::int32_t codecId,
         std::lock_guard lock(licensedSpatialPathMutex_);
         modulePath = licensedSpatialModulePath_;
     }
-    if (modulePath.empty()) modulePath = LicensedSpatialModulePathUtf8();
-    if (modulePath.empty()) {
+    std::string resolvedPath;
+    if (!LicensedSpatialModulePathUtf8(modulePath, resolvedPath, error)) {
         reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NOT_INSTALLED;
-        error = "This track needs an authorized spatial module, but no module is installed.";
+        if (error.empty())
+            error = "This track needs an authorized spatial module, but no module is installed.";
         return false;
     }
-    std::wstring modulePathWide;
-    if (!FFFText::TryFromUtf8(modulePath.c_str(), modulePathWide) || modulePathWide.empty() ||
-        GetFileAttributesW(modulePathWide.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NOT_INSTALLED;
-        error = "This track needs an authorized spatial module, but the module file is missing.";
-        return false;
-    }
+    modulePath = std::move(resolvedPath);
 
     bool installedButRefused = false;
     // v2 is the default: the module decodes the carrier into elements and 3FP
@@ -11435,11 +11633,20 @@ bool PlayerSession::TryOpenLicensedSpatialAudioDecoder(const bool preferV1) noex
         // probe already loaded; otherwise load it now (the v2 stream may have
         // refused this particular track).
         if (licensedSpatial_ == nullptr || !licensedSpatial_->Loaded()) {
+            std::string configuredPath;
+            {
+                std::lock_guard lock(licensedSpatialPathMutex_);
+                configuredPath = licensedSpatialModulePath_;
+            }
+            std::string resolvedPath;
             std::string pcmError;
             auto host = std::make_unique<FFFPlayer::Spatial::LicensedSpatialHost>();
-            if (!host->Open(LicensedSpatialModulePathUtf8(), pcmError)) {
+            if (!LicensedSpatialModulePathUtf8(configuredPath, resolvedPath, pcmError)) {
                 error = pcmError.empty()
-                    ? "The spatial module could not be loaded." : pcmError;
+                    ? "The licensed spatial module path could not be resolved." : pcmError;
+                reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NOT_INSTALLED;
+            } else if (!host->Open(resolvedPath, pcmError)) {
+                error = pcmError.empty() ? "The spatial module could not be loaded." : pcmError;
                 reason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_OPEN_FAILED;
             } else {
                 licensedSpatial_ = std::move(host);
@@ -15724,12 +15931,13 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     // position. Without this the seek was silently ignored and audio kept playing from
     // wherever it had reached.
     //
-    // RestartFileAt anchors the replayed stream at the seek target rather than at zero.
-    // That matters: the decoder always replays from byte 0, so raw timestamps would name
-    // the wrong position, and QueueAudioFrame's filter (which drops audio before
-    // seekTarget100ns_) would then discard every frame until playback caught up --
-    // measured as a track that goes silent after a forward seek.
+    // RestartFileAt replays from byte 0, discarding the real source prefix until the
+    // target. Reset the spatial bridge and interval history with the same timeline
+    // generation so delayed tap/final output from the old seek cannot cross the boundary.
     if (iamfDecoder_ != nullptr) {
+        iamfRenderedIntervals_.clear();
+        ++iamfSpatialGeneration_;
+        if (spatialAudioBridge_ != nullptr) spatialAudioBridge_->Reset();
         std::string iamfError;
         if (!iamfDecoder_->RestartFileAt(position, iamfError)) {
             // A failed restart must not leave a decoder still reporting old positions;

@@ -17,6 +17,7 @@ extern "C" {
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -274,6 +275,69 @@ bool RunFile(const char* path, TapStats& stats, RenderStats* render, int& failur
     return true;
 }
 
+bool CheckSeekReplay(const char* path, int& failures) {
+    constexpr std::int64_t target100ns = 15'000'000; // 1.5 seconds in the fixture.
+    IamfAudioDecoder decoder;
+    std::string error;
+    if (!decoder.OpenFile(path, error) || !decoder.RestartFileAt(target100ns, error)) {
+        std::fprintf(stderr, "[iamf-tap] seek replay open failed: %s\n", error.c_str());
+        ++failures;
+        return false;
+    }
+    std::int64_t firstTapPts = AV_NOPTS_VALUE;
+    decoder.SetSpatialFrameSink([&firstTapPts](const SpatialFrame& frame) {
+        if (firstTapPts == AV_NOPTS_VALUE && frame.frames != 0 && frame.pts != AV_NOPTS_VALUE)
+            firstTapPts = frame.pts;
+    });
+    bool atEnd = false;
+    std::int64_t firstFramePts = AV_NOPTS_VALUE;
+    std::int64_t firstSampleSignature = 0;
+    for (int pump = 0; pump < 512 && firstFramePts == AV_NOPTS_VALUE && !atEnd; ++pump) {
+        std::vector<std::pair<AVFrame*, std::int64_t>> frames;
+        if (!decoder.PumpFile(1, frames, atEnd, error)) {
+            std::fprintf(stderr, "[iamf-tap] seek replay pump failed: %s\n", error.c_str());
+            ++failures;
+            decoder.SetSpatialFrameSink(nullptr);
+            for (auto& entry : frames) av_frame_free(&entry.first);
+            return false;
+        }
+        for (auto& entry : frames) {
+            if (firstFramePts == AV_NOPTS_VALUE && entry.first != nullptr) {
+                firstFramePts = entry.first->pts;
+                const auto* pcm = reinterpret_cast<const std::int16_t*>(entry.first->data[0]);
+                const auto samples = (std::min)(entry.first->nb_samples, 64);
+                for (int sample = 0; sample < samples; ++sample)
+                    firstSampleSignature += std::llabs(static_cast<long long>(pcm[sample]));
+            }
+            av_frame_free(&entry.first);
+        }
+    }
+    decoder.SetSpatialFrameSink(nullptr);
+    Check(firstFramePts != AV_NOPTS_VALUE, "seek replay produced a frame", failures);
+    Check(firstFramePts >= target100ns, "seek replay first PCM PTS is at or after target", failures);
+    Check(firstFramePts < target100ns + 500'000,
+        "seek replay first PCM PTS stays within one source block", failures);
+    Check(firstTapPts == AV_NOPTS_VALUE || firstTapPts >= target100ns,
+        "seek replay first tap PTS is at or after target", failures);
+    Check(firstSampleSignature > 0, "seek replay retained non-silent target PCM", failures);
+    return firstFramePts != AV_NOPTS_VALUE && firstFramePts >= target100ns;
+}
+
+bool CheckZeroPresentation(int& failures) {
+    IamfScanFixture::ScopedFixture fixture(IamfScanFixture::MakeIamfScanFixture());
+    IamfAudioDecoder decoder;
+    std::string error;
+    if (!decoder.OpenFile(fixture.Path(), error) || !decoder.SetPresentation(
+            IamfScanFixture::Presentation0) || !decoder.ConfigureFile(error)) {
+        std::fprintf(stderr, "[iamf-tap] zero presentation setup failed: %s\n", error.c_str());
+        ++failures;
+        return false;
+    }
+    Check(decoder.ActivePresentationId() == IamfScanFixture::Presentation0,
+        "presentation id 0 remains a valid explicit selection", failures);
+    return decoder.ActivePresentationId() == IamfScanFixture::Presentation0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -305,6 +369,8 @@ int main(int argc, char** argv) {
         Check(bedRender.channels == 2, "monitor output is stereo", failures);
         Check(bedRender.peak > 1.0e-3f, "rendered monitor output is not silent", failures);
     }
+    CheckSeekReplay(bedPath.c_str(), failures);
+    CheckZeroPresentation(failures);
     std::printf("[iamf-tap] bed file: frames=%d scanned=%.3fs pumps=%llu inputPeak=%.6f firstNonSilent=%.6fs elements=%d bed=%d object=%d hoa=%d maxCh=%d rendered=%d ch=%d peak=%.6f\n",
         bedStats.frames,
         bedStats.scanSampleRate ? static_cast<double>(bedStats.scannedSamples) / bedStats.scanSampleRate : 0.0,

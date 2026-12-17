@@ -6,6 +6,7 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
 }
 
@@ -205,7 +206,8 @@ void FillOpenV2(FFF3FP_SIOpenDesc& desc, const EncodedAc3& input) {
     desc.extradataSize = static_cast<std::uint32_t>(input.extradata.size());
 }
 
-void FillOpenV1(FFF3FP_LSStreamDesc& desc, const EncodedAc3& input) {
+void FillOpenV1(FFF3FP_LSStreamDesc& desc, const EncodedAc3& input,
+    const std::uint32_t targetRate = 48000) {
     desc = {};
     desc.size = sizeof(desc);
     desc.version = FFF3FP_LS_API_VERSION;
@@ -213,7 +215,7 @@ void FillOpenV1(FFF3FP_LSStreamDesc& desc, const EncodedAc3& input) {
     desc.sampleRate = 48000;
     desc.sourceChannels = 6;
     desc.targetChannels = 2;
-    desc.targetSampleRate = 48000;
+    desc.targetSampleRate = targetRate;
     desc.route = FFF3FP_LS_ROUTE_PCM_BINAURAL;
     desc.extradata = input.extradata.empty() ? nullptr : input.extradata.data();
     desc.extradataSize = static_cast<std::uint32_t>(input.extradata.size());
@@ -258,6 +260,16 @@ bool TestV2(const FFF3FP_SpatialInputApi* api, const EncodedAc3& input) {
             ++failures;
             break;
         }
+        const auto& map = frame.elements[0];
+        const bool mapOk = map.channelMapCount == 6 &&
+            map.channelMap[0] == FFF3FP_SI_SPEAKER_FRONT_LEFT &&
+            map.channelMap[1] == FFF3FP_SI_SPEAKER_FRONT_RIGHT &&
+            map.channelMap[2] == FFF3FP_SI_SPEAKER_FRONT_CENTER &&
+            map.channelMap[3] == FFF3FP_SI_SPEAKER_LOW_FREQUENCY &&
+            map.channelMap[4] == FFF3FP_SI_SPEAKER_SIDE_LEFT &&
+            map.channelMap[5] == FFF3FP_SI_SPEAKER_SIDE_RIGHT;
+        Check(mapOk, "v2 preserves decoded speaker map");
+        if (!mapOk) break;
         float energy = 0.0f;
         for (std::uint32_t sample = 0; sample < std::min<std::uint32_t>(frame.frames, 256); ++sample)
             energy += std::fabs(frame.elements[0].planar[0][sample]);
@@ -299,6 +311,55 @@ bool TestV1(const FFF3FP_LicensedSpatialApi* api, const EncodedAc3& input) {
     }
     api->close_stream(stream);
     return ok;
+}
+
+bool TestV1Resample(const FFF3FP_LicensedSpatialApi* api, const EncodedAc3& input) {
+    FFF3FP_LSStreamDesc desc{};
+    FillOpenV1(desc, input, 44100);
+    void* stream = nullptr;
+    if (api->open_stream(api->context, &desc, &stream) != FFF3FP_LS_OK || stream == nullptr) {
+        Check(false, "v1 persistent resampler open");
+        return false;
+    }
+    FFF3FP_LSPcmBlock block{};
+    block.size = sizeof(block);
+    block.version = FFF3FP_LS_API_VERSION;
+    bool blocksOk = true;
+    std::uint32_t firstFrames = 0;
+    std::int64_t firstPosition = 0;
+    std::int64_t secondPosition = 0;
+    const auto packetCount = (std::min<std::size_t>)(input.packets.size(), 2);
+    for (std::size_t index = 0; index < packetCount; ++index) {
+        const auto& packet = input.packets[index];
+        const auto result = api->decode_render(stream, packet.data(),
+            static_cast<std::uint32_t>(packet.size()),
+            static_cast<std::int64_t>(index) * 20'000'000, &block);
+        blocksOk = blocksOk && result == FFF3FP_LS_OK && block.frames > 0 &&
+            block.sampleRate == 44100 && block.channelCount == 2;
+        if (index == 0) {
+            firstFrames = block.frames;
+            firstPosition = block.position100ns;
+        } else {
+            secondPosition = block.position100ns;
+        }
+    }
+    Check(packetCount == 2 && blocksOk && firstFrames > 0,
+        "v1 persistent resampler keeps nonzero 44.1k blocks");
+    const auto expectedSecond = firstPosition + av_rescale(firstFrames, 10'000'000, 44100);
+    Check(secondPosition >= expectedSecond - 2 && secondPosition <= expectedSecond + 2,
+        "v1 persistent resampler keeps a continuous output timeline");
+
+    const auto drain = api->decode_render(stream, nullptr, 0, 40'000'000, &block);
+    const bool tail = drain == FFF3FP_LS_OK && block.sampleRate == 44100 && block.frames > 0;
+    Check(tail, "v1 persistent resampler drains delayed tail");
+    Check(!tail || block.position100ns >= secondPosition,
+        "v1 resampler tail starts after prior output");
+    const auto repeated = api->decode_render(stream, nullptr, 0, 40'000'000, &block);
+    Check(repeated == FFF3FP_LS_OK && block.frames == 0,
+        "v1 repeated EOF does not duplicate resampler tail");
+    api->close_stream(stream);
+    return blocksOk && secondPosition >= expectedSecond - 2 &&
+        secondPosition <= expectedSecond + 2 && tail && repeated == FFF3FP_LS_OK && block.frames == 0;
 }
 
 } // namespace
@@ -380,6 +441,7 @@ int main(int argc, char** argv) {
         "V2 status 2 authorizes AC-3");
     TestV2(v2, input);
     TestV1(v1, input);
+    TestV1Resample(v1, input);
 
     // The deny hook stays useful as a gate test even when the entitlement
     // module says yes.

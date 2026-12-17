@@ -202,13 +202,105 @@ void TestHoaDecode() {
     Check(Near(output.Plane(1)[0], 1.0f / 6.0f), "HOA W feeds FR");
     Check(Near(output.Plane(3)[0], 0.0f), "HOA never feeds LFE");
 
-    // Pure X (right) must lean to the right speaker.
+    // ACN channel 1 is the -x (right-axis) basis. A positive coefficient is
+    // therefore positive on the left and negative on the right.
     data[0].assign(8, 0.0f);
-    data[3].assign(8, 1.0f);
-    Check(engine.Process(frame, output, error), "process X HOA");
-    Check(output.Plane(1)[0] > output.Plane(0)[0], "HOA X leans right");
-    Check(output.Plane(0)[0] < 0.0f && output.Plane(1)[0] > 0.0f,
-        "HOA X keeps opposite signs across the stage");
+    data[1].assign(8, 1.0f);
+    Check(engine.Process(frame, output, error), "process -X HOA");
+    Check(output.Plane(0)[0] > output.Plane(1)[0], "HOA -X leans left");
+    Check(output.Plane(0)[0] > 0.0f && output.Plane(1)[0] < 0.0f,
+        "HOA -X keeps opposite signs across the stage");
+}
+
+void TestHoaBasisRegression() {
+    constexpr std::uint32_t frames = 8;
+    constexpr float invBusChannels = 1.0f / 12.0f;
+    const auto expected = [](const Vec3 direction, const std::uint32_t component,
+        const HoaNormalization normalization) {
+        const auto x = direction.x;
+        const auto y = direction.y;
+        const auto z = direction.z;
+        float value = 0.0f;
+        switch (component) {
+            case 0: value = 1.0f; break;
+            case 1: value = -x; break;
+            case 2: value = y; break;
+            case 3: value = z; break;
+            case 4: value = -std::sqrt(3.0f) * x * z; break;
+            case 5: value = -std::sqrt(3.0f) * x * y; break;
+            case 6: value = 0.5f * (3.0f * y * y - 1.0f); break;
+            case 7: value = std::sqrt(3.0f) * y * z; break;
+            case 8: value = 0.5f * std::sqrt(3.0f) * (z * z - x * x); break;
+            default: break;
+        }
+        const auto order = component == 0 ? 0u : component < 4 ? 1u : 2u;
+        if (normalization == HoaNormalization::N3D)
+            value *= std::sqrt(static_cast<float>(2u * order + 1u));
+        return value;
+    };
+
+    const auto checkComponent = [&](const std::uint32_t component, const std::uint32_t speaker,
+        const HoaNormalization normalization, const char* what) {
+        SpatialEngine engine;
+        std::string error;
+        Check(engine.Configure(Config(LayoutId::Layout7_1_4, 12), error), "configure HOA basis regression");
+
+        std::vector<std::vector<float>> data(9, std::vector<float>(frames, 0.0f));
+        data[component].assign(frames, 1.0f);
+        std::vector<const float*> pointers;
+        pointers.reserve(data.size());
+        for (const auto& plane : data) pointers.push_back(plane.data());
+
+        SpatialFrame frame;
+        frame.sampleRate = 48000;
+        frame.frames = frames;
+        SpatialElement hoa;
+        hoa.id = 21;
+        hoa.type = ElementType::Hoa;
+        hoa.channels = 9;
+        hoa.frames = frames;
+        hoa.planar = pointers.data();
+        hoa.hoaOrder = 2;
+        hoa.hoaNormalization = normalization;
+        frame.elements.push_back(hoa);
+
+        SpatialRenderBuffer output;
+        Check(engine.Process(frame, output, error), what);
+        const auto position = SpeakerPosition(GetLayout(LayoutId::Layout7_1_4).speakers[speaker],
+            LayoutId::Layout7_1_4);
+        Check(Near(output.Plane(speaker)[0], expected(position, component, normalization) *
+            invBusChannels, 1.0e-4f), what);
+    };
+
+    // Forward, right, up, and a front/upper diagonal all exercise the new
+    // x-right/y-up/z-forward mapping through the actual render entry point.
+    checkComponent(3, 2, HoaNormalization::SN3D, "HOA front basis is z");
+    checkComponent(1, 7, HoaNormalization::SN3D, "HOA right basis is -x");
+    checkComponent(2, 8, HoaNormalization::SN3D, "HOA upper basis is y");
+    checkComponent(4, 8, HoaNormalization::SN3D, "HOA diagonal basis is -sqrt3xz");
+    checkComponent(3, 2, HoaNormalization::N3D, "HOA N3D first-order scale");
+    checkComponent(4, 8, HoaNormalization::N3D, "HOA N3D second-order scale");
+
+    SpatialEngine fuma;
+    std::string error;
+    Check(fuma.Configure(Config(LayoutId::Layout7_1_4, 12), error), "configure FuMa HOA");
+    std::vector<float> constant(frames, 1.0f);
+    const float* plane = constant.data();
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = frames;
+    SpatialElement hoa;
+    hoa.id = 22;
+    hoa.type = ElementType::Hoa;
+    hoa.channels = 1;
+    hoa.frames = frames;
+    hoa.planar = &plane;
+    hoa.hoaOrder = 0;
+    hoa.hoaNormalization = HoaNormalization::FuMa;
+    frame.elements.push_back(hoa);
+    SpatialRenderBuffer output;
+    Check(!fuma.Process(frame, output, error) && error.find("FuMa") != std::string::npos,
+        "FuMa HOA is rejected explicitly");
 }
 
 void TestBinauralHeadphone() {
@@ -379,7 +471,7 @@ void TestListenerRotation() {
 
     // Pure world-front first-order Z. Positive yaw must evaluate a larger
     // positive field at the listener's left than at the listener's right.
-    BedFixture hoa(LayoutId::Unknown, {0.0f, 0.0f, 1.0f, 0.0f}, 8);
+    BedFixture hoa(LayoutId::Unknown, {0.0f, 0.0f, 0.0f, 1.0f}, 8);
     hoa.frame.elements.front().type = ElementType::Hoa;
     hoa.frame.elements.front().hoaOrder = 1;
     Check(engine.Process(hoa.frame, output, error) && output.Plane(6)[0] > 0.0f &&
@@ -387,8 +479,8 @@ void TestListenerRotation() {
     Check(engine.SetMonitorRotation(0, -90, 0, error) &&
         engine.Process(hoa.frame, output, error) && output.Plane(8)[0] > 0.0f &&
         output.Plane(9)[0] > 0.0f, "HOA pitch agrees with object placement");
-    hoa.data[2].assign(8, 0.0f);
-    hoa.data[1].assign(8, 1.0f);
+    hoa.data[1].assign(8, 0.0f);
+    hoa.data[2].assign(8, 1.0f);
     Check(engine.SetMonitorRotation(0, 0, 90, error) &&
         engine.Process(hoa.frame, output, error) && output.Plane(6)[0] > 0.0f &&
         output.Plane(7)[0] < 0.0f, "HOA roll agrees with object placement");

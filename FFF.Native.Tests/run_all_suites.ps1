@@ -422,9 +422,12 @@ function Build-ReferenceModule {
     $wrapper = Join-Path $BuildDir 'Build-ReferenceModule.ps1'
     $quotedBuilder = "'" + $builder.Replace("'", "''") + "'"
     $quotedOutput = "'" + $moduleDir.Replace("'", "''") + "'"
+    $quotedDependencyRoot = "'" + $NativeDependencyRoot.Replace("'", "''") + "'"
     $quotedRuntime = (@($RuntimeDirs | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ',')
-    Set-Content -LiteralPath $wrapper -Encoding UTF8 -Value ("& $quotedBuilder -Test -OutDir $quotedOutput -RuntimeDirs @($quotedRuntime)`nexit `$LASTEXITCODE")
-    & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $wrapper *> $log
+    Set-Content -LiteralPath $wrapper -Encoding UTF8 -Value ("& $quotedBuilder -Test -OutDir $quotedOutput -NativeDependencyRoot $quotedDependencyRoot -RuntimeDirs @($quotedRuntime)`nexit `$LASTEXITCODE")
+    $pwshCommand = Get-Command pwsh.exe -CommandType Application -ErrorAction Stop |
+        Select-Object -First 1
+    & $pwshCommand.Path -NoProfile -File $wrapper *> $log
     $code = $LASTEXITCODE
     $module = Join-Path $moduleDir 'FFF.Player.LicensedSpatial.dll'
     $auth = Join-Path $moduleDir 'FFF.LSAuthStub.dll'

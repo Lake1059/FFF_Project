@@ -3,6 +3,7 @@ param(
     [switch]$Install,
     [string]$Configuration = "Release",
     [string]$OutDir,
+    [string]$NativeDependencyRoot = "",
     [string[]]$RuntimeDirs = @()
 )
 
@@ -11,7 +12,13 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $includeRoot = Join-Path $repoRoot "FFF.Native"
-$nativeDependencyRoot = Join-Path $repoRoot ".deps\native"
+. (Join-Path $repoRoot "tools\Resolve-Toolchain.ps1")
+. (Join-Path $repoRoot "tools\Resolve-NativeDependencies.ps1")
+$nativeDependencyRoot = Get-NativeDependencyRoot -ProjectRoot $repoRoot `
+    -DependencyRoot $NativeDependencyRoot
+if (-not (Test-Path -LiteralPath $nativeDependencyRoot -PathType Container)) {
+    throw "NativeDependencyRoot does not exist: $nativeDependencyRoot"
+}
 $ffmpegRoot = Join-Path $nativeDependencyRoot "ffmpeg"
 $ffmpegInclude = Join-Path $ffmpegRoot "include"
 $ffmpegLib = Join-Path $ffmpegRoot "lib\x64"
@@ -28,16 +35,15 @@ if ($PSBoundParameters.ContainsKey('OutDir') -and
 $source = Join-Path $PSScriptRoot "LicensedSpatialModule.cpp"
 $dll = Join-Path $outDir "FFF.Player.LicensedSpatial.dll"
 
-$vcvars = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
-    $candidates = @(
-        "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
-        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-    )
-    $vcvars = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    if (-not $vcvars) { throw "找不到 vcvars64.bat；请安装 Visual Studio C++ 工具链。" }
+$vcvars = $null
+foreach ($vsDirectory in @(Get-VisualStudioCandidateDirectories)) {
+    $candidate = Join-Path $vsDirectory "VC\Auxiliary\Build\vcvars64.bat"
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $vcvars = $candidate
+        break
+    }
 }
+if (-not $vcvars) { throw "找不到 vcvars64.bat；请安装 Visual Studio C++ 工具链。" }
 foreach ($required in @($source, $ffmpegInclude, $ffmpegLib, $ffmpegBin)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "缺少构建依赖：$required" }
 }

@@ -37,23 +37,28 @@ float FrameInputPeak(const SpatialFrame& frame) noexcept {
 
 void HoaBasis(const Vec3 direction, const std::uint32_t order,
     const HoaNormalization normalization, float* basis) noexcept {
+    // Listener/world coordinates are x = right, y = up, z = forward. The
+    // channels below are the 0..2 order ACN/SN3D basis used by 3FP. N3D keeps
+    // the same basis and applies sqrt(2l + 1) once per spherical-harmonic
+    // order. FuMa is rejected by RenderHoa because its channel ordering and
+    // normalization need an explicit conversion before reaching this helper.
     const auto x = direction.x;
     const auto y = direction.y;
     const auto z = direction.z;
     basis[0] = 1.0f;
     if (order >= 1) {
         const auto n = normalization == HoaNormalization::N3D ? std::sqrt(3.0f) : 1.0f;
-        basis[1] = n * y;
-        basis[2] = n * z;
-        basis[3] = n * x;
+        basis[1] = n * -x;
+        basis[2] = n * y;
+        basis[3] = n * z;
     }
     if (order >= 2) {
         const auto n = normalization == HoaNormalization::N3D ? std::sqrt(5.0f) : 1.0f;
-        basis[4] = n * (0.5f * std::sqrt(3.0f) * (x * x - y * y));
-        basis[5] = n * (std::sqrt(3.0f) * x * y);
-        basis[6] = n * (0.5f * (3.0f * z * z - 1.0f));
+        basis[4] = n * (-std::sqrt(3.0f) * x * z);
+        basis[5] = n * (-std::sqrt(3.0f) * x * y);
+        basis[6] = n * (0.5f * (3.0f * y * y - 1.0f));
         basis[7] = n * (std::sqrt(3.0f) * y * z);
-        basis[8] = n * (std::sqrt(3.0f) * x * z);
+        basis[8] = n * (0.5f * std::sqrt(3.0f) * (z * z - x * x));
     }
 }
 
@@ -1539,8 +1544,9 @@ bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer
     for (std::uint32_t channel = 0; channel < target.channels && channel < basis.size(); ++channel) {
         const auto speaker = target.speakers[channel];
         if (speaker == SpeakerId::LowFrequency || speaker == SpeakerId::LowFrequency2) continue;
-        // Decode the authored HOA field at the world direction corresponding
-        // to each listener-space virtual speaker (the inverse placement).
+        // HOA coefficients are authored in world coordinates. The render bus
+        // directions are listener-space, so apply this single inverse pose
+        // here; do not pre-transform the direction at the render entry point.
         HoaBasis(ListenerToWorld(Normalized(SpeakerPosition(speaker, target.id)), listener), order,
             element.hoaNormalization, basis[channel].data());
     }

@@ -28,6 +28,7 @@ namespace {
 // (libiamf/code/test/tools/iamfdec/src/test_iamfdec.c). The exact size is not
 // semantically important, only that it is large enough for one access unit.
 constexpr std::size_t PreferredBlockSize = 960 * 6 * 2 * 16;
+constexpr std::int64_t TicksPerSecond = 10'000'000;
 
 // Map our sound-system index onto the library enum. Kept explicit rather than a
 // static_cast: the two orders are only coincidentally equal today.
@@ -563,13 +564,44 @@ void IamfAudioDecoder::EmitFileSpatialFrame(const std::uint32_t frameCount,
         sourceTimelineFrames_ = 0;
         sourceTimelineRate_ = rate;
     }
-    const auto position = sourceTimelineBase100ns_ +
+    const auto sourcePosition = sourceTimelineBase100ns_ +
         (sourceTimelineRate_ != 0 ? av_rescale(sourceTimelineFrames_,
             10'000'000, sourceTimelineRate_) : 0);
-    EmitSpatialFrame(position, frameCount, decoderDrain);
+    const auto sourceFrames = tapFrames_;
+    if (sourceFrames != 0) producedAnyAudio_ = true;
+    auto position = sourcePosition;
+    if (sourceFrames != 0 && hasSeekTrimTarget_ && sourcePosition < seekTrimTarget100ns_ &&
+        sourceTimelineRate_ != 0) {
+        const auto delta = seekTrimTarget100ns_ - sourcePosition;
+        const auto drop = static_cast<std::uint32_t>((std::min<std::int64_t>)(
+            sourceFrames, av_rescale_rnd(delta, sourceTimelineRate_,
+                TicksPerSecond, AV_ROUND_UP)));
+        TrimTapPrefix(drop);
+        if (drop < sourceFrames) {
+            position += av_rescale(drop, TicksPerSecond, sourceTimelineRate_);
+        }
+    }
+    // A source tap frame that lies wholly before a seek target must not be turned
+    // into an empty post-process frame. The source clock still advances by the
+    // original amount below, so the next emitted frame keeps its real position.
+    if (sourceFrames != 0 && tapFrames_ == 0) {
+        sourceTimelineFrames_ += sourceFrames;
+        return;
+    }
+    auto renderedFrameCount = frameCount;
+    if (sourceFrames == 0 && renderedFrameCount != 0 && hasSeekTrimTarget_ &&
+        nextPosition100ns_ < seekTrimTarget100ns_ && sampleRate_ > 0) {
+        const auto drop = static_cast<std::uint32_t>((std::min<std::int64_t>)(
+            renderedFrameCount, av_rescale_rnd(seekTrimTarget100ns_ - nextPosition100ns_,
+                sampleRate_, TicksPerSecond, AV_ROUND_UP)));
+        if (drop >= renderedFrameCount) return;
+        renderedFrameCount -= drop;
+        position = nextPosition100ns_ + av_rescale(drop, TicksPerSecond, sampleRate_);
+    }
+    EmitSpatialFrame(position, renderedFrameCount, decoderDrain);
     // second_skip/second_padding have already been removed by OnElementTap.
     // A post-process-only drain contributes no source time.
-    sourceTimelineFrames_ += tapFrames_;
+    sourceTimelineFrames_ += sourceFrames;
 #else
     (void)frameCount;
     (void)decoderDrain;
@@ -643,6 +675,7 @@ void IamfAudioDecoder::Close() noexcept {
     sourceTimelineBase100ns_ = 0;
     sourceTimelineFrames_ = 0;
     sourceTimelineRate_ = 0;
+    producedAnyAudio_ = false;
 }
 
 bool IamfAudioDecoder::Open(const std::uint8_t* data, const std::size_t size,
@@ -879,6 +912,8 @@ bool IamfAudioDecoder::OpenFile(const std::string& pathUtf8, std::string& error)
     filePath_ = pathUtf8;
     // A fresh open anchors at the start of the file.
     seekBase100ns_ = 0;
+    seekTrimTarget100ns_ = 0;
+    hasSeekTrimTarget_ = false;
     return RestartFile(error);
 #endif
 }
@@ -900,7 +935,9 @@ bool IamfAudioDecoder::ConfigureFile(std::string& error) {
 }
 
 bool IamfAudioDecoder::RestartFileAt(const std::int64_t position100ns, std::string& error) {
-    seekBase100ns_ = std::max<std::int64_t>(0, position100ns);
+    seekBase100ns_ = 0;
+    seekTrimTarget100ns_ = std::max<std::int64_t>(0, position100ns);
+    hasSeekTrimTarget_ = seekTrimTarget100ns_ > 0;
     return RestartFile(error);
 }
 
@@ -969,24 +1006,19 @@ bool IamfAudioDecoder::RestartFile(std::string& error) {
     fileEnd_ = false;
     configured_ = false;
     endOfStream_ = false;
-    // libiamf has no random access, so a "seek" is a restart from byte 0 and it numbers
-    // the frames it produces from zero again. Reporting those raw would be wrong twice
-    // over: the timestamps would name the wrong point in the file, and PlayerSession's
-    // timestamp filter (which drops audio before seekTarget100ns_) would discard every
-    // frame after a forward seek, leaving the track silent until it caught up.
-    //
-    // seekBase100ns_ therefore holds the file position that the restarted stream's zero
-    // corresponds to. It is 0 for a normal open; RestartFileAt sets it to the seek
-    // target, so absolute position = seekBase100ns_ + decoded-so-far. That keeps the
-    // labels truthful and makes the filter drop exactly the pre-target part.
-    nextPosition100ns_ = seekBase100ns_;
-    sourceTimelineBase100ns_ = seekBase100ns_;
+    // libiamf has no random access. A seek is a replay from byte 0, and the real
+    // prefix is discarded in PumpFile before either tap or final PCM is exposed.
+    // Timestamps therefore remain tied to decoded samples instead of relabelling
+    // file byte 0 as the requested target.
+    nextPosition100ns_ = 0;
+    sourceTimelineBase100ns_ = 0;
     sourceTimelineFrames_ = 0;
     sourceTimelineRate_ = 0;
     stalledRounds_ = 0;
     sampleRate_ = 0;
     bitDepth_ = 16;
     pcm_.clear();
+    producedAnyAudio_ = false;
     if (frame_ == nullptr) frame_ = av_frame_alloc();
     if (frame_ == nullptr) { error = "Could not allocate an audio frame."; return false; }
     return true;
@@ -1076,7 +1108,15 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
                     endOfStream_ = true;
                     break;
                 }
-                if (!AppendFrame(tail, nextPosition100ns_, out, error)) return false;
+                const auto skipSamples = hasSeekTrimTarget_ && sampleRate_ > 0 &&
+                    nextPosition100ns_ < seekTrimTarget100ns_
+                    ? static_cast<std::uint32_t>((std::min<std::int64_t>)(
+                        tail, av_rescale_rnd(seekTrimTarget100ns_ - nextPosition100ns_,
+                            sampleRate_, TicksPerSecond, AV_ROUND_UP)))
+                    : 0u;
+                producedAnyAudio_ = true;
+                if (skipSamples < static_cast<std::uint32_t>(tail) &&
+                    !AppendFrame(tail, nextPosition100ns_, skipSamples, out, error)) return false;
                 if (sampleRate_ > 0)
                     nextPosition100ns_ += av_rescale(tail, 10'000'000, sampleRate_);
                 if (cancelled()) return false;
@@ -1162,7 +1202,15 @@ bool IamfAudioDecoder::PumpFile(const std::size_t maxFrames,
         if (produced >= 0)
             EmitFileSpatialFrame(static_cast<std::uint32_t>(produced));
         if (produced > 0) {
-            if (!AppendFrame(produced, nextPosition100ns_, out, error)) return false;
+            const auto skipSamples = hasSeekTrimTarget_ && sampleRate_ > 0 &&
+                nextPosition100ns_ < seekTrimTarget100ns_
+                ? static_cast<std::uint32_t>((std::min<std::int64_t>)(
+                    produced, av_rescale_rnd(seekTrimTarget100ns_ - nextPosition100ns_,
+                        sampleRate_, TicksPerSecond, AV_ROUND_UP)))
+                : 0u;
+            producedAnyAudio_ = true;
+            if (skipSamples < static_cast<std::uint32_t>(produced) &&
+                !AppendFrame(produced, nextPosition100ns_, skipSamples, out, error)) return false;
             if (sampleRate_ > 0)
                 nextPosition100ns_ += av_rescale(produced, 10'000'000, sampleRate_);
         } else if (produced < 0 && !fileEnd_) {
@@ -1190,11 +1238,16 @@ void IamfAudioDecoder::Consume(const std::uint32_t bytes) {
 }
 
 bool IamfAudioDecoder::AppendFrame(const int samples, const std::int64_t position100ns,
+    const std::uint32_t skipSamples,
     std::vector<std::pair<AVFrame*, std::int64_t>>& out, std::string& error) {
+    if (samples <= 0 || skipSamples >= static_cast<std::uint32_t>(samples)) return true;
+    const auto outputSamples = samples - static_cast<int>(skipSamples);
     const auto bytesPerSample = static_cast<std::size_t>(bitDepth_ / 8);
-    const auto rowBytes = static_cast<std::size_t>(samples) *
+    const auto rowBytes = static_cast<std::size_t>(outputSamples) *
         static_cast<std::size_t>(channels_) * bytesPerSample;
-    if (rowBytes > pcm_.size()) {
+    const auto sourceOffset = static_cast<std::size_t>(skipSamples) *
+        static_cast<std::size_t>(channels_) * bytesPerSample;
+    if (sourceOffset > pcm_.size() || rowBytes > pcm_.size() - sourceOffset) {
         error = "libiamf produced more samples than its declared maximum.";
         return false;
     }
@@ -1202,19 +1255,50 @@ bool IamfAudioDecoder::AppendFrame(const int samples, const std::int64_t positio
     if (copy == nullptr) { error = "Could not allocate an audio frame."; return false; }
     copy->format = AV_SAMPLE_FMT_S16;
     copy->sample_rate = sampleRate_;
-    copy->nb_samples = samples;
-    copy->pts = position100ns;
+    copy->nb_samples = outputSamples;
+    copy->pts = position100ns + av_rescale(skipSamples, TicksPerSecond, sampleRate_);
     av_channel_layout_default(&copy->ch_layout, channels_);
     if (av_frame_get_buffer(copy, 0) < 0) {
         av_frame_free(&copy);
         error = "Could not allocate PCM storage for a decoded IAMF frame.";
         return false;
     }
-    std::memcpy(copy->data[0], pcm_.data(), rowBytes);
+    std::memcpy(copy->data[0], pcm_.data() + sourceOffset, rowBytes);
     // Same side/back exchange as the streaming path: this second handoff exists
     // for the file/batch reader and must not diverge from it.
     ReorderFromIamfToChannelLayout(static_cast<std::uint8_t*>(copy->data[0]),
-        static_cast<std::size_t>(samples), channels_, bytesPerSample);
-    out.emplace_back(copy, position100ns);
+        static_cast<std::size_t>(outputSamples), channels_, bytesPerSample);
+    out.emplace_back(copy, copy->pts);
     return true;
+}
+
+void IamfAudioDecoder::TrimTapPrefix(const std::uint32_t samples) noexcept {
+    if (samples == 0) return;
+    for (auto& element : tapElements_) {
+        if (samples >= element.frames) {
+            element.frames = 0;
+            element.pcm.clear();
+            element.planes.clear();
+            continue;
+        }
+        const auto remaining = element.frames - samples;
+        for (std::uint32_t channel = 0; channel < element.channels; ++channel) {
+            auto* begin = element.pcm.data() +
+                static_cast<std::size_t>(channel) * element.frames;
+            std::memmove(begin, begin + samples,
+                static_cast<std::size_t>(remaining) * sizeof(float));
+        }
+        element.pcm.resize(static_cast<std::size_t>(element.channels) * remaining);
+        element.frames = remaining;
+        element.planes.resize(element.channels);
+        for (std::uint32_t channel = 0; channel < element.channels; ++channel)
+            element.planes[channel] = element.pcm.data() +
+                static_cast<std::size_t>(channel) * remaining;
+    }
+    tapElements_.erase(std::remove_if(tapElements_.begin(), tapElements_.end(),
+        [](const TapElementData& element) { return element.frames == 0; }),
+        tapElements_.end());
+    tapFrames_ = 0;
+    for (const auto& element : tapElements_)
+        tapFrames_ = (std::max)(tapFrames_, element.frames);
 }

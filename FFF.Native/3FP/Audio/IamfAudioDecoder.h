@@ -142,10 +142,10 @@ public:
     bool RestartFile(std::string& error);
 
     /// Restarts the stream and labels the frames it produces as starting at
-    /// `position100ns` in the file. Use this for seeks: the decoder always replays from
-    /// byte 0, so without the base its timestamps would name the wrong position and the
-    /// caller's "drop audio before the seek target" filter would discard every frame
-    /// until playback caught up, silencing the track. Pass 0 to anchor at the start.
+    /// `position100ns` in the file. The decoder replays from byte 0, so it decodes and
+    /// discards the real source samples before this position. The first frame returned
+    /// therefore contains the target samples; a seek never relabels file byte 0 as the
+    /// target. Pass 0 to anchor at the start.
     bool RestartFileAt(std::int64_t position100ns, std::string& error);
 
     /// Flushes any delayed output (libiamf synthesises tail frames).
@@ -162,6 +162,10 @@ public:
     int ContentChannels() const noexcept { return contentChannels_; }
     int SampleRate() const noexcept { return sampleRate_; }
     int BitDepth() const noexcept { return bitDepth_; }
+    /// True when libiamf has produced source PCM, including samples discarded while
+    /// replaying the prefix for a seek. This distinguishes an EOF seek from a stream
+    /// that configured successfully but never decoded any audio.
+    bool ProducedAnyAudio() const noexcept { return producedAnyAudio_; }
     /// The sound system actually in effect, for diagnostics.
     int SoundSystem() const noexcept { return soundSystem_; }
 
@@ -245,8 +249,9 @@ private:
     bool Receive(bool draining, const std::function<void(AVFrame*)>& sink,
         std::string& error);
     /// Allocates a frame, copies the freshly decoded PCM into it and appends it.
-    bool AppendFrame(int samples, std::int64_t position100ns,
+    bool AppendFrame(int samples, std::int64_t position100ns, std::uint32_t skipSamples,
         std::vector<std::pair<AVFrame*, std::int64_t>>& out, std::string& error);
+    void TrimTapPrefix(std::uint32_t samples) noexcept;
     /// Advances the sliding buffer past `bytes` already consumed by libiamf.
     void Consume(std::uint32_t bytes);
     /// Copies element ids/types/channels and the gain range from libiamf's
@@ -327,6 +332,11 @@ private:
     std::uint32_t sourceTimelineRate_ = 0;
     // File position that a restarted stream's zero corresponds to; see RestartFileAt.
     std::int64_t seekBase100ns_ = 0;
+    // A restart used for a seek replays the source from zero and trims this real
+    // timeline prefix before exposing either tap or final PCM output.
+    std::int64_t seekTrimTarget100ns_ = 0;
+    bool hasSeekTrimTarget_ = false;
+    bool producedAnyAudio_ = false;
     // Consecutive decode calls that neither produced nor consumed anything.
     int stalledRounds_ = 0;
 };

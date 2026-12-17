@@ -163,6 +163,11 @@ bool SpatialInputHost::ReadFrame(SpatialFrame& out, bool& needMore, bool& endOfS
             error = "The spatial input module failed to return a frame.";
             return false;
         }
+        if (source.version != FFF3FP_SI_API_VERSION ||
+            source.size < offsetof(FFF3FP_SIFrame, elements)) {
+            error = "The spatial input module returned a truncated or incompatible frame.";
+            return false;
+        }
         if (source.sampleRate == 0 || source.elementCount > FFF3FP_SI_MAX_ELEMENTS) {
             error = "The spatial input module returned an invalid frame header.";
             return false;
@@ -183,6 +188,11 @@ bool SpatialInputHost::ReadFrame(SpatialFrame& out, bool& needMore, bool& endOfS
 
         for (std::uint32_t index = 0; index < source.elementCount; ++index) {
             const auto& input = source.elements[index];
+            if (input.size < offsetof(FFF3FP_SIElement, gainDb) + sizeof(input.gainDb) ||
+                input.version != FFF3FP_SI_API_VERSION) {
+                error = "The spatial input module returned a truncated or incompatible element.";
+                return false;
+            }
             if (input.channels == 0 || input.channels > FFF3FP_SI_MAX_CHANNELS ||
                 input.planar == nullptr) {
                 error = "The spatial input module returned an invalid element.";
@@ -224,6 +234,26 @@ bool SpatialInputHost::ReadFrame(SpatialFrame& out, bool& needMore, bool& endOfS
             element.width = input.width;
             element.divergence = input.divergence;
             element.gainDb = input.gainDb;
+            const auto mapOffset = offsetof(FFF3FP_SIElement, channelMapCount);
+            if (input.size >= mapOffset + sizeof(input.channelMapCount)) {
+                if (input.channelMapCount > input.channels ||
+                    input.channelMapCount > FFF3FP_SI_MAX_CHANNELS) {
+                    error = "The spatial input module returned an invalid channel map.";
+                    return false;
+                }
+                element.channelMap.reserve(input.channelMapCount);
+                for (std::uint32_t channel = 0; channel < input.channelMapCount; ++channel) {
+                    if (input.channelMap[channel] == FFF3FP_SI_SPEAKER_UNKNOWN) {
+                        error = "The spatial input module returned an unknown channel map entry.";
+                        return false;
+                    }
+                    element.channelMap.push_back({channel,
+                        static_cast<SpeakerId>(input.channelMap[channel]), 1.0f, 0});
+                }
+            } else if (element.layout == LayoutId::Custom) {
+                error = "The spatial input module omitted the channel map for a custom layout.";
+                return false;
+            }
             element.editablePosition = (input.flags & FFF3FP_SI_EFLAG_EDITABLE_POSITION) != 0;
             element.editableGain = (input.flags & FFF3FP_SI_EFLAG_EDITABLE_GAIN) != 0;
             element.screenLock = (input.flags & FFF3FP_SI_EFLAG_SCREEN_LOCK) != 0;
@@ -299,7 +329,10 @@ bool SpatialInputHost::GetScene(FFF3FP_SIScene& scene) const noexcept {
     try {
         scene.size = sizeof(scene);
         scene.version = FFF3FP_SI_API_VERSION;
-        return api_->get_scene(stream_, &scene) == FFF3FP_SI_OK;
+        if (api_->get_scene(stream_, &scene) != FFF3FP_SI_OK) return false;
+        return scene.version == FFF3FP_SI_API_VERSION &&
+            scene.size >= offsetof(FFF3FP_SIScene, elements) &&
+            scene.elementCount <= FFF3FP_SI_MAX_ELEMENTS;
     } catch (...) {
         return false;
     }
