@@ -50,7 +50,7 @@
   - 原始 HDR 灰：仍是 SDR 所以呈现发灰，特殊需求
   - 真实 HDR 高亮：按源 HDR 规格映射到实际亮度范围，需要 HDR 屏幕
 - HDR 10 / 10+ / HLG / Vivid / DoVi -> 10+
-- 内核支持 VRR（可变刷新率）配置接口；宿主暂未提供设置 UI 开关，当前版本设置中找不到 G-Sync / VRR 开关项
+- 呈现策略自动优先使用 NVIDIA 驱动确认的 G-SYNC/G-SYNC Compatible，其次使用 Windows 已明确开启的通用 VRR，证据不足时回退垂直同步
 - RAW 图像支持
 - 蓝牙延迟补偿
 - AI 字幕 + 自动中文翻译
