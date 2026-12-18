@@ -83,14 +83,20 @@ static_assert(sizeof(DynamicShaderSettings) == 144,
     "DynamicShaderSettings must stay in lockstep with the HLSL DynamicSettings cbuffer");
 
 // Optional auxiliary-layer composition, bound as its own constant buffer (b3) so
-// the b0 and b2 layouts stay bit-identical to the single-stream path. With
-// `enabled == 0` the shader takes its original branches untouched.
+// the b0 and b2 layouts stay bit-identical to the single-stream path. The
+// explicit float4 rows keep this mirror identical to HLSL cbuffer packing.
 struct ElCompositionSettings {
-    std::uint32_t enabled = 0;        // 1 = the auxiliary planes at t5..t7 are composed
-    std::uint32_t residualCenter = 0; // neutral code of the auxiliary component
-    std::int32_t residualShift = 0;   // right shift applied to (auxiliary - centre)
-    std::uint32_t maxValue = 0;       // (1 << base bit depth) - 1
+    std::uint32_t enabled = 0;
+    std::uint32_t reserved = 0;
+    std::uint32_t headerPad0 = 0;
+    std::uint32_t headerPad1 = 0;
+    std::uint32_t nlqValid[4] = {};
+    std::uint32_t nlqOffset[4] = {};
+    float nlqSlope[4] = {};
+    float nlqThreshold[4] = {};
+    float nlqInMax[4] = {};
+    float yccToRgbRows[3][4] = {};
 };
-static_assert(sizeof(ElCompositionSettings) == 16,
+static_assert(sizeof(ElCompositionSettings) == 144,
     "ElCompositionSettings must stay in lockstep with the HLSL ElComposition cbuffer");
 

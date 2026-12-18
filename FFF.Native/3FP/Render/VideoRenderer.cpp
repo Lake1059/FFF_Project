@@ -755,17 +755,21 @@ cbuffer DynamicSettings : register(b2) {
 };
 // Optional auxiliary video layer (the second, generically selected stream).
 // Its own buffer for the same reason the ST 2094 block is separate: with
-// ElComposeEnabled == 0 every branch that consults it is the original path.
+// ElComposeHeader.x == 0 every branch that consults it is the original path.
 //
-// The planes carry raw code values (R16_UINT), not normalised samples, so the
-// integer composition below is exact: base and residual are added in the coded
-// domain the caller's parameters describe, then handed to the colour path as a
-// normalised coded signal. Nothing here knows what the layer means.
+// The planes carry raw code values (R16_UINT), not normalised samples. The
+// module's v2 parameters turn those codes into a signal-domain residual;
+// this buffer holds only that neutral arithmetic and the supplied matrix.
 cbuffer ElComposition : register(b3) {
-    uint ElComposeEnabled;   // 0 = no auxiliary layer this frame
-    uint ElResidualCenter;   // neutral code of the auxiliary component
-    int  ElResidualShift;    // right shift applied to (auxiliary - centre)
-    uint ElMaxValue;         // (1 << base bit depth) - 1
+    uint4 ElComposeHeader;   // x = 0/1; remaining lanes are reserved/padding
+    uint4 ElNlqValid;         // per-component 0/1 enable
+    uint4 ElNlqOffset;        // neutral auxiliary code
+    float4 ElNlqSlope;        // Q-normalized deadzone slope
+    float4 ElNlqThreshold;    // Q-normalized deadzone threshold
+    float4 ElNlqInMax;        // Q-normalized residual magnitude clamp
+    float4 ElYccToRgb0;       // row-major residual matrix
+    float4 ElYccToRgb1;
+    float4 ElYccToRgb2;
 };
 #if defined(FFF_D3D12_SOURCE_ARRAY) && defined(FFF_EL_PACKED)
 // Combined: the EL surface is also a decoder array; its DPB slice arrives in the
@@ -1166,16 +1170,34 @@ uint2 ElSampleChroma(Texture2D<float2> plane,float2 uv) {
 }
 #endif
 #endif
-// Compose the auxiliary layer into coded components. The rounding matches the
-// reference composition exactly: round half away from zero after the shift, then
-// clamp to the base layer's code range. Luma and chroma are looked up at the
-// same coordinates the base layer samples them, so a chroma siting offset
-// applies to the residual's chroma exactly as it applies to the base. When no
-// layer is enabled the value is returned untouched, which is what keeps the
-// single-stream path identical.
-float3 ComposeEl(float2 lumaUv,float2 chromaUv,float3 coded) {
-    if(ElComposeEnabled==0) return coded;
-    const int3 baseCode=int3(round(coded*float(ElMaxValue)));
+// The enhancement layer's grid is independent from the BL grid.  The reference
+// path treats a smaller EL as left-sited horizontally and centred vertically,
+// then uses the nearest integer scale ratio.  Keep the mapping in normalized
+// BL coordinates so the luma and chroma planes receive the same layer
+// alignment before their own 4:2:0 lookup.
+float2 AlignElLayerUv(float2 blUv) {
+    uint width,height;
+#if defined(FFF_D3D12_SOURCE_ARRAY) && defined(FFF_EL_PACKED)
+    uint layers;
+    ElLuma.GetDimensions(width,height,layers);
+#elif defined(FFF_EL_PACKED)
+    ElLuma.GetDimensions(width,height);
+#else
+    ElPlane0.GetDimensions(width,height);
+#endif
+    const float2 ratio=float2(width,height)/float2(max(SourceWidth,1.0),max(SourceHeight,1.0));
+    const float2 scale=float2(
+        ratio.x>=1.0?max(round(ratio.x),1.0):1.0/max(round(1.0/ratio.x),1.0),
+        ratio.y>=1.0?max(round(ratio.y),1.0):1.0/max(round(1.0/ratio.y),1.0));
+    const float2 layerSiting=float2(ratio.x<1.0?-0.5:0.0,0.0);
+    return blUv*scale-layerSiting*scale;
+}
+// Decode the auxiliary layer's dead-zone residual. The module supplies raw
+// code offsets and Q-normalized slope/threshold/inMax values. The residual is
+// returned in the signal domain, transformed by yccToRgb, and added
+// after the kind-3 table rather than to coded samples.
+float3 SampleElResidual(float2 lumaUv,float2 chromaUv) {
+    if(ElComposeHeader.x==0) return 0.0;
 #ifdef FFF_EL_PACKED
     const uint2 packedChroma=ElSampleChroma(ElChroma,chromaUv);
     const int3 elCode=int3(ElSampleLuma(ElLuma,lumaUv),(int)packedChroma.x,(int)packedChroma.y);
@@ -1183,25 +1205,22 @@ float3 ComposeEl(float2 lumaUv,float2 chromaUv,float3 coded) {
     const int3 elCode=int3(ElSample(ElPlane0,lumaUv),ElSample(ElPlane1,chromaUv),
         ElSample(ElPlane2,chromaUv));
 #endif
-    const int3 residual=elCode-(int3)(int)ElResidualCenter;
-    // The reference composition rounds half away from zero when it shifts right
-    // and scales exactly when it shifts left; a zero shift keeps the residual.
-    int3 scaled=residual;
-    if(ElResidualShift>0){
-        const int divisor=1<<ElResidualShift;
-        scaled=residual>=0?(residual+divisor/2)/divisor:
-            -((-residual+divisor/2)/divisor);
-    } else if(ElResidualShift<0) {
-        scaled=residual<<(-ElResidualShift);
-    }
-    return float3(clamp(baseCode+scaled,(int3)0,(int3)(int)ElMaxValue))/float(ElMaxValue);
+    const float3 centered=float3(elCode)-ElNlqOffset.xyz;
+    float3 residualRaw=sign(centered) *
+        ((abs(centered)-0.5) * ElNlqSlope.xyz + ElNlqThreshold.xyz);
+    residualRaw*=float3(ElNlqValid.xyz);
+    const float3 residual=clamp(residualRaw,-ElNlqInMax.xyz,ElNlqInMax.xyz);
+    return float3(
+        dot(ElYccToRgb0.xyz,residual),
+        dot(ElYccToRgb1.xyz,residual),
+        dot(ElYccToRgb2.xyz,residual));
 }
 float3 ReadSource(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         // Kind-3 domain 0: the table replaces the component->RGB conversion, so
         // for RGB sources its input axes are the coded R/G/B themselves.
         float3 rgb=SampleVideo(Source,uv).rgb;
-        if(TransformEnabled!=0&&TransformDomain==0)
+        if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
             return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
@@ -1210,10 +1229,6 @@ float3 ReadSource(float2 uv) {
     float2 chroma=InputLayout==1
         ?float2(SampleChroma(ChromaU,chromaUv).r,SampleChroma(ChromaV,chromaUv).r)*SampleScale
         :SampleChroma(ChromaU,chromaUv).rg*SampleScale;
-    if(ElComposeEnabled!=0){
-        const float3 composed=ComposeEl(uv,chromaUv,float3(y,chroma));
-        y=composed.x; chroma=composed.yz;
-    }
     // Kind-3 domain 0: the table replaces the YUV->RGB matrix below, and its
     // input axes are the three CODED components (Y, Cb, Cr) in [0,1] -- the
     // published payload contract (FFF.Player.Api.h: "Input axes span the coded
@@ -1223,7 +1238,7 @@ float3 ReadSource(float2 uv) {
     // chroma would land on the edge texel, i.e. lose half the colour plane). A
     // producer bakes against the coded domain and applies whatever levels its
     // own source needs. The table's output is coded RGB.
-    if(TransformEnabled!=0&&TransformDomain==0)
+    if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
         return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
@@ -1232,7 +1247,7 @@ float3 ReadSource(float2 uv) {
 float3 ReadSourceLinear(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         float3 rgb=SourceSampleLevel(Source,LinearSampler,uv).rgb;
-        if(TransformEnabled!=0&&TransformDomain==0)
+        if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
             return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
@@ -1242,11 +1257,7 @@ float3 ReadSourceLinear(float2 uv) {
         ?float2(SourceSampleLevel(ChromaU,LinearSampler,chromaUv).r,
                 SourceSampleLevel(ChromaV,LinearSampler,chromaUv).r)*SampleScale
         :SourceSampleLevel(ChromaU,LinearSampler,chromaUv).rg*SampleScale;
-    if(ElComposeEnabled!=0){
-        const float3 composed=ComposeEl(uv,chromaUv,float3(y,chroma));
-        y=composed.x; chroma=composed.yz;
-    }
-    if(TransformEnabled!=0&&TransformDomain==0)
+    if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
         return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
@@ -1267,7 +1278,7 @@ float3 ReadCoverBackdrop(float2 uv) {
 float3 ReadSourcePanorama(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         float3 rgb=SamplePanorama(Source,uv).rgb;
-        if(TransformEnabled!=0&&TransformDomain==0)
+        if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
             return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
@@ -1277,11 +1288,7 @@ float3 ReadSourcePanorama(float2 uv) {
         ?float2(SampleChromaPanorama(ChromaU,chromaUv).r,
                 SampleChromaPanorama(ChromaV,chromaUv).r)*SampleScale
         :SampleChromaPanorama(ChromaU,chromaUv).rg*SampleScale;
-    if(ElComposeEnabled!=0){
-        const float3 composed=ComposeEl(uv,chromaUv,float3(y,chroma));
-        y=composed.x; chroma=composed.yz;
-    }
-    if(TransformEnabled!=0&&TransformDomain==0)
+    if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
         return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
@@ -1323,10 +1330,32 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
     }
     float3 rgb=Reserved==1?ReadCoverBackdrop(sampleUv):
         (Projection360!=0?ReadSourcePanorama(EquirectangularUv(sampleUv)):ReadSource(sampleUv));
+    // Version-2 auxiliary composition is defined in the signal domain.
+    // ReadSource* has already sampled the kind-3 base-layer table, so add the
+    // matrix-transformed residual here, before the source transfer decode. The
+    // same UV selection is used for the base image: cover and panorama paths
+    // must pair the EL with the pixels they actually sampled.
+    if(TransformEnabled!=0&&TransformDomain==0&&ElComposeHeader.x!=0&&
+       (InputLayout==1||InputLayout==2)){
+        const float2 blLumaUv=Reserved==1?CoverFillUv(sampleUv):
+            (Projection360!=0?EquirectangularUv(sampleUv):sampleUv);
+        rgb+=SampleElResidual(AlignElLayerUv(blLumaUv),
+            AlignElLayerUv(blLumaUv+ChromaOffset));
+    }
     // Kind-3 domain 1: the table runs on the coded RGB the kernel's own
     // conversion just produced -- input and output both coded RGB.
     if(TransformEnabled!=0&&TransformDomain==1)
         rgb=TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
+    // Kind-version 2 / domain 2 carries a complete display-referred BT.709
+    // SDR result. Do not reinterpret it using the source PQ/HLG transfer or
+    // primaries. SDR output is already encoded; HDR output decodes BT.709 at
+    // the table's fixed 100-nit reference.
+    if(TransformEnabled!=0&&TransformDomain==2){
+        if(ColorMode==0||ColorMode==1)return float4(rgb,1);
+        float3 rec709Nits=ToLinear709(rgb)*DynamicTargetPeak;
+        if(ColorMode==2)return float4(rec709Nits/80.0,1);
+        if(ColorMode==3)return float4(NitsToPq(max(To2020(rec709Nits),0.0)),1);
+    }
     if(ColorMode==1)return float4(rgb,1);
     if(ColorMode==0 && Transfer!=1 && Transfer!=2){
         // Preserve the established ordinary Rec.709 passthrough. Every explicit
@@ -6730,7 +6759,7 @@ FFFResult PlayerVideoRenderer::DrawWithShader(ID3D11RenderTargetView* target,
     if (transformLutView_ != nullptr)
         context_->PSSetShaderResources(4, 1, &transformLutView_);
     // Auxiliary-layer composition at b3 / t5..t7. The planes are bound only while
-    // this frame actually composed them; an all-null set with ElComposeEnabled == 0
+    // this frame actually composed them; an all-null set with ElComposeHeader.x == 0
     // is the single-stream path.
     if (elCompositionBuffer_ != nullptr)
         context_->PSSetConstantBuffers(3, 1, &elCompositionBuffer_);
@@ -8614,7 +8643,8 @@ bool PlayerVideoRenderer::BuildColorTransformSettings(const HdrFrameState& hdrSt
     // checks here are the ones the GPU path depends on.
     if ((!nativeLut && (!transformLutBuilt_ || !transformLutTexture_ || !transformLutView_)) ||
         payload->lutResolution != kColorTransformLutResolution ||
-        payload->lutDomain > 1u)
+        (payload->version != 1u && payload->version != 2u) ||
+        payload->lutDomain > (payload->version == 1u ? 1u : 2u))
         return false;
     if (uploadedTransform_ != payload) {
         if (nativeLut) {
@@ -8646,7 +8676,7 @@ bool PlayerVideoRenderer::BuildColorTransformSettings(const HdrFrameState& hdrSt
     // not a display-peak HDR render). The shader has to multiply the decoded
     // value by that same target; with the field left at zero every domain-0
     // pixel became 0 nits -- the P5 black screen.
-    if (payload->lutDomain == 0u)
+    if (payload->lutDomain == 0u || payload->lutDomain == 2u)
         settings.targetPeak = 100.0f;
     // All-zero matrix means identity (header contract). Normalised here so the
     // shader can apply the matrix unconditionally.
@@ -8681,12 +8711,29 @@ FFFResult PlayerVideoRenderer::PrepareElComposition(const AVFrame* frame,
     cachedElPacked_ = false;
     if (frame == nullptr || context_ == nullptr || device_ == nullptr)
         return FFFResult::InvalidState;
-    // Both directions are part of the contract (the caller derives the shift
-    // from two bit depths), so only the sanity range is enforced here. A
-    // negative shift scales the residual up exactly, as the CPU reference does.
-    if (composition.residualShift < -8 || composition.residualShift > 8 ||
-        composition.residualCenter == 0 || composition.maxValue == 0)
-        return FFFResult::NotSupported;
+    if (composition.enabled == 0) return FFFResult::InvalidArgument;
+    for (int c = 0; c < 3; ++c) {
+        if (composition.nlqValid[c] > 1 ||
+            !std::isfinite(composition.nlqSlope[c]) ||
+            !std::isfinite(composition.nlqThreshold[c]) ||
+            !std::isfinite(composition.nlqInMax[c]) ||
+            composition.nlqSlope[c] < 0.0f ||
+            composition.nlqThreshold[c] < 0.0f ||
+            composition.nlqInMax[c] < 0.0f)
+            return FFFResult::InvalidArgument;
+        settings.nlqValid[c] = composition.nlqValid[c];
+        settings.nlqOffset[c] = composition.nlqOffset[c];
+        settings.nlqSlope[c] = composition.nlqSlope[c];
+        settings.nlqThreshold[c] = composition.nlqThreshold[c];
+        settings.nlqInMax[c] = composition.nlqInMax[c];
+    }
+    for (float value : composition.yccToRgb) {
+        if (!std::isfinite(value)) return FFFResult::InvalidArgument;
+    }
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+            settings.yccToRgbRows[row][col] = composition.yccToRgb[row * 3 + col];
+    settings.enabled = 1;
     if (frame->format == AV_PIX_FMT_D3D11) {
         if (!CanComposeAuxiliaryFromSurfaceLocked(frame)) return FFFResult::NotSupported;
         auto* texture = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
@@ -8725,10 +8772,6 @@ FFFResult PlayerVideoRenderer::PrepareElComposition(const AVFrame* frame,
         // copy that does not fit its destination and leave the runtime to clamp it.
         const D3D11_BOX region{0, 0, 0, static_cast<UINT>(width), static_cast<UINT>(height), 1};
         context_->CopySubresourceRegion(elSurface_.texture, 0, 0, 0, 0, texture, slice, &region);
-        settings.enabled = 1;
-        settings.residualCenter = composition.residualCenter;
-        settings.residualShift = composition.residualShift;
-        settings.maxValue = composition.maxValue;
         cachedElPacked_ = true;
         return FFFResult::Success;
     }
@@ -8781,10 +8824,6 @@ FFFResult PlayerVideoRenderer::PrepareElComposition(const AVFrame* frame,
                 rowBytes);
         context_->Unmap(target.texture, 0);
     }
-    settings.enabled = 1;
-    settings.residualCenter = composition.residualCenter;
-    settings.residualShift = composition.residualShift;
-    settings.maxValue = composition.maxValue;
     return FFFResult::Success;
 }
 
@@ -9686,15 +9725,39 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     // views. Nothing is read back, repacked or re-uploaded, which is where the whole
     // cost of a hardware layer used to sit.
     const AVFrame* auxiliarySurface = nullptr;
+    const auto fillElSettings = [](const FFF3FPAuxiliaryComposition& composition,
+        ElCompositionSettings& settings) noexcept {
+        settings = ElCompositionSettings{};
+        if (composition.enabled == 0) return false;
+        for (int c = 0; c < 3; ++c) {
+            if (composition.nlqValid[c] > 1 ||
+                !std::isfinite(composition.nlqSlope[c]) ||
+                !std::isfinite(composition.nlqThreshold[c]) ||
+                !std::isfinite(composition.nlqInMax[c]) ||
+                composition.nlqSlope[c] < 0.0f ||
+                composition.nlqThreshold[c] < 0.0f ||
+                composition.nlqInMax[c] < 0.0f)
+                return false;
+            settings.nlqValid[c] = composition.nlqValid[c];
+            settings.nlqOffset[c] = composition.nlqOffset[c];
+            settings.nlqSlope[c] = composition.nlqSlope[c];
+            settings.nlqThreshold[c] = composition.nlqThreshold[c];
+            settings.nlqInMax[c] = composition.nlqInMax[c];
+        }
+        for (float value : composition.yccToRgb)
+            if (!std::isfinite(value)) return false;
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                settings.yccToRgbRows[row][col] = composition.yccToRgb[row * 3 + col];
+        settings.enabled = 1;
+        return true;
+    };
     const bool elComposable =
         d3d12_ && elRequested && auxiliaryFrame != nullptr && directYuv &&
-        auxiliaryComposition->residualShift >= -8 && auxiliaryComposition->residualShift <= 8 &&
-        auxiliaryComposition->residualCenter && auxiliaryComposition->maxValue;
+        fillElSettings(*auxiliaryComposition, elSettings);
     if (elComposable && d3d12_ && d3d12_->CanImportAuxiliary(auxiliaryFrame)) {
         cachedElComposeEnabled_ = true;
         auxiliarySurface = auxiliaryFrame;
-        elSettings = {1, auxiliaryComposition->residualCenter,
-            auxiliaryComposition->residualShift, auxiliaryComposition->maxValue};
     } else if (elComposable &&
         auxiliaryFrame->format == AV_PIX_FMT_YUV420P10LE && auxiliaryFrame->width > 0 && auxiliaryFrame->height > 0) {
         cachedElComposeEnabled_ = true;
@@ -9707,10 +9770,9 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
             }
             nativePlanes[i + 5] = {auxiliaryFrame->data[i], auxiliaryFrame->linesize[i], aw, ah, 1, DXGI_FORMAT_R16_UINT};
         }
-        if (cachedElComposeEnabled_) elSettings = {1, auxiliaryComposition->residualCenter,
-            auxiliaryComposition->residualShift, auxiliaryComposition->maxValue};
-        else for (UINT i = 5; i < nativePlanes.size(); ++i) nativePlanes[i] = {};
     }
+    if (!cachedElComposeEnabled_)
+        for (UINT i = 5; i < nativePlanes.size(); ++i) nativePlanes[i] = {};
     if (!cachedElComposeEnabled_) elSettings = ElCompositionSettings{};
     cachedElTransformBlocked_ = elRequested && !cachedElComposeEnabled_;
     if (cachedElTransformBlocked_) {

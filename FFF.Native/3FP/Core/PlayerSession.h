@@ -599,9 +599,13 @@ private:
     struct AuxCompositionRequest {
         std::int64_t frameIndex;
         std::uint32_t enabled;
-        std::uint32_t residualCenter;
-        std::int32_t residualShift;
-        std::uint32_t maxValue;
+        std::uint32_t reserved;
+        std::uint32_t nlqValid[3];
+        std::uint32_t nlqOffset[3];
+        float nlqSlope[3];
+        float nlqThreshold[3];
+        float nlqInMax[3];
+        float yccToRgb[9];
     };
     // Opens the second video stream (software decode; the base layer keeps
     // whatever route it chose) when the host first asks for a composition.

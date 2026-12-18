@@ -10413,14 +10413,43 @@ void PlayerSession::ClearVideoQueue() noexcept {
 FFFResult PlayerSession::SetAuxiliaryComposition(
     const FFF3FPAuxiliaryComposition& composition) noexcept {
     if (composition.size != sizeof(composition) ||
-        composition.version != FFF3FP_AUXILIARY_COMPOSITION_VERSION)
+        composition.version != FFF3FP_AUXILIARY_COMPOSITION_VERSION ||
+        composition.reserved != 0)
         return FFFResult::InvalidArgument;
+    for (int c = 0; c < 3; ++c) {
+        if (composition.nlqValid[c] > 1)
+            return FFFResult::InvalidArgument;
+        if (!std::isfinite(composition.nlqSlope[c]) ||
+            !std::isfinite(composition.nlqThreshold[c]) ||
+            !std::isfinite(composition.nlqInMax[c]) ||
+            composition.nlqSlope[c] < 0.0f ||
+            composition.nlqThreshold[c] < 0.0f ||
+            composition.nlqInMax[c] < 0.0f)
+            return FFFResult::InvalidArgument;
+    }
+    for (float value : composition.yccToRgb) {
+        if (!std::isfinite(value))
+            return FFFResult::InvalidArgument;
+    }
     {
         std::lock_guard lock(auxMutex_);
-        auxCompositionRing_.push_back(AuxCompositionRequest{
-            composition.frameIndex, composition.enabled,
-            composition.residualCenter, composition.residualShift,
-            composition.maxValue});
+        AuxCompositionRequest request{};
+        request.frameIndex = composition.frameIndex;
+        request.enabled = composition.enabled;
+        request.reserved = composition.reserved;
+        std::copy(std::begin(composition.nlqValid), std::end(composition.nlqValid),
+            std::begin(request.nlqValid));
+        std::copy(std::begin(composition.nlqOffset), std::end(composition.nlqOffset),
+            std::begin(request.nlqOffset));
+        std::copy(std::begin(composition.nlqSlope), std::end(composition.nlqSlope),
+            std::begin(request.nlqSlope));
+        std::copy(std::begin(composition.nlqThreshold), std::end(composition.nlqThreshold),
+            std::begin(request.nlqThreshold));
+        std::copy(std::begin(composition.nlqInMax), std::end(composition.nlqInMax),
+            std::begin(request.nlqInMax));
+        std::copy(std::begin(composition.yccToRgb), std::end(composition.yccToRgb),
+            std::begin(request.yccToRgb));
+        auxCompositionRing_.push_back(request);
         while (auxCompositionRing_.size() > MaximumAuxiliaryCompositionRequests)
             auxCompositionRing_.pop_front();
     }
@@ -11608,11 +11637,23 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
                     auxiliaryFrame = planar;
                 }
             }
-            auxiliaryComposition = FFF3FPAuxiliaryComposition{
-                sizeof(FFF3FPAuxiliaryComposition),
-                FFF3FP_AUXILIARY_COMPOSITION_VERSION, nextIndex,
-                request.enabled, request.residualCenter, request.residualShift,
-                request.maxValue};
+            auxiliaryComposition.size = sizeof(auxiliaryComposition);
+            auxiliaryComposition.version = FFF3FP_AUXILIARY_COMPOSITION_VERSION;
+            auxiliaryComposition.frameIndex = nextIndex;
+            auxiliaryComposition.enabled = request.enabled;
+            auxiliaryComposition.reserved = request.reserved;
+            std::copy(std::begin(request.nlqValid), std::end(request.nlqValid),
+                std::begin(auxiliaryComposition.nlqValid));
+            std::copy(std::begin(request.nlqOffset), std::end(request.nlqOffset),
+                std::begin(auxiliaryComposition.nlqOffset));
+            std::copy(std::begin(request.nlqSlope), std::end(request.nlqSlope),
+                std::begin(auxiliaryComposition.nlqSlope));
+            std::copy(std::begin(request.nlqThreshold), std::end(request.nlqThreshold),
+                std::begin(auxiliaryComposition.nlqThreshold));
+            std::copy(std::begin(request.nlqInMax), std::end(request.nlqInMax),
+                std::begin(auxiliaryComposition.nlqInMax));
+            std::copy(std::begin(request.yccToRgb), std::end(request.yccToRgb),
+                std::begin(auxiliaryComposition.yccToRgb));
         } else if (auxMetadataRequested && !seekPreview) {
             // Metadata-only pairing: the frame is consumed and its side data
             // filed under this presentation index, but the renderer still
