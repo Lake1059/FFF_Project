@@ -43,10 +43,24 @@ constexpr std::uint32_t kMaxExternalTransformEntries = 16;
 // cannot sample: a wrong grid resolution, an unknown domain, or a non-finite
 // matrix would produce garbage pixels rather than a clean rejection.
 bool ValidColorTransform(const FFF3FPColorTransformPayload& payload) noexcept {
-    if (payload.size != sizeof(FFF3FPColorTransformPayload) || payload.version != 1)
+    if (payload.size != sizeof(FFF3FPColorTransformPayload) ||
+        (payload.version != 1 && payload.version != 2))
         return false;
     if (payload.lutResolution != kColorTransformLutResolution) return false;
-    if (payload.lutDomain > 1u) return false;
+    if (payload.lutDomain > (payload.version == 1 ? 1u : 2u)) return false;
+    if (payload.lutDomain == 2u) {
+        bool allZero = true;
+        bool identity = true;
+        for (std::uint32_t row = 0; row < 3; ++row) {
+            for (std::uint32_t column = 0; column < 3; ++column) {
+                const float value = payload.outputMatrix[row * 3 + column];
+                const float expected = row == column ? 1.0f : 0.0f;
+                allZero = allZero && value == 0.0f;
+                identity = identity && value == expected;
+            }
+        }
+        if (!allZero && !identity) return false;
+    }
     for (const float value : payload.outputMatrix)
         if (!std::isfinite(value)) return false;
     for (std::uint32_t index = 0; index < kColorTransformLutResolution *
@@ -726,14 +740,15 @@ FFFResult HdrProcessor::SetInjectedMetadataPackets(
             tagged.vivid = payload;
             validated.push_back(std::move(tagged));
         } else if (packet.kind == static_cast<std::uint32_t>(HdrMetadataKind::ExternalColorTransform)) {
-            if (packet.kindVersion != 1 || packet.payload == nullptr ||
+            if ((packet.kindVersion != 1 && packet.kindVersion != 2) || packet.payload == nullptr ||
                 packet.payloadSize != sizeof(FFF3FPColorTransformPayload))
                 return FFFResult::InvalidArgument;
             if (transformCount >= kMaxExternalTransformEntries)
                 return FFFResult::InvalidArgument;
             auto payload = std::make_shared<FFF3FPColorTransformPayload>();
             std::memcpy(payload.get(), packet.payload, sizeof(*payload));
-            if (!ValidColorTransform(*payload)) return FFFResult::InvalidArgument;
+            if (payload->version != packet.kindVersion ||
+                !ValidColorTransform(*payload)) return FFFResult::InvalidArgument;
             ++transformCount;
             InjectedEntry tagged;
             tagged.kind = HdrMetadataKind::ExternalColorTransform;
