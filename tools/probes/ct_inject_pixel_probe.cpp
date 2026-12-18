@@ -527,7 +527,7 @@ int wmain(const int argc, wchar_t** argv) {
     FFF3FP_GetVideoRenderBackend(player, &actualBackend);
     FFF3FPVideoRenderDiagnostics renderDiag{};
     renderDiag.size = sizeof(renderDiag);
-    renderDiag.version = 20;
+    renderDiag.version = FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION;
     const auto diagResult = FFF3FP_GetVideoRenderDiagnostics(player, &renderDiag);
     printf("== 渲染后端（Open 后）==\n  实际=%u (0=D3D11 1=D3D12) 请求=%u 回退HRESULT=0x%08X (诊断rc=%d)\n",
            actualBackend, renderDiag.requestedBackend,
@@ -882,7 +882,7 @@ int wmain(const int argc, wchar_t** argv) {
     // 交换链在首次绘制时才创建，此时才是 D3D12 是否真正生效的权威读数。
     FFF3FPVideoRenderDiagnostics renderDiagEnd{};
     renderDiagEnd.size = sizeof(renderDiagEnd);
-    renderDiagEnd.version = 20;
+    renderDiagEnd.version = FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION;
     FFF3FP_GetVideoRenderDiagnostics(player, &renderDiagEnd);
     printf("\n== 渲染后端（播放后，权威）==\n  请求=%u 实际=%u 回退HRESULT=0x%08X nativeDraws=%llu\n",
            renderDiagEnd.requestedBackend, renderDiagEnd.activeBackend,

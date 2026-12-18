@@ -40,7 +40,7 @@ FFFResult OpenHls(FFF3FPHandle player, const std::string& url) {
 FFF3FPSnapshot Snapshot(FFF3FPHandle player) {
     FFF3FPSnapshot snapshot{};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 23;
+    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
     FFF3FP_GetSnapshot(player, &snapshot);
     return snapshot;
 }

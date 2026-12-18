@@ -2,7 +2,7 @@
 
 // Prefetch control surface. Appended additively: this header is NOT included
 // from FFF.Player.Api.h and adds no FFF3FPSnapshot field, so PlayerApiVersion
-// (20), SnapshotVersion (23) and the 608-byte snapshot layout stay unchanged.
+// (20) and the snapshot version/layout stay unchanged.
 // Hosts resolve both exports dynamically and degrade to today's behaviour when
 // they are absent (same convention as the audio tap entries).
 

@@ -38,7 +38,7 @@ bool WaitReady(FFF3FPHandle player) {
     for (int attempt = 0; attempt < 300; ++attempt) {
         FFF3FPSnapshot snapshot{};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = FFF3FP_SNAPSHOT_VERSION;
         if (FFF3FP_GetSnapshot(player, &snapshot) == FFFResult::Success &&
             (snapshot.state == FFF3FPState::Ready || snapshot.state == FFF3FPState::Playing)) {
             return snapshot.videoWidth != 0;
@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     for (auto* player : players) {
         FFF3FPSnapshot snapshot{};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = FFF3FP_SNAPSHOT_VERSION;
         if (FFF3FP_GetSnapshot(player, &snapshot) == FFFResult::Success) {
             if (snapshot.presentedVideoFrames > 0) ++active;
             if (snapshot.decodeMode == FFF3FPDecodeMode::Gpu) ++gpuRoutes;

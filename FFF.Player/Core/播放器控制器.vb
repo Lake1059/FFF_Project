@@ -522,8 +522,8 @@ Public NotInheritable Class 播放器控制器
     End Property
 
     ''' <summary>显式 VRR 开关。转发到会话层，失败静默（同 设置视频超分辨率）。
-    ''' 限制：宿主不探测面板 VRR 能力、内核也不自动回退固定刷新率路径；固定刷新率面板
-    ''' 误开会撕裂，需由用户确认显示器处于 VRR 模式后再开。</summary>
+    ''' 内核优先使用已确认的 G-SYNC/G-SYNC Compatible，其次使用 Windows 明确开启的
+    ''' 通用 VRR；缺少能力证据时自动保持固定刷新率路径，不盲目发送 tearing。</summary>
     Friend Sub 设置VRR(启用 As Boolean)
         Dim 目标 = 会话
         If 已释放 OrElse 目标 Is Nothing Then Return
@@ -1751,8 +1751,10 @@ Public NotInheritable Class 播放器控制器
     Public Sub 重绑输出窗口()
         If 已释放 OrElse 会话 Is Nothing Then Return
         Dim 窗口 = 输出窗口提供器()
+        Dim 绑定成功 = False
         Try
             会话.设置输出窗口(窗口)
+            绑定成功 = True
         Catch ex As 播放器异常
             ' 视频宿主重建期间可能暂时没有有效句柄；DXGI 也会在旧 flip chain 尚未
             ' retire 完时拒绝 CreateSwapChainForHwnd（内核 PlayerSession 的注释自证）。
@@ -1761,12 +1763,25 @@ Public NotInheritable Class 播放器控制器
             ' 任何解释（切解码器/切文件后"黑屏中断"的现场就是这么来的）。
             Try
                 会话.设置输出窗口(窗口)
+                绑定成功 = True
             Catch ex2 As 播放器异常
                 RaiseEvent 播放错误(Me, New 播放器错误事件参数(
                     $"无法把视频输出绑定到窗口（{ex2.Message}）。画面可能保持黑屏，可尝试重新打开文件或重启播放器。",
                     "视频输出绑定失败"))
             End Try
         End Try
+        If 绑定成功 Then
+            ' Auto policy: the native renderer prefers driver-managed
+            ' G-SYNC/G-SYNC Compatible, then a Windows VRR route with an
+            ' explicit OS-on signal, and otherwise remains on Present(1, 0).
+            ' This is safe to request on every rebind because the native side
+            ' never uses ALLOW_TEARING without one of those capability proofs.
+            Try
+                会话.设置VRR(True)
+            Catch ex As ObjectDisposedException
+            Catch ex As 播放器异常
+            End Try
+        End If
     End Sub
 
     Public Sub 设置窗口移动状态(启用 As Boolean)

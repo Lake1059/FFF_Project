@@ -149,9 +149,9 @@ void Pump(int milliseconds) {
 FFF3FPSnapshot ReadSnapshot(FFF3FPHandle player) {
     FFF3FPSnapshot snapshot{};
     snapshot.size = sizeof(snapshot);
-    // 快照版本与内核 SnapshotVersion 同步（2026-11-16 时为 23）：版本落后会被
-    // GetSnapshot 拒绝（InvalidArgument），presented/尺寸全部读到零值假象。
-    snapshot.version = 23;
+    // Snapshot consumers use the shared version constant; stale versions are rejected
+    // with InvalidArgument and make every reported field look like a zero-valued result.
+    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
     const auto result = FFF3FP_GetSnapshot(player, &snapshot);
     if (result != FFFResult::Success) std::printf("  (GetSnapshot failed: %d)\n", static_cast<int>(result));
     return snapshot;

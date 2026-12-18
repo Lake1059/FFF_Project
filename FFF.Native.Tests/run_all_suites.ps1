@@ -18,6 +18,9 @@
 .PARAMETER TimeoutSec
     单个套件运行超时（秒）；超时判失败而不是挂死。默认 120。
 
+.PARAMETER BuildTimeoutSec
+    单个套件编译超时（秒）；超时判 BUILD_FAIL。默认 180。
+
 .EXAMPLE
     pwsh FFF.Native.Tests\run_all_suites.ps1 -Filter StepGate
     pwsh FFF.Native.Tests\run_all_suites.ps1 -SkipSeek -TimeoutSec 60
@@ -25,7 +28,10 @@
 param(
     [string]$Filter = "",
     [switch]$SkipSeek,
-    [int]$TimeoutSec = 120
+    [ValidateRange(1, 3600)]
+    [int]$TimeoutSec = 120,
+    [ValidateRange(1, 3600)]
+    [int]$BuildTimeoutSec = 180
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,6 +47,7 @@ $OutDir   = Join-Path $TestsDir "_out"
 $BuildDir = Join-Path $OutDir "build"
 $TmpDir   = Join-Path $OutDir "tmp"
 $AssetsDir = Join-Path $TestsDir "assets"
+$MediaFixtureGenerator = Join-Path $TestsDir "generate_media_fixtures.ps1"
 $HttpServer = Join-Path $TestsDir "http_range_server.py"
 $SeekSkipRunner = Join-Path $TestsDir "run_seek_skip_tests.py"
 # HighRttCommandTests / RttSeekTests both write the latency file named by their
@@ -55,7 +62,8 @@ $ffmpegInclude = Join-Path $RepoRoot "third_party\ffmpeg\include"
 $ffmpegLibDir  = Join-Path $RepoRoot "third_party\ffmpeg\lib\x64"
 $ffmpegBin     = Join-Path $RepoRoot "third_party\ffmpeg\bin\x64"
 $vcpkgBin      = Join-Path $RepoRoot "third_party\vcpkg_installed\x64-windows\bin"
-$FfmpegExe     = Join-Path $ffmpegBin "ffmpeg.exe"
+$FfmpegExe     = $env:FFF_FFMPEG_EXE
+if ([string]::IsNullOrWhiteSpace($FfmpegExe)) { $FfmpegExe = Join-Path $ffmpegBin "ffmpeg.exe" }
 if (-not (Test-Path $FfmpegExe)) {
     $pathFfmpeg = Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
@@ -90,15 +98,15 @@ $Suites = @(
     @{ Name = "P1SourcesTests";         Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\IO\FileMediaSource.cpp"); Args = @() },
     @{ Name = "PlacementPolicyTests";   Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "PlaybackTimeMathTests";  Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "VrrPolicyTests";         Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "D3D12DirectImportPolicyTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "RouteBudgetTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "SegmentCacheTests";      Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "PacketCacheTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\IO\PacketCache.cpp"); Args = @() },
     @{ Name = "IoV2Tests";              Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "MembudgetMathTests";     Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
-    # D3D12VideoProcessTests: real D3D12 hardware probe; no media or FFF.Native.lib.
-    @{ Name = "D3D12VideoProcessTests"; Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @("d3d12.lib", "dxgi.lib"); Extra = @("3FP\Render\D3D12\D3D12VideoProcessor.cpp"); Args = @() },
-    # D3D12NativeVpRenderTests: native player A/B, shader vs fixed-function VP.
-    @{ Name = "D3D12NativeVpRenderTests"; Kind = "Media"; Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @("dxgi.lib", "user32.lib"); Extra = @(); Args = @("{Media}\slow-test.mp4") },
+    # D3D12DirectImportRenderTests: hardware decode + shader, owned copy vs direct SRV.
+    @{ Name = "D3D12DirectImportRenderTests"; Kind = "Media"; Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @("dxgi.lib", "user32.lib"); Extra = @(); Args = @("{Media}\slow-test.mp4") },
 
     # ---- 需要原生库 / HTTP / 素材 / 夹具 ----
     # ApiProbeTests: 本地夹具 slow-test.mp4（相对 exe 的 ..\assets）；HTTP 用例硬编码 127.0.0.1:9。
@@ -113,17 +121,18 @@ $Suites = @(
     # HighRttCommandTests deliberately opens through a 30 s origin delay; its
     # own deadline is 180 s, so the generic 120 s matrix budget is too tight.
     @{ Name = "HighRttCommandTests";    Kind = "Http";    Seek = $true;  TimeoutSec = 300; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/slow-test.mp4", "{Latency}") },
-    # HlsSegmentTests: 无参数分支内含 AES/Loader 自检；硬编码 127.0.0.1:18865/test.mp4。
-    @{ Name = "HlsSegmentTests";        Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\Stream\HlsSegmentLoader.cpp", "3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @() },
+    # HlsSegmentTests: argv[1]=local byte-exact reference; AES/Loader self-tests
+    # fetch the same fixture from hardcoded 127.0.0.1:18865/test.mp4.
+    @{ Name = "HlsSegmentTests";        Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\Stream\HlsSegmentLoader.cpp", "3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{Media}\test.mp4") },
     # HlsSessionTests: argv[1]=播放列表 URL，argv[2]=LIVE（缺省 VOD）。
     @{ Name = "HlsSessionTests";        Kind = "Http";    Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{BaseUrl}/hls-test/playlist.m3u8") },
     @{ Name = "HttpDemuxTests";         Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib", "swresample-7.lib"); SysLibs = @("winhttp.lib"); Extra = @("Shared\Ffmpeg\HttpMediaReader.cpp", "Shared\Ffmpeg\SharedFileInput.cpp", "Shared\Ffmpeg\IocpMediaReader.cpp"); Args = @("{BaseUrl}/test.mp4") },
-    # HttpExtremeTests: argv[1]=base-url，argv[2]=子模式 truncated/disconnected/no_range/...。
-    @{ Name = "HttpExtremeTests";       Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{BaseUrl}", "no_range") },
+    # HttpExtremeTests: argv[1]=base-url，argv[2]=子模式 truncated/disconnected/no_range/...，argv[3]=本地对照文件。
+    @{ Name = "HttpExtremeTests";       Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{BaseUrl}", "no_range", "{Media}\test.mp4") },
     # HttpMediaReaderTests: argv[1]=URL，argv[2]=本地对照文件。
     @{ Name = "HttpMediaReaderTests";   Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @("winhttp.lib"); Extra = @("Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{BaseUrl}/test.mp4", "{Media}\test.mp4") },
-    # HttpMediaSourceTests: 硬编码 127.0.0.1:18865/test.mp4，无参数。
-    @{ Name = "HttpMediaSourceTests";   Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @() },
+    # HttpMediaSourceTests: 硬编码 127.0.0.1:18865/test.mp4，argv[1]=本地对照文件。
+    @{ Name = "HttpMediaSourceTests";   Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\IO\HttpMediaSource.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{Media}\test.mp4") },
     # HlsDemuxTests: 硬编码 127.0.0.1:18866/hls-test/playlist.m3u8。
     @{ Name = "HlsDemuxTests";          Kind = "Http";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @() },
     # DashDemuxTests: 硬编码 127.0.0.1:18866/dash-test/manifest.mpd。
@@ -183,6 +192,31 @@ if ($pyCmd) {
     $python = $pyCmd.Source
     if ($python -and -not [IO.Path]::IsPathRooted($python)) {
         $python = (Resolve-Path $python -ErrorAction SilentlyContinue).Path
+    }
+}
+if (-not $python) {
+    # A normal per-user Python install is often deliberately absent from PATH
+    # in build shells. Discover the installed interpreter without depending on
+    # the WindowsApps execution alias or a machine-specific absolute path.
+    $pythonRoots = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python"),
+        (Join-Path $env:ProgramFiles "Python*"),
+        (Join-Path ${env:ProgramFiles(x86)} "Python*")
+    ) | Where-Object { $_ }
+    foreach ($root in $pythonRoots) {
+        $candidate = $null
+        $resolvedRoots = Resolve-Path -Path $root -ErrorAction SilentlyContinue
+        foreach ($resolvedRoot in $resolvedRoots) {
+            $candidates = @(
+                (Join-Path $resolvedRoot.Path "python.exe"),
+                (Join-Path $resolvedRoot.Path "*\python.exe")
+            )
+            $candidate = Get-Item -Path $candidates -ErrorAction SilentlyContinue |
+                Where-Object { -not $_.PSIsContainer } |
+                Sort-Object FullName -Descending | Select-Object -First 1
+            if ($candidate) { break }
+        }
+        if ($candidate) { $python = $candidate.FullName; break }
     }
 }
 
@@ -316,6 +350,32 @@ function Stop-HttpServer {
     $script:HttpProcesses.Clear()
 }
 
+function Ensure-MediaFixtures {
+    param([bool]$Streaming)
+    $key = if ($Streaming) { "streaming" } else { "local" }
+    if ($script:MediaFixturesReady.ContainsKey($key)) { return $true }
+    if (-not (Test-Path -LiteralPath $MediaFixtureGenerator -PathType Leaf)) {
+        $script:MediaFixtureFailReason = "缺少媒体夹具生成器：$MediaFixtureGenerator"
+        return $false
+    }
+    try {
+        & $MediaFixtureGenerator -Ffmpeg $FfmpegExe -OutDir $AssetsDir -Streaming:$Streaming
+        $required = @("test.mp4", "slow-test.mp4")
+        if ($Streaming) { $required += @("realtime-test.mp4", "hls-test\playlist.m3u8", "dash-test\manifest.mpd") }
+        foreach ($file in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $AssetsDir $file) -PathType Leaf)) {
+                throw "生成器未产出 $file"
+            }
+        }
+        $script:MediaFixturesReady[$key] = $true
+        $script:MediaFixturesReady["local"] = $true
+        return $true
+    } catch {
+        $script:MediaFixtureFailReason = $_.Exception.Message
+        return $false
+    }
+}
+
 # ---- 编译 ----
 function Invoke-Build {
     param($Suite)
@@ -365,19 +425,36 @@ exit /b %ERRORLEVEL%
     Set-Content -Path $bat -Value $batch -Encoding ASCII
 
     $buildLog = Join-Path $BuildDir "$stem.build.log"
-    $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$bat`"" -WorkingDirectory $BuildDir `
-        -RedirectStandardOutput $buildLog -RedirectStandardError "$buildLog.err" -PassThru -NoNewWindow -Wait
-    $proc.Refresh()
+    # Start-Process -Wait can wait on its job after cmd/cl have already exited.
+    # Own the process handle and bound the build separately from suite runtime.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "cmd.exe"
+    $psi.Arguments = "/d /c `"`"$bat`"`""
+    $psi.WorkingDirectory = $BuildDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $exited = $proc.WaitForExit($BuildTimeoutSec * 1000)
+    if (-not $exited) {
+        # taskkill /T also terminates cl/link when running on Windows PowerShell
+        # versions that do not expose Process.Kill(entireProcessTree).
+        & "$env:SystemRoot\System32\taskkill.exe" /PID $proc.Id /T /F 2>&1 | Out-Null
+        [void]$proc.WaitForExit(5000)
+        return @{ Ok = $false; Reason = "编译超时（>${BuildTimeoutSec}s），已终止编译进程树" }
+    }
+    Set-Content -LiteralPath $buildLog -Value $outTask.Result -Encoding UTF8
+    Set-Content -LiteralPath "$buildLog.err" -Value $errTask.Result -Encoding UTF8
     $buildExitCode = $proc.ExitCode
     if ($null -eq $buildExitCode) {
-        # PowerShell 5.1 can drop ExitCode on a redirected, fast-exiting shell.
-        # The batch has finished by now; a missing code must not masquerade as
-        # a compiler failure after cl has already produced the executable.
-        $buildExitCode = if (Test-Path $exe) { 0 } else { 1 }
+        return @{ Ok = $false; Reason = "编译进程未返回退出码（不能以 exe 存在代替成功状态）" }
     }
     if ($buildExitCode -ne 0) {
         $detail = ""
-        if (Test-Path $buildLog) { $detail = (Get-Content $buildLog -Raw -ErrorAction SilentlyContinue) }
+        $detail = Get-HttpLogText $buildLog "$buildLog.err"
         return @{ Ok = $false; Reason = "编译失败（cl 退出码 $buildExitCode）：$detail" }
     }
     if (-not (Test-Path $exe)) { return @{ Ok = $false; Reason = "编译未产出 exe：$exe" } }
@@ -407,6 +484,8 @@ function Resolve-Args {
 # ---- 统计 ----
 $pass = 0; $skip = 0; $fail = 0; $buildFail = 0
 $skipReasons = New-Object System.Collections.Generic.List[string]
+$script:MediaFixtureFailReason = ""
+$script:MediaFixturesReady = @{}
 
 # ---- 发现并过滤套件 ----
 $discovered = Get-ChildItem $TestsDir -Filter "*Tests.cpp" | ForEach-Object { $_.BaseName }
@@ -445,6 +524,14 @@ foreach ($suite in $planned) {
         continue
     }
 
+    if ($suite.Kind -eq "Media" -or $suite.Kind -eq "Http") {
+        if (-not (Ensure-MediaFixtures -Streaming ($suite.Kind -eq "Http"))) {
+            $fail++
+            Write-Host "FAIL $($suite.Name): 媒体夹具准备失败：$script:MediaFixtureFailReason"
+            continue
+        }
+    }
+
     # 环境前置判定：缺证据则跳过，不伪装通过。
     $skipReason = $null
     switch ($suite.Kind) {
@@ -453,7 +540,7 @@ foreach ($suite in $planned) {
             if (-not (Start-HttpServer)) { $skipReason = if ($script:HttpFailReason) { $script:HttpFailReason } else { "HTTP 服务不可用" } }
         }
         "Media" {
-            if (-not (Test-Path $AssetsDir)) { $skipReason = "缺少本地素材目录：$AssetsDir" }
+            # Ensure-MediaFixtures above creates the reproducible local H.264 clips.
         }
         "Fixture" {
             $generator = Join-Path $TestsDir "icc\make_icc_fixtures.py"
@@ -551,7 +638,11 @@ foreach ($suite in $planned) {
     $testArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
 
     # 运行时 PATH：Release DLL / FFmpeg / vcpkg 运行库优先。
-    $runtimePath = @($ReleaseDir, $ffmpegBin, $vcpkgBin) | Where-Object { Test-Path $_ }
+    # Keep the repo's matching FFmpeg DLLs ahead of auxiliary directories, but
+    # also expose the selected executable's private runtime DLLs (e.g. libc++).
+    $ffmpegExecutableDir = if ($FfmpegExe) { Split-Path -Parent $FfmpegExe } else { $null }
+    $runtimePath = @($ReleaseDir, $ffmpegBin, $vcpkgBin, $ffmpegExecutableDir) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
     $env:PATH = ($runtimePath -join ";") + ";" + $env:PATH
 
     $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
@@ -587,6 +678,14 @@ foreach ($suite in $planned) {
     Set-Content -LiteralPath $runLog -Value $runOutput -Encoding UTF8
     Set-Content -LiteralPath "$runLog.err" -Value $runError -Encoding UTF8
     $code = $proc.ExitCode
+    if ($code -eq 0 -and $suite.Name -eq "D3D12DirectImportRenderTests") {
+        $evidence = Get-Content -LiteralPath "$runLog.err" -Raw -ErrorAction SilentlyContinue
+        if ($evidence -notmatch '\[d3d12\] direct decoder-surface sampling active') {
+            $code = 1
+            $runError += "`nRequired D3D12 direct-import execution marker was not observed."
+            Set-Content -LiteralPath "$runLog.err" -Value $runError -Encoding UTF8
+        }
+    }
     switch ($code) {
         0  { $pass++; Write-Host "PASS $($suite.Name)" }
         3  { $skip++; $skipReasons.Add("$($suite.Name): 套件自报跳过（退出码 3）")

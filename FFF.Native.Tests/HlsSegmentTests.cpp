@@ -4,7 +4,9 @@
 #include <cstring>
 #include <cstdint>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 using namespace FFFPlayer::Stream;
 
@@ -52,6 +54,15 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    const char* fixturePath = argc == 2 ? argv[1] : "..\\assets\\test.mp4";
+    std::ifstream fixture(fixturePath, std::ios::binary);
+    const std::vector<std::uint8_t> fixtureBytes((std::istreambuf_iterator<char>(fixture)),
+        std::istreambuf_iterator<char>());
+    if (fixtureBytes.size() < 1000 + 4096) {
+        std::fprintf(stderr, "missing or too-small local fixture: %s\n", fixturePath);
+        return 2;
+    }
+
     HlsKey key;
     key.valid = true;
     key.method = "AES-128";
@@ -95,8 +106,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "segment load failed: %s\n", error.c_str());
         return 1;
     }
-    if (loaded.bytes.size() != 16121 || loaded.sequence != 100) {
-        std::fprintf(stderr, "segment size=%zu\n", loaded.bytes.size());
+    if (loaded.bytes != fixtureBytes || loaded.sequence != 100) {
+        std::fprintf(stderr, "segment mismatch: size=%zu expected=%zu sequence=%llu\n",
+            loaded.bytes.size(), fixtureBytes.size(),
+            static_cast<unsigned long long>(loaded.sequence));
         return 1;
     }
 
@@ -105,7 +118,8 @@ int main(int argc, char** argv) {
     segment.range.length = 4096;
     HlsLoadedSegment ranged;
     if (!HlsSegmentLoader::Load(segment, options, ranged, error) ||
-        ranged.bytes.size() != 4096) return 1;
+        ranged.bytes.size() != 4096 ||
+        std::memcmp(ranged.bytes.data(), fixtureBytes.data() + 1000, 4096) != 0) return 1;
 
     segment.range.offset = 0;
     segment.range.length = 65ull * 1024 * 1024;

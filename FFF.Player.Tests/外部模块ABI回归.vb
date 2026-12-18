@@ -61,7 +61,7 @@ Friend Module 外部模块ABI回归
         ' 每个结构至少 size + 关键字段 offset；值与 FFF.Player.Api.h 的 static_assert pin 一致。
         ' size 对齐：
         检查整数("config 112 B", Marshal.SizeOf(Of 原生播放器配置)(), 112)
-        检查整数("pacing 80 B", Marshal.SizeOf(Of 原生呈现节律状态)(), 80)
+        检查整数("pacing 88 B", Marshal.SizeOf(Of 原生呈现节律状态)(), 88)
         检查整数("snapshot 616 B", Marshal.SizeOf(Of 原生播放器快照)(), 616)
         检查整数("imageInfo 64 B", Marshal.SizeOf(Of 原生图片信息)(), 64)
         检查整数("pixelProbe 48 B", Marshal.SizeOf(Of 原生视频像素探针)(), 48)
@@ -89,6 +89,7 @@ Friend Module 外部模块ABI回归
         ' pacing 关键字段 offset：
         检查整数("pacing.slotError offset", CInt(Marshal.OffsetOf(Of 原生呈现节律状态)(NameOf(原生呈现节律状态.上限节奏误差100纳秒))), 32)
         检查整数("pacing.holdSampled offset", CInt(Marshal.OffsetOf(Of 原生呈现节律状态)(NameOf(原生呈现节律状态.停留采样数))), 40)
+        检查整数("pacing.vrrState offset", CInt(Marshal.OffsetOf(Of 原生呈现节律状态)(NameOf(原生呈现节律状态.vrrState))), 80)
 
         ' snapshot C 侧 static_assert pin（line 481-512）：
         检查整数("snap.extAudioOffset offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.外部音轨偏移100纳秒))), 88)

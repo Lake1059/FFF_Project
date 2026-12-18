@@ -246,7 +246,7 @@ constexpr std::int64_t TicksPerSecond = 10'000'000;
 // 23 -> 24: FFF3FPSnapshot gained decodeSkipRung/decodeSkipReason at its tail.
 // A v23 host still gets its 608-byte layout through the bounded previous-layout
 // read; it simply cannot see the skip state.
-constexpr std::uint32_t SnapshotVersion = 24;
+constexpr std::uint32_t SnapshotVersion = FFF3FP_SNAPSHOT_VERSION;
 constexpr std::uint32_t SnapshotPreviousVersion = 23;
 constexpr std::uint32_t SnapshotPreviousSize = 608;
 constexpr std::uint32_t SnapshotPrefixVersion = 21;

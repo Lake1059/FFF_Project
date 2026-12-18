@@ -5,7 +5,7 @@
 // Startup CPU placement control surface (docs/146). Appended additively like the
 // prefetch and audio-tap entries: this header is NOT included from FFF.Player.Api.h,
 // adds no FFF3FPSnapshot field and does not move PlayerApiVersion (20) or
-// SnapshotVersion (23). Hosts resolve both exports dynamically and degrade to today's
+// the snapshot version. Hosts resolve both exports dynamically and degrade to today's
 // behaviour when they are absent.
 //
 // What it does: raises the process-default CPU Set for the startup window so the
@@ -36,7 +36,7 @@ FFF3FP_API void FFF3FP_EndStartupCpuPlacement() noexcept;
 // Read-only snapshot of what the placement policy decided and what the OS currently says
 // about the worker / present threads. Appended additively to this header, exactly like
 // the startup entries above: it is NOT included from FFF.Player.Api.h, adds no
-// FFF3FPSnapshot field, and moves neither PlayerApiVersion (20) nor SnapshotVersion (23).
+// FFF3FPSnapshot field, and moves neither PlayerApiVersion (20) nor SnapshotVersion (24).
 // Hosts resolve FFF3FP_GetCpuPlacementSnapshot dynamically; a kernel that lacks the
 // export degrades to "no snapshot", never to a behaviour change.
 //

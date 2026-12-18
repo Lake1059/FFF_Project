@@ -3,7 +3,7 @@
 Standalone console probes used while building and verifying the 3FP kernel.
 They are **not built by CI**; each is a single translation unit that talks to the
 kernel through `FFF.Player.Api.h` only. The snapshot/API versions they pin
-(`configuration.version = 20`, `snapshot.version = 23`) match the current
+(`configuration.version = 20`, `snapshot.version = FFF3FP_SNAPSHOT_VERSION`) match the current
 kernel.
 
 | Probe | Purpose |

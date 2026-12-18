@@ -11,7 +11,7 @@
 //
 // Appended additively like the prefetch / CPU-placement entries: this header is NOT
 // included from FFF.Player.Api.h, adds no FFF3FPSnapshot field and moves neither
-// PlayerApiVersion (20) nor SnapshotVersion (23). Hosts resolve
+// PlayerApiVersion (20) nor the snapshot version. Hosts resolve
 // FFF3FP_GetDecodeAdapterInfo dynamically and degrade to "unknown" when an older
 // kernel does not export it.
 //

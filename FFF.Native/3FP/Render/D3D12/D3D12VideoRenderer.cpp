@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "3FP/Render/D3D12/D3D12VideoRenderer.h"
+#include "3FP/Render/D3D12/D3D12DirectImportPolicy.h"
 #include "3FP/Render/D3D12/BackdropBlurBytecode.h"
 #include "3FP/Render/ShaderBytecode.h"
 
@@ -167,7 +168,9 @@ D3D12VideoRenderer::~D3D12VideoRenderer() {
         av_buffer_unref(&slot.elDecoded);
     }
     av_buffer_unref(&directFrameRef_);
+    av_buffer_unref(&directPictureFrameRef_);
     av_buffer_unref(&elDirectFrameRef_);
+    av_buffer_unref(&elDirectPictureFrameRef_);
     // Member ComPtrs are about to release every texture/back buffer; remove
     // their bytes from the process ledger in one step.
     ReleaseD3D12Vram(stats_.localBytes + backBufferBytes_);
@@ -304,7 +307,11 @@ HRESULT D3D12VideoRenderer::Wait(const UINT64 value) noexcept {
 }
 
 void D3D12VideoRenderer::Reclaim() noexcept {
-    if (!fence_) return;
+    // ExecuteCommandLists is void: if its following fence signal failed, the
+    // submitted GPU work may still reference every lease in the slots. Keep all
+    // AVBufferRefs until the renderer is torn down rather than reclaiming by an
+    // unrelated older fence value.
+    if (!fence_ || FAILED(submissionError_)) return;
     const auto completed = fence_->GetCompletedValue();
     for (auto& slot : uploads_) if (slot.fence <= completed) {
         av_buffer_unref(&slot.decoded);
@@ -371,8 +378,12 @@ HRESULT D3D12VideoRenderer::Execute(Slot& slot) noexcept {
     if (FAILED(close)) return close;
     ID3D12CommandList* lists[] = {commands_.Get()};
     queue_->ExecuteCommandLists(1, lists);
+    // Keep a conservative queue-tail value even when Signal fails. The GPU work
+    // has already been submitted and cannot be assumed complete merely because
+    // the per-slot fence attachment failed.
+    slot.fence = value_ + 1;
     submissionError_ = queue_->Signal(fence_.Get(), value_ + 1);
-    if (SUCCEEDED(submissionError_)) slot.fence = ++value_;
+    if (SUCCEEDED(submissionError_)) ++value_;
     return submissionError_;
 }
 
@@ -572,12 +583,14 @@ HRESULT D3D12VideoRenderer::ResetVideo() noexcept {
     directDecoded_.Reset();
     directFence_.Reset();
     av_buffer_unref(&directFrameRef_);
+    av_buffer_unref(&directPictureFrameRef_);
     directDecodeActive_ = false;
     directFallbackPending_ = false;
     elDirectActive_ = false;
     elDirectDecoded_.Reset();
     elDirectFence_.Reset();
     av_buffer_unref(&elDirectFrameRef_);
+    av_buffer_unref(&elDirectPictureFrameRef_);
     Release(readTarget_);
     Release(readback_);
     for (auto& slot : uploads_) Release(slot.buffer);
@@ -734,10 +747,27 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         // goes direct too (combined array+packed pipeline) or both sides fall back
         // to the owned copy; a mixed array-base / copied-EL pipeline is not built.
         const bool elImportable = elDecoded && CanImportAuxiliary(elDecoded);
-        direct = directDecodeAllowed && DirectDecodeEnabled() &&
-            !NeedsNvidiaBridgeSource() && !planes[0].data && !planes[1].data &&
-            (!elDecoded || elImportable);
-        // The bridge opens a shared NT handle on this texture and reads it from
+        const bool baseArray = source.DepthOrArraySize > 1;
+        bool elArray = false;
+        if (elImportable) {
+            const auto* candidate = reinterpret_cast<const AVD3D12VAFrame*>(elDecoded->data[0]);
+            elArray = candidate->texture->GetDesc().DepthOrArraySize > 1;
+        }
+        const bool baseDirectEligible = directDecodeAllowed && DirectDecodeEnabled() &&
+            !NeedsNvidiaBridgeSource() && !planes[0].data && !planes[1].data;
+        direct = FFFD3D12DirectImportPolicy::CanUseDirect(baseDirectEligible,
+            elDecoded != nullptr, elImportable, baseArray, elArray);
+        if (direct) {
+            static bool loggedDirectImport = false;
+            if (!loggedDirectImport) {
+                loggedDirectImport = true;
+                std::fprintf(stderr, "[d3d12] direct decoder-surface sampling active\n");
+            }
+    }
+    // A replaced non-direct picture must not retain decoder surfaces from the
+    // previous cached picture. Prepare new refs first, then swap the old pins so
+    // allocation failure leaves the current cached picture intact.
+    // The bridge opens a shared NT handle on this texture and reads it from
         // its own D3D11 device. Without a bridge request the copy target is only
         // sampled by this renderer: a default heap avoids the shared-heap
         // allocation flags and the ALLOW_RENDER_TARGET metadata entirely.
@@ -758,9 +788,20 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         slot.decoded = av_buffer_ref(decoded->buf[0]);
         if (!slot.decoded) return E_OUTOFMEMORY;
         if (direct) {
+            AVBufferRef* nextDirectFrame = av_buffer_ref(decoded->buf[0]);
+            AVBufferRef* nextPictureFrame = av_buffer_ref(decoded->buf[0]);
+            if (!nextDirectFrame || !nextPictureFrame) {
+                av_buffer_unref(&nextDirectFrame);
+                av_buffer_unref(&nextPictureFrame);
+                return E_OUTOFMEMORY;
+            }
+            // The draw-slot lease is consumed by the first draw. Keep a second,
+            // independent reference for cached redraws, which call RecordDraw
+            // without passing the original AVFrame back through Upload().
             av_buffer_unref(&directFrameRef_);
-            directFrameRef_ = av_buffer_ref(decoded->buf[0]);
-            if (!directFrameRef_) return E_OUTOFMEMORY;
+            av_buffer_unref(&directPictureFrameRef_);
+            directFrameRef_ = nextDirectFrame;
+            directPictureFrameRef_ = nextPictureFrame;
             directDecoded_ = surface->texture;
 #if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
             // The direct SRV binds this frame's decoder output texture
@@ -805,15 +846,17 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             directDecodeActive_ = true;
             directFallbackPending_ = false;
         } else {
-            directDecodeActive_ = false;
-            directFallbackPending_ = false;
             directDecoded_.Reset();
             directFence_.Reset();
             av_buffer_unref(&directFrameRef_);
+            av_buffer_unref(&directPictureFrameRef_);
             elDirectActive_ = false;
             elDirectDecoded_.Reset();
             elDirectFence_.Reset();
             av_buffer_unref(&elDirectFrameRef_);
+            av_buffer_unref(&elDirectPictureFrameRef_);
+            directDecodeActive_ = false;
+            directFallbackPending_ = false;
         }
     }
     // Auxiliary layer. Same import contract as the base picture (this device's
@@ -837,18 +880,30 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         elHeight = (static_cast<UINT>(elDecoded->height) + 1u) & ~1u;
         if (elWidth > source.Width || elHeight > source.Height) return E_INVALIDARG;
         // EL direct: borrow the EL decoder surface the same way the base direct path
-        // borrows its own. Qualified when the base went direct and an EL fence
-        // signals. A single-slice 2D surface qualifies exactly like an array slice:
+        // borrows its own. Qualified when the base went direct, an EL fence signals,
+        // and both SRVs have the same dimensionality (the combined shader permutation
+        // supports 2D+2D or array+array, never a mixed pair). A single-slice 2D surface qualifies:
         // the default D3D12VA pool hands out one 2D texture per frame with
         // subresource_index 0, the decoder writes that texture (OutputSubresource
         // is 0 for a 2D resource), and the packed 2D pipeline + TEXTURE2D plane
         // views consume it. Any other case keeps the owned copy so the pipeline
         // stays matched.
-        elDirect = direct && elSurface->sync_ctx.fence != nullptr;
+        const bool baseArray = directDecoded_ &&
+            directDecoded_->GetDesc().DepthOrArraySize > 1;
+        const bool elArray = source.DepthOrArraySize > 1;
+        elDirect = direct && elSurface->sync_ctx.fence != nullptr && baseArray == elArray;
         if (elDirect) {
+            AVBufferRef* nextElFrame = av_buffer_ref(elDecoded->buf[0]);
+            AVBufferRef* nextElPictureFrame = av_buffer_ref(elDecoded->buf[0]);
+            if (!nextElFrame || !nextElPictureFrame) {
+                av_buffer_unref(&nextElFrame);
+                av_buffer_unref(&nextElPictureFrame);
+                return E_OUTOFMEMORY;
+            }
             av_buffer_unref(&elDirectFrameRef_);
-            elDirectFrameRef_ = av_buffer_ref(elDecoded->buf[0]);
-            if (!elDirectFrameRef_) return E_OUTOFMEMORY;
+            av_buffer_unref(&elDirectPictureFrameRef_);
+            elDirectFrameRef_ = nextElFrame;
+            elDirectPictureFrameRef_ = nextElPictureFrame;
             elDirectDecoded_ = elSurface->texture;
             elDirectFence_ = elSurface->sync_ctx.fence;
             elDirectFenceValue_ = elSurface->sync_ctx.fence_value;
@@ -859,6 +914,11 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             elDirectArray_ = source.DepthOrArraySize > 1;
             elDirectActive_ = true;
         } else {
+            elDirectActive_ = false;
+            elDirectDecoded_.Reset();
+            elDirectFence_.Reset();
+            av_buffer_unref(&elDirectFrameRef_);
+            av_buffer_unref(&elDirectPictureFrameRef_);
             const bool bridgeSource = NeedsNvidiaBridgeSource();
             hr = EnsureTexture(elTexture_, TextureDesc(elWidth, elHeight, source.Format,
                     bridgeSource ? D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS :
@@ -869,15 +929,28 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             if (!slot.elDecoded) return E_OUTOFMEMORY;
         }
     }
-    if (!elDecoded) elDirectActive_ = false;
-    // A base-direct frame whose EL could not go direct must not bind an array-base
-    // SRV to the packed 2D pipeline: fall the base back to the owned copy as well.
+    if (!elDecoded) {
+        elDirectActive_ = false;
+        elDirectDecoded_.Reset();
+        elDirectFence_.Reset();
+        av_buffer_unref(&elDirectFrameRef_);
+        av_buffer_unref(&elDirectPictureFrameRef_);
+    }
+    // Defensive fallback: keep the local copy decision in sync with the state.
+    // Normal mixed-dimensionality frames were rejected before installing leases.
     if (decoded && directDecodeActive_ && elDecoded && !elDirect) {
+        direct = false;
         directDecodeActive_ = false;
         directFallbackPending_ = false;
         directDecoded_.Reset();
         directFence_.Reset();
         av_buffer_unref(&directFrameRef_);
+        av_buffer_unref(&directPictureFrameRef_);
+        elDirectActive_ = false;
+        elDirectDecoded_.Reset();
+        elDirectFence_.Reset();
+        av_buffer_unref(&elDirectFrameRef_);
+        av_buffer_unref(&elDirectPictureFrameRef_);
     }
     // Pure direct-import frame: no CPU planes and no owned-copy work means the
     // command list below would be submitted empty (the decoder fence waits are
@@ -1070,6 +1143,22 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         if (FAILED(hr)) return hr;
     }
     if (replacePicture) {
+        if (decoded == nullptr) {
+            // CPU/software replacement is committed only after Execute()
+            // succeeded. If upload recording failed, the previous direct cache
+            // and its pins remain available for the caller to retry.
+            directDecodeActive_ = false;
+            directFallbackPending_ = false;
+            directDecoded_.Reset();
+            directFence_.Reset();
+            av_buffer_unref(&directFrameRef_);
+            av_buffer_unref(&directPictureFrameRef_);
+            elDirectActive_ = false;
+            elDirectDecoded_.Reset();
+            elDirectFence_.Reset();
+            av_buffer_unref(&elDirectFrameRef_);
+            av_buffer_unref(&elDirectPictureFrameRef_);
+        }
         decodedActive_ = decoded != nullptr;
         elPacked_ = elSurface != nullptr;
         ++pictureGeneration_;
@@ -1454,7 +1543,7 @@ HRESULT D3D12VideoRenderer::PrepareScale(const Picture& picture,
         auto& chain = scales_[plane];
         const auto format = formats[kind];
         if (chain.width == sw && chain.height == sh && chain.destWidth == dw && chain.destHeight == dh &&
-            chain.format == format) continue;
+            chain.format == format && chain.textureArray == inputs[plane].textureArray) continue;
         if (chain.count != 0) {
             const auto hr = Drain();
             if (FAILED(hr)) return hr;
@@ -1462,6 +1551,19 @@ HRESULT D3D12VideoRenderer::PrepareScale(const Picture& picture,
         }
         chain = {};
         changed = true;
+        // Array decoder surfaces are consumed by the Texture2DArray picture
+        // permutation. The separable scaler only has Texture2D SRVs, while the
+        // picture shader already performs the requested spatial filtering.
+        // Keep the borrowed array intact and bypass the intermediate chain.
+        if (inputs[plane].textureArray) {
+            chain.width = sw;
+            chain.height = sh;
+            chain.destWidth = dw;
+            chain.destHeight = dh;
+            chain.format = format;
+            chain.textureArray = true;
+            continue;
+        }
         // 单 pass 路径：不建中间缩放链，直接把原始平面交给 picture shader，
         // 由目标 viewport 的归一化采样一次完成缩放 + YUV→RGB。Balanced
         // 画质档自动走这里，HighQuality 仍走逐级减半链；环境变量可强制开关。
@@ -1519,6 +1621,7 @@ HRESULT D3D12VideoRenderer::PrepareScale(const Picture& picture,
                 skip.format = formats[picture.video.inputLayout == 0 || picture.video.inputLayout == 3 ?
                     (inputs[i].format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 3u : 2u) :
                     (picture.video.inputLayout == 2 && i == 1 ? 1u : 0u)];
+                skip.textureArray = inputs[i].textureArray;
             }
             ++stats_.scaleBudgetSkips;
             return S_OK;
@@ -1943,7 +2046,7 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
     std::array<View, VideoPlaneCount> source{};
     bool decodedNeedsTransition = false;
     constexpr DXGI_FORMAT nullFormats[ResourceCount] = {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM,
-        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT};
     bool scale = false;
     bool directSource = false;
@@ -1995,16 +2098,6 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
                             FFF_ZCDirect(reinterpret_cast<std::uint64_t>(directDecoded_.Get()), directBytes);
                         }
 #endif
-                        if (directFrameRef_) {
-                            av_buffer_unref(&draws_[index].decoded);
-                            draws_[index].decoded = std::exchange(directFrameRef_, nullptr);
-                        }
-                        // The EL frame shares the same draw-slot lease: it stays alive
-                        // until this slot's fence signals, mirroring the base ref above.
-                        if (elDirectSource && elDirectFrameRef_) {
-                            av_buffer_unref(&draws_[index].elDecoded);
-                            draws_[index].elDecoded = std::exchange(elDirectFrameRef_, nullptr);
-                        }
                     } else {
                         if (directDecodeActive_) directFallbackPending_ = true;
                         const auto eightBit = decodedTexture_.desc.Format == DXGI_FORMAT_NV12;
@@ -2021,10 +2114,6 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
                             FFF_ZCCopyFrame(reason, copyBytes);
                         }
 #endif
-                        if (directFrameRef_) {
-                            av_buffer_unref(&draws_[index].decoded);
-                            draws_[index].decoded = std::exchange(directFrameRef_, nullptr);
-                        }
                     }
 #if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
                     // Bridge/native-VP inactive: the three-plane shader performs the
@@ -2075,8 +2164,40 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
         hr = EnsureBuffer(slot.buffer, (backdrop ? 4 : 3) * ConstantStride, D3D12_HEAP_TYPE_UPLOAD);
         if (FAILED(hr)) return hr;
     }
+    // Prepare a lease for this draw without touching the old slot yet. For a
+    // cached redraw the pending lease was consumed by the first draw, so take
+    // a new reference from the persistent picture pin. This keeps a decoder
+    // surface alive even if Upload() replaces the cache while this draw is in
+    // flight.
+    AVBufferRef* directLease = nullptr;
+    AVBufferRef* elDirectLease = nullptr;
+    if (directSource || directFallbackPending_) {
+        directLease = directFrameRef_ != nullptr
+            ? std::exchange(directFrameRef_, nullptr)
+            : av_buffer_ref(directPictureFrameRef_);
+        if (!directLease) return E_OUTOFMEMORY;
+    }
+    if (elDirectSource) {
+        elDirectLease = elDirectFrameRef_ != nullptr
+            ? std::exchange(elDirectFrameRef_, nullptr)
+            : av_buffer_ref(elDirectPictureFrameRef_);
+        if (!elDirectLease) {
+            av_buffer_unref(&directLease);
+            return E_OUTOFMEMORY;
+        }
+    }
     hr = Begin(slot);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        av_buffer_unref(&directLease);
+        av_buffer_unref(&elDirectLease);
+        return hr;
+    }
+    // Begin() waited for and reclaimed this draw slot. Only now may the pending
+    // decoder leases replace its old references; replacing them before the wait
+    // could return a surface to the decoder while the previous draw still reads it.
+    // The separate picture leases remain installed for subsequent cache redraws.
+    slot.decoded = directLease;
+    slot.elDecoded = elDirectLease;
     // Entry transitions all touch independent resources, so a single
     // ResourceBarrier call carries them (each call has driver-side validation
     // cost; the default direct frame previously issued these one by one).
@@ -2134,11 +2255,11 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
         const auto constants = slot.buffer.resource->GetGPUVirtualAddress();
         auto videoSettings = picture->video;
         if (directSource) videoSettings.padding2 = static_cast<float>(directSlice_);
-        // Only the array+array direct-packed permutation reads Reserved as the EL
-        // slice; the packed 2D variant samples the single-slice surface directly
-        // and keeps the caller's value.
+        // Only the array+array direct-packed permutation reads ViewPadding.x as
+        // the EL slice. CPU and HLSL register layouts are pinned in
+        // VideoShaderSettings.h; Reserved remains the backdrop-mode flag.
         if (elDirectSource && elDirectArray_)
-            videoSettings.reserved = static_cast<UINT>(elDirectSlice_);
+            videoSettings.viewPaddingX = static_cast<float>(elDirectSlice_);
         std::memcpy(slot.buffer.mapped, &videoSettings, sizeof(videoSettings));
         std::memcpy(slot.buffer.mapped + ConstantStride, &picture->dynamic, sizeof(picture->dynamic));
         std::memcpy(slot.buffer.mapped + 2 * ConstantStride, &picture->auxiliary, sizeof(picture->auxiliary));
@@ -2193,7 +2314,7 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
         // interleaved chroma in mind; it is selected only for the frames whose layer
         // actually arrived as a hardware surface.
         const bool packedEl = picture->auxiliary.enabled && elPacked_ && elPackedPipelines_[formatIndex];
-        const bool directPacked = elDirectSource && elDirectArray_ &&
+        const bool directPacked = elDirectSource && directArraySource && elDirectArray_ &&
             directPackedPipelines_[formatIndex];
         commands_->SetPipelineState(directPacked
             ? directPackedPipelines_[formatIndex].Get()

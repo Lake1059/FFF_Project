@@ -94,6 +94,9 @@ Friend Structure 原生呈现节律状态
     '   内核看到调用方声明的 size 比自己的小就返回 InvalidArgument（不写越界，但那一次读取整个失效），
     '   所以内核加尾字段时宿主必须同步重编，两边一起出。
     Public 从未上屏翻帧数 As UInt64
+    ' 内核 FFF3FPPresentPacingStatus::vrrState：FFF3FPVrrState 分类（0..4），只读诊断。
+    ' 2026-12-11 PR #82 追加的尾字段；须与 C 侧顺序、宽度逐字一致。
+    Public vrrState As UInteger
 End Structure
 
 <StructLayout(LayoutKind.Sequential)>
@@ -1483,9 +1486,9 @@ Friend Module 播放器原生接口
     '   含它的旧内核在载入期抛 EntryPointNotFoundException —— 把"这台内核没这能力"
     '   升级成"整个播放器起不来"。动态解析让其退化为能力不可用。
     '
-    ' 已知限制：DXGI 没有可靠的"所接面板是否真为可变刷新率"查询，这里不做显示端 VRR
-    ' 能力探测，也不在面板不支持时自动回退 Present(1,0)；固定刷新率面板上误开可见撕裂，
-    ' 是否开启须由宿主/用户确认显示器处于 VRR 模式后决定。
+    ' 内核会优先采用 NVAPI 已确认的驱动 VRR（G-SYNC/G-SYNC Compatible），其次才使用
+    ' Windows 明确打开且面板能力已确认的通用 VRR；两者都没有证据时自动回退 Present(1,0)。
+    ' 因而宿主可以安全地请求自动策略，不需要把固定刷新率面板暴露给可见撕裂。
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 设置VRR配置原型(播放器 As 播放器原生句柄,
         启用VRR As UInteger) As 原生播放器结果
@@ -1500,10 +1503,10 @@ Friend Module 播放器原生接口
         End Get
     End Property
 
-    ''' <summary>请求显式 VRR 低时延路径（True = 宿主/用户已确认显示器处于 VRR 模式）。
+    ''' <summary>请求自动 VRR 低时延路径（True = 优先 G-SYNC，随后 Windows VRR）。
     ''' 旧内核导出缺失、句柄无效或调用失败一律返回 False，不抛异常——与 设置呈现配置 同分工。
-    ''' <para>限制：不探测面板是否真为 VRR，也不做"面板不支持则回退 Present(1,0)"；
-    ''' 固定刷新率面板误开会撕裂（DXGI 无可靠显示侧查询）。</para></summary>
+    ''' <para>内核会在没有驱动/系统能力证据时回退到 Present(1,0)，不会在固定刷新率面板
+    ''' 上盲目发送 ALLOW_TEARING。</para></summary>
     Friend Function 设置VRR配置(播放器 As 播放器原生句柄, 启用VRR As Boolean) As Boolean
         Dim 函数 = 设置VRR配置函数
         If 函数 Is Nothing Then Return False
@@ -1585,7 +1588,7 @@ Friend Module 播放器原生接口
     ' ---- 运行期前后预取计划（FFF.Player.Prefetch.h，可选导出） ----
     ' 内核新增面：旧内核没有这两个入口时 支持前后预取 = False，整条通路静默降级，
     ' 不影响任何播放。两个结构都是纯 POD，size/version 由调用方填好；快照布局与
-    ' PlayerApiVersion(20)/SnapshotVersion(23) 都不动。
+    ' PlayerApiVersion(20)/SnapshotVersion(24) 都不动。
     ' reserved 用独立字段而不是 ByValArray，避开数组封送坑（与 原生图片信息 同款）。
 
     <StructLayout(LayoutKind.Sequential)>
@@ -1745,7 +1748,7 @@ Friend Module 播放器原生接口
     ' 整条通路静默降级，不影响任何播放。调用前由本文件自动填 大小/版本，与
     ' FFF3FP_GetImageInfo 同规矩（内核按 size/version 校验，字段少一个或类型不对会被判
     ' InvalidArgument）。字段顺序×类型与 C 头逐字节一致：22 × 4B = 88B，纯 POD。
-    ' 属追加导出：不 bump PlayerApiVersion(20) / SnapshotVersion(23)，也不新增句柄生命周期语义。
+    ' 属追加导出：不 bump PlayerApiVersion(20) / SnapshotVersion(24)，也不新增句柄生命周期语义。
     ' 保留1..保留4 用独立字段而不是 ByValArray（避开数组封送坑，与 前后预取计划 同款）。
     ' 计数/ID/class 取不到的用 0xFFFFFFFF 哨兵（内核 FFF3FP_CPUPLACEMENT_UNKNOWN），
     ' 消费方须按哨兵判「未知」而不是当成真值 0。
@@ -1885,7 +1888,7 @@ Friend Module 播放器原生接口
     ' 0=自动（按端点形态判定：3=耳机、5=头戴式） 1=强制双耳 2=强制立体声。
     ' 策略存在会话上，渲染器每次因设备切换重建都会重放它。
     '
-    ' 这些导出一律动态解析：旧内核（版本 23 但晚于 SnapshotVersion 的首批提交）
+    ' 这些导出一律动态解析：旧内核（SnapshotVersion 23）可能尚未包含这些导出
     ' 可能根本没有符号。静态 DllImport 会在调用点抛 EntryPointNotFoundException，
     ' 而 安装音频直通插槽核心 的调用点没有本地捕获——异常会连带跳过同一 Try 块里
     ' 的模块注入泵启动。动态解析把「不支持」变成正常分支，并给出能力位。

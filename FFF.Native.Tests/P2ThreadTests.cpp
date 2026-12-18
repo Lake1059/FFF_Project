@@ -26,7 +26,7 @@ static bool WaitForState(FFF3FPHandle player, FFF3FPState wanted, int timeoutMs,
     while (Clock::now() < deadline) {
         FFF3FPSnapshot snapshot{};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = FFF3FP_SNAPSHOT_VERSION;
         if (FFF3FP_GetSnapshot(player, &snapshot) != FFFResult::Success) return false;
         if (out != nullptr) *out = snapshot;
         if (snapshot.state == wanted) return true;
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
     for (int attempt = 0; attempt < 200; ++attempt) {
         FFF3FPSnapshot current{};
         current.size = sizeof(current);
-        current.version = 23;
+        current.version = FFF3FP_SNAPSHOT_VERSION;
         if (FFF3FP_GetSnapshot(player, &current) != FFFResult::Success) return 1;
         if (current.state == FFF3FPState::Failed) return 1;
         if (current.position100ns >= 19ll * 10'000'000ll &&

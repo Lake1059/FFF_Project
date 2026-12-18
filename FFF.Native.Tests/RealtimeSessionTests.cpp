@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
     for (int attempt = 0; attempt < 160; ++attempt) {
         snapshot = {};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = FFF3FP_SNAPSHOT_VERSION;
         FFF3FP_GetSnapshot(player, &snapshot);
         if (snapshot.state == FFF3FPState::Ready || snapshot.state == FFF3FPState::Playing ||
             snapshot.state == FFF3FPState::Failed || snapshot.state == FFF3FPState::Ended) break;
@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         snapshot = {};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = FFF3FP_SNAPSHOT_VERSION;
         FFF3FP_GetSnapshot(player, &snapshot);
         if (snapshot.presentedVideoFrames > 0) break;
     }

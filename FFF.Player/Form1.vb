@@ -408,7 +408,7 @@ Public Class Form1
         界面呈现器.启动()
         更新弹幕按钮状态()
         ' 【2026-11-06 图片/视频启动分流】图片启动时四个图层呈现器（字幕/弹幕/歌词/信息）
-        ' 的构造延后到图片上屏之后（Shown 的消息队列里排在开图之后）。依据 43a7f90：
+        ' 的构造延后到 Shown 的消息队列、排在开图请求之后。依据 43a7f90：
         ' 它们实测吃掉 24_streamsel_done→25_layers_done 段 177.5 ms，且各自 ctor 内
         ' Start 60 Hz 计时器（三条泵 = 6 条线程）；外部引用点全部带 ?./IsNot Nothing 守卫，
         ' 晚建不会 NPE。视频/音乐/无文件启动保持上游顺序：Load 内同步构造（30b2a7e）。
@@ -674,8 +674,9 @@ Public Class Form1
                         If Not String.IsNullOrEmpty(请求文件) Then 打开外部文件(请求文件)
                     End Sub)
         ' 【2026-11-06 图片/视频启动分流】图片启动（画面优先）：chrome 与图层群延后到
-        ' 图片上屏之后——消息队列按序执行，上面的委托先完成首绘 + 开图（图片上屏），
-        ' 才轮到这两条。这正是延后的目的：BeginInvoke 只是排队，若同步调用就会抢在
+        ' 开图请求已提交之后——消息队列按序执行，上面的委托先完成首绘 + 提交开图，
+        ' 才轮到这两条。图片解码/首帧呈现是异步的，并不保证发生在 Attach 之前。这正是
+        ' 延后的目的：BeginInvoke 只是排队，若同步调用就会抢在开图请求前
         ' 图片前面（43a7f90 的关键细节）。a8934a2 同 exe A/B（n=16）：T2 −352.5 ms
         ' （p=0，32/32 无废轮）——Attach/图层与开图在消息队列里重叠，不挡首帧。
         ' 关闭竞争守卫（LIFECYCLE）：队列消化前窗体可能已进入关闭流程，此时不 Attach；
@@ -687,6 +688,11 @@ Public Class Form1
                                 ThisIsYourWindow1.Attach(Me)
                                 ' 图片打开事件可能发生在 Attach 之前；chrome 接管后重放一次内容尺寸。
                                 窗口布局控制器?.界面已就绪()
+                                ' Attach resets WindowState; startup maximize must be applied after it.
+                                If 设置.实例对象.启动窗口最大化 AndAlso
+                                    WindowState <> FormWindowState.Maximized Then
+                                    WindowState = FormWindowState.Maximized
+                                End If
                             End If
                         End Sub)
             BeginInvoke(Sub() 创建图层呈现器())
@@ -1189,20 +1195,28 @@ Public Class Form1
                 "已从 " & 格式化播放进度(e.恢复进度.Value) & " 继续播放", &HFF69DF8BUI, "播放进度")
         End If
         Dim 内容尺寸 = 解析内容尺寸(e.快照, e.媒体信息)
+        Dim 最大化优先 = 设置.实例对象.启动窗口最大化
         If 播放控制器.当前媒体是视频 Then
             If e.打开尺寸策略.HasValue Then
                 当前视频打开尺寸策略 = e.打开尺寸策略
                 Dim 策略 = 解析视频打开尺寸策略(当前视频打开尺寸策略)
-                窗口布局控制器?.设置内容尺寸模式(策略 = 视频打开尺寸策略.内容原始尺寸, 立即应用:=False)
+                If 最大化优先 Then
+                    ' Content-size layout queues a Normal-state resize. Startup-maximized
+                    ' takes precedence, including the delayed image/chrome Attach path.
+                    窗口布局控制器?.设置内容尺寸模式(False, 立即应用:=False)
+                Else
+                    窗口布局控制器?.设置内容尺寸模式(策略 = 视频打开尺寸策略.内容原始尺寸, 立即应用:=False)
+                End If
+                ' 模式关闭时只更新缓存，不排队缩窗；用户稍后切换内容尺寸时仍需当前媒体大小。
                 窗口布局控制器?.应用内容原始尺寸(内容尺寸, 播放控制器.当前视图旋转)
-                ' "最大化窗口"模式：启动时已最大化，媒体打开的尺寸策略不再把窗口缩回。
-                If Not 设置.实例对象.启动窗口最大化 Then
+                If Not 最大化优先 Then
                     窗口布局控制器?.应用视频打开尺寸(策略, 设置.实例对象.取得初始画面尺寸())
                 End If
             End If
         Else
             当前视频打开尺寸策略 = Nothing
-            窗口布局控制器?.设置内容尺寸模式(设置.实例对象.内容原始尺寸模式, 立即应用:=False)
+            窗口布局控制器?.设置内容尺寸模式(
+                Not 最大化优先 AndAlso 设置.实例对象.内容原始尺寸模式, 立即应用:=False)
             窗口布局控制器?.应用内容原始尺寸(内容尺寸, 播放控制器.当前视图旋转)
         End If
         ' 纯音频/无视频没有内容尺寸；内容模式启动时跳过了初始画面尺寸，这里补回默认画面尺寸，

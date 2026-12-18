@@ -155,7 +155,7 @@ OpenResult OpenOnce(FFF3FPHandle player, const std::string& path) {
             PumpMessages(10);
             FFF3FPSnapshot tick{};
             tick.size = sizeof(tick);
-            tick.version = 23;
+            tick.version = FFF3FP_SNAPSHOT_VERSION;
             if (FFF3FP_GetSnapshot(player, &tick) == FFFResult::Success) {
                 if (tick.presentedVideoFrames >= g_expectPresented) {
                     if (last == tick.presentedVideoFrames) break;
@@ -173,7 +173,7 @@ OpenResult OpenOnce(FFF3FPHandle player, const std::string& path) {
     if (g_playVideo) {
         FFF3FPSnapshot pre{};
         pre.size = sizeof(pre);
-        pre.version = 23;
+        pre.version = FFF3FP_SNAPSHOT_VERSION;
         auto needsPlay = false;
         if (FFF3FP_GetSnapshot(player, &pre) == FFFResult::Success)
             needsPlay = pre.presentedVideoFrames == 0;
@@ -183,7 +183,7 @@ OpenResult OpenOnce(FFF3FPHandle player, const std::string& path) {
                 PumpMessages(20);
                 FFF3FPSnapshot tick{};
                 tick.size = sizeof(tick);
-                tick.version = 23;
+                tick.version = FFF3FP_SNAPSHOT_VERSION;
                 if (FFF3FP_GetSnapshot(player, &tick) == FFFResult::Success &&
                     tick.presentedVideoFrames > 0) break;
             }
@@ -193,7 +193,7 @@ OpenResult OpenOnce(FFF3FPHandle player, const std::string& path) {
     }
     FFF3FPSnapshot snapshot{};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 23;
+    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
     if (FFF3FP_GetSnapshot(player, &snapshot) == FFFResult::Success) {
         outcome.mode = snapshot.decodeMode;
         outcome.presented = snapshot.presentedVideoFrames;

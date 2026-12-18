@@ -46,12 +46,12 @@ int main(int argc, char** argv) {
     }
     FFF3FPSnapshot snapshot{};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 23;
+    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
     FFFResult snapResult = FFFResult::InvalidArgument;
     for (int attempt = 0; attempt < 120; ++attempt) {
         snapshot = {};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = FFF3FP_SNAPSHOT_VERSION;
         snapResult = FFF3FP_GetSnapshot(player, &snapshot);
         if (snapResult == FFFResult::Success &&
             (snapshot.state == FFF3FPState::Ready || snapshot.state == FFF3FPState::Playing ||
@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
     snapshot = {};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 23;
+    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
     FFF3FP_GetSnapshot(player, &snapshot);
     std::printf("playing state=%u position=%lld us frames=%llu\n",
         static_cast<unsigned>(snapshot.state), static_cast<long long>(snapshot.position100ns / 10),
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(3000));
     snapshot = {};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 23;
+    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
     FFF3FP_GetSnapshot(player, &snapshot);
     std::printf("seek state=%u position=%lld us\n", static_cast<unsigned>(snapshot.state),
         static_cast<long long>(snapshot.position100ns / 10));

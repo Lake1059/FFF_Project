@@ -134,6 +134,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="3FP\Api\FFF.Player.Api.h" />
+    <ClInclude Include="3FP\Render\VrrPolicy.h" />
+    <ClInclude Include="3FP\Render\D3D12\D3D12DirectImportPolicy.h" />
     <ClInclude Include="3FP\Api\FFF.Player.AudioRenderPlug.h" />
     <ClInclude Include="3FP\Api\FFF.Player.CpuPlacement.h" />
     <ClInclude Include="3FP\Api\FFF.Player.DecodeAdapter.h" />
@@ -250,6 +252,10 @@
     <ClCompile Include="3FP\Audio\IamfAudioDecoder.cpp" />
     <ClCompile Include="3FP\Audio\FdkAacStub.cpp" />
     <ClCompile Include="3FP\Core\PlayerSession.cpp" />
+    <ClCompile Include="3FP\Core\cost_ledger.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PrecompiledHeaderFile />
+    </ClCompile>
     <ClCompile Include="3FP\Core\RawStillSource.cpp" />
     <ClCompile Include="3FP\Core\Fmp4FragmentScanner.cpp" />
     <ClCompile Include="3FP\Core\DecodeDeviceSelection.cpp" />

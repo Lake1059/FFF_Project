@@ -10,8 +10,8 @@
 //     bag of pointers + refcounts, so it can never cross a pipe);
 //   * everything cached is derived data and may be dropped wholesale.
 //
-// The public ABI lives in 3FP/Api/FFF.Player.Prefetch.h. PlayerApiVersion (20),
-// SnapshotVersion (23) and the 608-byte snapshot are untouched.
+// The public ABI lives in 3FP/Api/FFF.Player.Prefetch.h. PlayerApiVersion (20)
+// and the snapshot version/layout are untouched.
 
 #include "3FP/Api/FFF.Player.Prefetch.h"
 #include "3FP/Prefetch/PrefetchProtocol.h"

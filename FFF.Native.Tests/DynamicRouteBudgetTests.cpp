@@ -11,7 +11,7 @@ static bool WaitState(FFF3FPHandle player, FFF3FPState wanted, int timeoutMs) {
     for (int i = 0; i < timeoutMs / 10; ++i) {
         FFF3FPSnapshot snapshot{};
         snapshot.size = sizeof(snapshot);
-        snapshot.version = 23;
+        snapshot.version = FFF3FP_SNAPSHOT_VERSION;
         if (FFF3FP_GetSnapshot(player, &snapshot) != FFFResult::Success) return false;
         if (snapshot.state == wanted) return true;
         if (snapshot.state == FFF3FPState::Failed) return false;

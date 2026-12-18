@@ -7,6 +7,9 @@
 #include <string>
 #include <windows.h>
 
+static_assert(sizeof(FFF3FPPresentPacingStatus) == 88);
+static_assert(offsetof(FFF3FPPresentPacingStatus, vrrState) == 80);
+
 namespace {
 
 std::string ExeDirectoryUtf8() {
@@ -98,6 +101,41 @@ int main() {
             static_cast<int>(read), info.size, info.version, info.hardware, info.adapterIndex);
         if (read != FFFResult::Success || info.hardware != 0 || info.adapterIndex != -1) {
             std::printf("FAIL CPU decode adapter must report hardware=0 index=-1\n");
+            ++failures;
+        }
+        FFF3FPPresentPacingStatus pacing{};
+        pacing.size = sizeof(pacing);
+        pacing.version = 20;
+        const auto pacingResult = FFF3FP_GetPresentPacingStatus(player, &pacing);
+        std::printf("pacing=%d size=%u version=%u vrrState=%u\n",
+            static_cast<int>(pacingResult), pacing.size, pacing.version, pacing.vrrState);
+        if (pacingResult != FFFResult::Success ||
+            pacing.vrrState > FFF3FP_VRR_STATE_UNKNOWN) {
+            std::printf("FAIL present pacing status must accept the current ABI and report a valid VRR state\n");
+            ++failures;
+        }
+        FFF3FPVideoRenderDiagnostics renderDiagnostics{};
+        renderDiagnostics.size = sizeof(renderDiagnostics);
+        renderDiagnostics.version = FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION;
+        const auto renderDiagnosticsResult =
+            FFF3FP_GetVideoRenderDiagnostics(player, &renderDiagnostics);
+        if (renderDiagnosticsResult != FFFResult::Success ||
+            renderDiagnostics.version != FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION) {
+            std::printf("FAIL video render diagnostics must accept and report its current ABI version\n");
+            ++failures;
+        }
+        auto badRenderDiagnostics = renderDiagnostics;
+        badRenderDiagnostics.version = FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION - 1;
+        if (FFF3FP_GetVideoRenderDiagnostics(player, &badRenderDiagnostics) !=
+            FFFResult::InvalidArgument) {
+            std::printf("FAIL stale video render diagnostics version must be rejected\n");
+            ++failures;
+        }
+        FFF3FPPresentPacingStatus shortPacing{};
+        shortPacing.size = static_cast<std::uint32_t>(offsetof(FFF3FPPresentPacingStatus, vrrState));
+        shortPacing.version = 20;
+        if (FFF3FP_GetPresentPacingStatus(player, &shortPacing) != FFFResult::InvalidArgument) {
+            std::printf("FAIL truncated present pacing status must be rejected\n");
             ++failures;
         }
         FFF3FPDecodeAdapterInfo badVersion{};

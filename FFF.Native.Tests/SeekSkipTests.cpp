@@ -79,7 +79,7 @@ void __cdecl OnPlayerEvent(void*, FFF3FPEvent type, const char* detail) {
 bool Snapshot(FFF3FPHandle player, FFF3FPSnapshot& snapshot) {
     snapshot = {};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = 23;
+    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
     return FFF3FP_GetSnapshot(player, &snapshot) == FFFResult::Success;
 }
 

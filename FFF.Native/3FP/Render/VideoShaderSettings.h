@@ -2,6 +2,7 @@
 
 #include "3FP/Hdr/HdrToneCurve.h"
 
+#include <cstddef>
 #include <cstdint>
 
 // CPU mirrors of the shared playback HLSL constant buffers.
@@ -24,8 +25,19 @@ struct VideoShaderSettings {
     // padding slot, so the constant-buffer layout the HLSL cbuffer expects
     // is unchanged in size.
     float viewAspect = 1, viewRotation = 0, padding4 = 0, padding5 = 0;
+    // HLSL float3 ViewPadding cannot fit in the two remaining floats of the
+    // preceding register, so it starts at byte 128. Keep the CPU mirror explicit
+    // rather than treating the unused b0 row as four interchangeable floats.
+    float viewPaddingX = 0, viewPaddingY = 0, viewPaddingZ = 0, padding6 = 0;
 };
-static_assert(sizeof(VideoShaderSettings) == 128);
+static_assert(offsetof(VideoShaderSettings, viewAspect) == 112);
+static_assert(offsetof(VideoShaderSettings, padding4) == 120);
+static_assert(offsetof(VideoShaderSettings, viewPaddingX) == 128,
+    "ViewPadding starts at the next HLSL cbuffer register");
+static_assert(offsetof(VideoShaderSettings, viewPaddingY) == 132);
+static_assert(offsetof(VideoShaderSettings, viewPaddingZ) == 136);
+static_assert(sizeof(VideoShaderSettings) == 144,
+    "VideoShaderSettings must match the 144-byte HLSL Settings cbuffer");
 
 // Curve table width. Tied to the reconstruction's own LUT size: the shader
 // samples the table with normalised coordinates, so a mismatch would rescale

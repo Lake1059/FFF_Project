@@ -1,12 +1,25 @@
 #include "3FP/IO/HttpMediaSource.h"
 
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 using namespace FFFPlayer::Io;
 
-int main() {
+int main(int argc, char** argv) {
+    const char* fixturePath = argc == 2 ? argv[1] : "..\\assets\\test.mp4";
+    std::ifstream fixture(fixturePath, std::ios::binary);
+    const std::vector<std::uint8_t> fixtureBytes((std::istreambuf_iterator<char>(fixture)),
+        std::istreambuf_iterator<char>());
+    if (fixtureBytes.size() < 1000 + 4096) {
+        std::fprintf(stderr, "missing or too-small local fixture: %s\n", fixturePath);
+        return 2;
+    }
+    const auto fixtureSize = static_cast<std::int64_t>(fixtureBytes.size());
     const std::string url = "http://127.0.0.1:18865/test.mp4";
     IoOptions options;
     options.openDeadlineMs = 15000;
@@ -19,8 +32,9 @@ int main() {
         std::fprintf(stderr, "HTTP source create failed: %s\n", error.c_str());
         return 1;
     }
-    if (source->Size() != 16121) {
-        std::fprintf(stderr, "size=%lld\n", static_cast<long long>(source->Size()));
+    if (source->Size() != fixtureSize) {
+        std::fprintf(stderr, "size=%lld expected=%lld\n",
+            static_cast<long long>(source->Size()), static_cast<long long>(fixtureSize));
         return 1;
     }
     if (!HasFeature(source->Capabilities().features, SourceFeature::RangeRequests) ||
@@ -28,7 +42,8 @@ int main() {
     std::uint8_t buffer[4096]{};
     std::uint32_t read = 0;
     const auto first = source->Read(buffer, sizeof(buffer), read, options);
-    if (first.status != Status::Ok || read != 4096) {
+    if (first.status != Status::Ok || read != 4096 ||
+        std::memcmp(buffer, fixtureBytes.data(), sizeof(buffer)) != 0) {
         std::fprintf(stderr, "first read status=%u error=%u read=%u\n",
             static_cast<unsigned>(first.status), static_cast<unsigned>(first.error), read);
         return 1;
@@ -40,17 +55,18 @@ int main() {
         return 1;
     }
     const auto second = source->Read(buffer, sizeof(buffer), read, options);
-    if (second.status != Status::Ok || read != 4096) {
+    if (second.status != Status::Ok || read != 4096 ||
+        std::memcmp(buffer, fixtureBytes.data() + 1000, sizeof(buffer)) != 0) {
         std::fprintf(stderr, "second read status=%u error=%u read=%u\n",
             static_cast<unsigned>(second.status), static_cast<unsigned>(second.error), read);
         return 1;
     }
-    if (source->Seek(16121, options).status != Status::Ok) {
+    if (source->Seek(fixtureSize, options).status != Status::Ok) {
         std::fprintf(stderr, "end seek failed\n");
         return 1;
     }
     const auto eof = source->Read(buffer, sizeof(buffer), read, options);
-    if (eof.status != Status::Eof) {
+    if (eof.status != Status::Eof || read != 0) {
         std::fprintf(stderr, "eof status=%u error=%u read=%u\n",
             static_cast<unsigned>(eof.status), static_cast<unsigned>(eof.error), read);
         return 1;

@@ -195,6 +195,7 @@ private:
         UINT count = 0;
         UINT width = 0, height = 0, destWidth = 0, destHeight = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool textureArray = false;
     };
     static constexpr UINT ReadSlot = MaxBufferCount;
     static constexpr UINT DrawSlots = MaxBufferCount + 1;
@@ -289,12 +290,15 @@ private:
     // Direct D3D12VA sampling is the default: the decoder's texture array is
     // borrowed for the draw instead of copied into decodedTexture_. Set
     // FFF3FP_D3D12_DIRECT_DECODE=0 to opt out to the internal copy fallback.
-    // directFrameRef_ keeps the AVFrame alive until the draw slot signals; the
-    // copy fallback uses decodedTexture_ when scaling or a feature needs a 2D
-    // source.
+    // directFrameRef_ is the pending draw lease. It is moved to a draw slot only
+    // after that slot's fence has completed; directPictureFrameRef_ is the
+    // independent cache lease used by redraws that do not receive an AVFrame.
+    // The copy fallback uses decodedTexture_ when scaling or a feature needs a
+    // 2D source.
     ComPtr<ID3D12Resource> directDecoded_;
     ComPtr<ID3D12Fence> directFence_;
     AVBufferRef* directFrameRef_ = nullptr;
+    AVBufferRef* directPictureFrameRef_ = nullptr;
     UINT64 directFenceValue_ = 0;
     UINT directSlice_ = 0, directWidth_ = 0, directHeight_ = 0;
     DXGI_FORMAT directFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -308,12 +312,14 @@ private:
     Texture elTexture_;
     bool elPacked_ = false;
     // EL straight off its own decoder surface, mirroring the base direct members
-    // above. `elDirectFrameRef_` keeps the EL AVFrame alive until the draw slot
-    // signals; `elDirectFence_`/`elDirectFenceValue_` gate the draw on the EL
-    // decoder fence. The EL slice rides the spare b0 Reserved uint.
+    // above. `elDirectFrameRef_` is the pending draw lease and
+    // `elDirectPictureFrameRef_` pins the cached EL picture for redraws;
+    // `elDirectFence_`/`elDirectFenceValue_` gate the draw on the EL decoder
+    // fence. The EL slice rides b0 ViewPadding.x.
     ComPtr<ID3D12Resource> elDirectDecoded_;
     ComPtr<ID3D12Fence> elDirectFence_;
     AVBufferRef* elDirectFrameRef_ = nullptr;
+    AVBufferRef* elDirectPictureFrameRef_ = nullptr;
     UINT64 elDirectFenceValue_ = 0;
     UINT elDirectSlice_ = 0, elDirectWidth_ = 0, elDirectHeight_ = 0;
     DXGI_FORMAT elDirectFormat_ = DXGI_FORMAT_UNKNOWN;
