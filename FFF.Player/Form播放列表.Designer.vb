@@ -23,6 +23,7 @@ Partial Class Form播放列表
     <System.Diagnostics.DebuggerStepThrough()> _
     Private Sub InitializeComponent()
         Dim ListColumn1 As LakeUI.UltraDetailListView.ListColumn = New LakeUI.UltraDetailListView.ListColumn()
+        Dim ListColumn2 As LakeUI.UltraDetailListView.ListColumn = New LakeUI.UltraDetailListView.ListColumn()
         ModernPanel1 = New LakeUI.ModernPanel()
         UltraDetailListView1 = New LakeUI.UltraDetailListView()
         Panel1 = New LakeUI.ModernPanel()
@@ -65,6 +66,12 @@ Partial Class Form播放列表
         ListColumn1.Width = 400
         ListColumn1.WordWrapHeightFixed = True
         UltraDetailListView1.Columns.Add(ListColumn1)
+        ' 【2026-12-18 播放列表第二列】时长列：宽度按最长已有时长文本自适应（运行时由
+        ' 更新列表列宽 在单元格可用宽度内计算），初始值仅占位。
+        ListColumn2.Text = "时长"
+        ListColumn2.Width = 80
+        ListColumn2.WordWrapHeightFixed = True
+        UltraDetailListView1.Columns.Add(ListColumn2)
         UltraDetailListView1.ContentPadding = New Padding(0)
         UltraDetailListView1.Dock = DockStyle.Fill
         UltraDetailListView1.DragSelectZoneRatio = 0.5F

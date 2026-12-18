@@ -1514,6 +1514,33 @@ FFF3FP_API FFFResult FFF3FP_GetRawInfo(FFF3FPHandle player,
 // subtitle stream.
 FFF3FP_API FFFResult FFF3FP_ProbeSubtitleStreams(const char* localPathUtf8,
     char* outputUtf8, std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
+// Reports the total duration of a media file without opening a playback
+// session, so a host can fill a playlist's duration column while it is still
+// listing files. Appended entry point: no struct layout moved and
+// PlayerApiVersion is unchanged, so a host that only knows the earlier exports
+// keeps working and simply never calls this one.
+//
+// The buffer contract mirrors FFF3FP_GetMediaInfo / FFF3FP_ProbeSubtitleStreams:
+// *requiredSize always receives the byte count including the terminating NUL
+// (at least 1); when localPathUtf8 is null or empty, InvalidArgument; when
+// outputUtf8 is null or outputSize is too short, BufferTooSmall is returned
+// and no bytes are written.
+//
+// Success reports the JSON document described in
+// 3FP/Core/MediaDurationProbe.h -- duration100ns plus durationKnown, where the
+// value is resolved by the very same rules DoOpen uses (container duration,
+// then the longest video/audio stream, then the file-size/bit-rate estimate)
+// so a playlist column and the transport bar cannot disagree. durationKnown
+// false means "estimate only": the host shows its unknown-length affordance
+// instead of a hard total. A loop-aware animation and a file that is still
+// being written report 0 with durationKnown false -- no total length exists to
+// show; that is a report, not a failure.
+// An unopenable or non-media path (a missing file, a directory, a zero-byte
+// or random-bytes file) returns FfmpegFailure and leaves the output buffer
+// untouched, so a host can show "unknown duration" for that row and keep
+// listing the rest.
+FFF3FP_API FFFResult FFF3FP_ProbeMediaDuration(const char* localPathUtf8,
+    char* outputUtf8, std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 FFF3FP_API FFFResult FFF3FP_GetLastError(FFF3FPHandle player, char* outputUtf8,
     std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 // Render-target diagnostics. RenderTargetInfo reports the

@@ -7,6 +7,7 @@
 #include "3FP/Api/FFF.Player.DecodeAdapter.h"
 #include "3FP/Core/PlacementPolicy.h"
 #include "3FP/Core/PlayerSession.h"
+#include "3FP/Core/MediaDurationProbe.h"
 #include "3FP/Render/VideoRenderer.h"
 #include "3FP/Subtitle/SubtitleProbe.h"
 
@@ -426,6 +427,9 @@ FFFResult FFF3FP_GetLastError(const FFF3FPHandle player, char* output, const std
     std::uint32_t* required) noexcept { if (!player) return FFFResult::InvalidArgument; try { return CopyUtf8(static_cast<PlayerSession*>(player)->LastError(), output, size, required); } catch (...) { return FFFResult::NativeFailure; } }
 FFFResult FFF3FP_ProbeSubtitleStreams(const char* localPathUtf8, char* output, const std::uint32_t size,
     std::uint32_t* required) noexcept { try { return ProbeSubtitleStreams(localPathUtf8, output, size, required); } catch (...) { return FFFResult::NativeFailure; } }
+// Same listing-time probe as above, reporting the media's total duration.
+FFFResult FFF3FP_ProbeMediaDuration(const char* localPathUtf8, char* output, const std::uint32_t size,
+    std::uint32_t* required) noexcept { try { return ProbeMediaDuration(localPathUtf8, output, size, required); } catch (...) { return FFFResult::NativeFailure; } }
 // Render-target diagnostics
 FFFResult FFF3FP_SetVideoRenderBackend(const FFF3FPHandle player, const std::uint32_t backend) noexcept {
     return player != nullptr ? static_cast<PlayerSession*>(player)->SetVideoRenderBackend(backend) : FFFResult::InvalidArgument;

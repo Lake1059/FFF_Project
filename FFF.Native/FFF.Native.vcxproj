@@ -189,6 +189,7 @@
     <ClInclude Include="3FP\Core\AvifItemProbe.h" />
     <ClInclude Include="3FP\Core\AvifTileGridComposer.h" />
     <ClInclude Include="3FP\Core\GainMapProbe.h" />
+    <ClInclude Include="3FP\Core\MediaDurationProbe.h" />
     <ClInclude Include="3FP\Core\GainMapJpeg.h" />
     <ClInclude Include="3FP\Core\PlacementPolicy.h" />
     <ClInclude Include="3FP\Core\PlaybackPerformancePolicy.h" />
@@ -264,6 +265,7 @@
     <ClCompile Include="3FP\Core\AvifItemProbe.cpp" />
     <ClCompile Include="3FP\Core\AvifTileGridComposer.cpp" />
     <ClCompile Include="3FP\Core\GainMapProbe.cpp" />
+    <ClCompile Include="3FP\Core\MediaDurationProbe.cpp" />
     <ClCompile Include="3FP\Core\GainMapJpeg.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <PrecompiledHeaderFile />

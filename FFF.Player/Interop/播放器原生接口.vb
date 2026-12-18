@@ -1,4 +1,5 @@
 Imports System.Runtime.InteropServices
+Imports System.Text.Json
 Imports Microsoft.Win32.SafeHandles
 
 Friend Enum 原生播放器结果 As Integer
@@ -656,6 +657,66 @@ Friend Module 播放器原生接口
             Dim 结果 = 函数(路径指针, 输出指针, 必需大小, 必需大小)
             If 结果 <> 原生播放器结果.成功 Then Return Nothing
             Return Marshal.PtrToStringUTF8(输出指针)
+        Catch ex As Exception
+            Return Nothing
+        Finally
+            If 输出指针 <> IntPtr.Zero Then Marshal.FreeCoTaskMem(输出指针)
+            If 路径指针 <> IntPtr.Zero Then Marshal.FreeCoTaskMem(路径指针)
+        End Try
+    End Function
+
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 探测媒体时长原型(路径UTF8 As IntPtr, 输出UTF8 As IntPtr,
+        输出大小 As UInteger, ByRef 必需大小 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 探测媒体时长函数 As 探测媒体时长原型 = 解析可选导出(Of 探测媒体时长原型)("FFF3FP_ProbeMediaDuration")
+
+    ''' <summary>当前内核是否提供媒体时长探测能力（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持媒体时长探测 As Boolean
+        Get
+            Return 探测媒体时长函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>
+    ''' 按路径探测媒体总时长（100 纳秒 tick）。内核契约与 FFF3FP_ProbeMediaDuration 一致：
+    ''' 输出 JSON（duration100ns/durationKnown，口径与播放会话打开时报告的一致）；
+    ''' 文件能打开但无总时长（循环感知动画、写入中输入）或估不出时长时为 0，这里回 Nothing。
+    ''' 旧内核、文件打不开、调用失败、异常一律 Nothing，不抛出去。
+    ''' </summary>
+    Friend Function 探测媒体时长(本地路径 As String) As Long?
+        If String.IsNullOrWhiteSpace(本地路径) Then Return Nothing
+        Dim 函数 = 探测媒体时长函数
+        If 函数 Is Nothing Then Return Nothing
+        Dim 路径指针 = IntPtr.Zero
+        Dim 输出指针 = IntPtr.Zero
+        Try
+            路径指针 = Marshal.StringToCoTaskMemUTF8(本地路径)
+            Dim 必需大小 As UInteger = 0
+            Dim 首次 = 函数(路径指针, IntPtr.Zero, 0UI, 必需大小)
+            If 首次 <> 原生播放器结果.成功 AndAlso 首次 <> 原生播放器结果.缓冲区不足 Then Return Nothing
+            ' 与 探测字幕流JSON 同款守卫：内核契约保证 required >= 1，对违约返回直接放弃，
+            ' 避免未清零内存被当作字符串读越界。
+            If 必需大小 <= 1UI Then Return Nothing
+            输出指针 = Marshal.AllocCoTaskMem(CInt(必需大小))
+            Dim 结果 = 函数(路径指针, 输出指针, 必需大小, 必需大小)
+            If 结果 <> 原生播放器结果.成功 Then Return Nothing
+            Dim 文本 = Marshal.PtrToStringUTF8(输出指针)
+            If String.IsNullOrEmpty(文本) Then Return Nothing
+            Try
+                Using 文档 = JsonDocument.Parse(文本)
+                    Dim 根 = 文档.RootElement
+                    If 根.ValueKind <> JsonValueKind.Object Then Return Nothing
+                    Dim 时长元素 As JsonElement
+                    If Not 根.TryGetProperty("duration100ns", 时长元素) Then Return Nothing
+                    Dim 时长100纳秒 As Long = 0L
+                    If 时长元素.TryGetInt64(时长100纳秒) AndAlso 时长100纳秒 > 0 Then Return 时长100纳秒
+                    Return Nothing
+                End Using
+            Catch ex As Exception
+                Return Nothing
+            End Try
         Catch ex As Exception
             Return Nothing
         Finally

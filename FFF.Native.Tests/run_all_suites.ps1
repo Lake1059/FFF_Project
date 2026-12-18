@@ -82,13 +82,15 @@ $env:TMP = $TmpDir
 # ---- 套件登记表 ----
 # Kind: Pure=头文件/纯算法；Native=链接 FFF.Native.lib；Http=需要本地 HTTP 服务；
 #       Media=需要本地素材；Fixture=需要生成的夹具目录；Runner=由 Python runner
-#       自建夹具并编译运行（当前仅 SeekSkipTests）。
+#       自建夹具并编译运行（脚本名见 Runner 字段）。
 # Seek: 是否属于 seek 相关套件（受 -SkipSeek 控制）。
 # LinkLib: 是否链接 FFF.Native.lib。
 # FfmpegLibs: 链接的 FFmpeg 导入库（相对 third_party\ffmpeg\lib\x64）。
 # SysLibs: 链接的系统库（winhttp/psapi 等）。
 # Extra: 除主 cpp 外一起编译的源文件（相对 FFF.Native 目录）。
 # Args: 命令行参数；占位符 {BaseUrl} {Media} {FixtureDir} {Counter} {Latency} {MediaDir}。
+# Runner: Kind=Runner 时执行的 Python runner（相对 FFF.Native.Tests）；缺省沿用
+#       run_seek_skip_tests.py。
 $Suites = @(
     # ---- Pure：干净 checkout 即可编译运行 ----
     @{ Name = "StepGateTests";          Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
@@ -169,7 +171,11 @@ $Suites = @(
     # ConcurrencyTests: argv[1]=本地素材，argv[2]=base-url，argv[3]=对照夹具；不链接 FFF.Native.lib。
     @{ Name = "ConcurrencyTests";       Kind = "Http";      Seek = $false; LinkLib = $false; FfmpegLibs = @("avformat-63.lib", "avcodec-63.lib", "avutil-61.lib"); SysLibs = @("winhttp.lib"); Extra = @("3FP\IO\InputPacketPump.cpp", "Shared\Ffmpeg\HttpMediaReader.cpp"); Args = @("{Media}\test.mp4", "{BaseUrl}/test.mp4", "{Media}\test.mp4") },
     # MemoryPauseTests: 内部 exe 相对路径打开 assets\slow-test.mp4，无参数；链接原生库 + psapi。
-    @{ Name = "MemoryPauseTests";      Kind = "Media";     Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @("psapi.lib"); Extra = @(); Args = @() }
+    @{ Name = "MemoryPauseTests";      Kind = "Media";     Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @("psapi.lib"); Extra = @(); Args = @() },
+    # MediaDurationProbeTests: runner 用 ffmpeg 自建夹具（mp4/mkv/wav/gif/jpg/坏文件），编译
+    # MediaDurationProbeTests.cpp 后对着发布 DLL 跑 FFF3FP_ProbeMediaDuration，并与播放会话
+    # 自己发布的时长逐条对照（列表时长城与进度条总量不得分歧）。
+    @{ Name = "MediaDurationProbeTests"; Kind = "Runner";  Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("--ffmpeg", "{FFmpeg}"); Runner = "run_media_duration_probe_tests.py" }
 )
 
 # ---- 工具发现 ----
@@ -463,6 +469,15 @@ exit /b %ERRORLEVEL%
 }
 
 # ---- 参数占位符解析 ----
+# Runner 套件各自带一个 Python runner：登记表用 Runner 指明确切脚本名
+# （缺省沿用历史唯一的 run_seek_skip_tests.py），否则新增 Runner 套件会
+# 被误当成 seek-skip 运行。
+function Get-RunnerScript {
+    param($Suite)
+    if ($Suite.Runner) { return Join-Path $TestsDir $Suite.Runner }
+    return $SeekSkipRunner
+}
+
 function Resolve-Args {
     param($Suite, [string]$FixtureDir)
 
@@ -549,8 +564,9 @@ foreach ($suite in $planned) {
             elseif (-not (Test-Path $generator)) { $skipReason = "缺少夹具生成器：$generator" }
         }
         "Runner" {
+            $runnerScript = Get-RunnerScript -Suite $suite
             if (-not $python) { $skipReason = "缺少 python，无法运行 $($suite.Name) runner" }
-            elseif (-not (Test-Path $SeekSkipRunner)) { $skipReason = "缺少 runner：$SeekSkipRunner" }
+            elseif (-not (Test-Path $runnerScript)) { $skipReason = "缺少 runner：$runnerScript" }
             elseif (-not (Test-Path $FfmpegExe)) { $skipReason = "缺少 ffmpeg：$FfmpegExe" }
         }
     }
@@ -579,6 +595,7 @@ foreach ($suite in $planned) {
 
     # Runner 套件没有可预先编译的矩阵 exe；runner 自己生成夹具、编译测试并运行。
     if ($suite.Kind -eq "Runner") {
+        $runnerScript = Get-RunnerScript -Suite $suite
         $runnerArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
         $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
         Write-Host "==> RUN   $($suite.Name) (runner) $($runnerArgs -join ' ')"
@@ -589,7 +606,7 @@ foreach ($suite in $planned) {
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
-        $psi.Arguments = ((@($SeekSkipRunner) + $runnerArgs | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+        $psi.Arguments = ((@($runnerScript) + $runnerArgs | ForEach-Object { '"' + $_ + '"' }) -join ' ')
         $proc = [System.Diagnostics.Process]::Start($psi)
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
