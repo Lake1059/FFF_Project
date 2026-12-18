@@ -439,7 +439,8 @@ FFFResult FFF3FP_GetVideoRenderBackend(const FFF3FPHandle player, std::uint32_t*
 
 FFFResult FFF3FP_GetVideoRenderDiagnostics(const FFF3FPHandle player,
     FFF3FPVideoRenderDiagnostics* const status) noexcept {
-    if (!player || !status || status->size < sizeof(*status) || status->version != 20)
+    if (!player || !status || status->size < sizeof(*status) ||
+        status->version != FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION)
         return FFFResult::InvalidArgument;
     static_cast<PlayerSession*>(player)->GetVideoRenderDiagnostics(*status);
     return FFFResult::Success;
@@ -733,9 +734,9 @@ FFFResult FFF3FP_GetAudioPassthroughState(const FFF3FPHandle player,
 
 // Runtime prefetch control surface (3FP/Api/FFF.Player.Prefetch.h).
 // Appended additively, exactly like the audio tap / passthrough entries:
-// PlayerApiVersion stays at 20, SnapshotVersion at 23, and the 608-byte
-// snapshot layout is untouched. A host that never resolves these two exports
-// keeps today's behaviour byte-for-byte.
+// PlayerApiVersion stays at 20 and the snapshot version/layout is untouched.
+// A host that never resolves these two exports keeps today's behaviour
+// byte-for-byte.
 #include "3FP/Prefetch/PrefetchService.h"
 
 FFFResult FFF3FP_SetPrefetchPlan(const FFF3FPPrefetchPlan* plan) noexcept {

@@ -211,6 +211,9 @@ struct FFF3FPConfiguration {
     // no bound, which is the behaviour it has today.
 };
 
+// Current layout version for FFF3FPSnapshot. Keep the kernel and in-repository
+// native consumers on this shared value whenever fields are appended.
+inline constexpr std::uint32_t FFF3FP_SNAPSHOT_VERSION = 24u;
 struct FFF3FPSnapshot {
     std::uint32_t size;
     std::uint32_t version;
@@ -1123,17 +1126,20 @@ FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mo
 // go out off-vblank).
 FFF3FP_API FFFResult FFF3FP_SetPresentConfig(FFF3FPHandle player,
     std::uint32_t enableTearing) noexcept;
-// Explicit variable-refresh (G-SYNC / FreeSync) policy. DXGI exposes tearing
-// capability but has no reliable query for whether the attached panel is actually
-// variable-refresh, so this is deliberately an opt-in rather than detection:
-// enableVrr = 1 means the host/user has confirmed the display is in VRR mode.
-// When enabled and the chain carries ALLOW_TEARING, every video and overlay
-// flip uses SyncInterval 0 with DXGI_PRESENT_ALLOW_TEARING and the queue is
-// kept at one frame in flight. When disabled, steady playback uses Present(1,0)
-// and the buffer-safe latency. Only enableVrr > 1 is rejected (InvalidArgument).
-// On a fixed-refresh display, enabling this will tear; it is not a "try it and see"
-// switch. The setting is remembered across device/chain re-creation and can be
-// changed at runtime; the renderer applies it on the next present.
+// Explicit variable-refresh (G-SYNC / FreeSync / Windows VRR) policy. DXGI exposes
+// tearing capability but not display-side activation, so enableVrr = 1 requests
+// the renderer's automatic policy: driver-confirmed G-SYNC/G-SYNC Compatible has
+// priority; if that is unavailable, an explicitly enabled Windows VRR route is
+// considered; otherwise the presenter stays on the vblank-clamped path.
+// The request only becomes active when one of those capability routes is proven,
+// the chain carries ALLOW_TEARING, and the statistics watchdog has not downgraded
+// it. Then video/overlay flips use SyncInterval 0 with DXGI_PRESENT_ALLOW_TEARING
+// and one frame in flight. Unsupported, OS-off, driver-off and unknown outputs
+// keep the vblank-clamped path. Only enableVrr > 1 is rejected (InvalidArgument).
+// The preference is remembered across device/chain re-creation and monitor moves;
+// a periodic capability reprobe can activate it after a driver/OS setting change.
+// Disabling it restores the normal buffer-safe latency. QueryPresentPacingStatus
+// reports capability separately from whether the preference is actually in force.
 FFF3FP_API FFFResult FFF3FP_SetVrrConfig(FFF3FPHandle player,
     std::uint32_t enableVrr) noexcept;
 // The window's flip-rate bound is automatic and not configurable:
@@ -1150,15 +1156,15 @@ FFF3FP_API FFFResult FFF3FP_SetVrrConfig(FFF3FPHandle player,
 // behaviour (the panel refresh rate, and whether the grid has been calibrated yet) were
 // previously only assertable from inside the renderer.
 // Read-only VRR state classification, reported on FFF3FPPresentPacingStatus::vrrState.
-// The capability gate rejects only an explicit possible=0; an unknown capability stays
-// fail-open and is reported as FFF3FP_VRR_STATE_UNKNOWN so the missing evidence stays
+// The preference is accepted even when capability is unknown or unsupported,
+// but only Active permits the VRR off-vblank path. The missing evidence stays
 // visible instead of being mistaken for a supported panel.
 enum FFF3FPVrrState {
     FFF3FP_VRR_STATE_UNSUPPORTED = 0, // panel reports possible=0: explicitly not VRR-capable
     FFF3FP_VRR_STATE_OS_OFF = 1,      // panel supports it, but the Windows variable-refresh toggle is off
     FFF3FP_VRR_STATE_DRIVER_OFF = 2,  // OS on/unknown, but the driver has not requested/enabled VRR
-    FFF3FP_VRR_STATE_ACTIVE = 3,      // driver enabled and the panel reports in VRR mode
-    FFF3FP_VRR_STATE_UNKNOWN = 4      // no capability source readable; fail-open, evidence missing
+    FFF3FP_VRR_STATE_ACTIVE = 3,      // a proven driver/OS route is ready for the next present
+    FFF3FP_VRR_STATE_UNKNOWN = 4      // no capability source readable; vblank-clamped, evidence missing
 };
 struct FFF3FPPresentPacingStatus {
     std::uint32_t size;
@@ -1181,11 +1187,10 @@ struct FFF3FPPresentPacingStatus {
                                     // below applies
     // Why the flip-rate bound is not in charge when gridLocked is 0:
     //   0 = the bound is in charge, or there was nothing to pace against
-    //   1 = variable-refresh path active: either FFF3FP_SetVrrConfig(1) is in
-    //       force on a tearing-capable chain, or tearing is requested and the
-    //       adaptive pacer holds a floor (the display paces itself; snapping to
-    //       a fixed grid would only add latency). A tearing request without a
-    //       floor never lands here unless VRR was explicitly enabled.
+//   1 = variable-refresh path active: the driver confirms VRR and
+//       FFF3FP_SetVrrConfig(1) is in force on a tearing-capable chain, or
+//       tearing is requested and the adaptive pacer holds a floor. A tearing
+//       request without a floor never lands here unless VRR is actually Active.
     //   2 = no output window, or the declared panel rate could not be read
     //   3 = the native window-move loop owns the cadence for this flip
     std::uint32_t pacingBypass;
@@ -1538,9 +1543,10 @@ FFF3FP_API FFFResult FFF3FP_GetVideoRenderBackend(FFF3FPHandle player, std::uint
 // Read-only; no GPU flush or wait. gpuDraw* samples are opt-in through
 // FFF3FP_D3D12_GPU_TIMING=1 and exclude uploads/Present. Memory is in bytes;
 // includes backend-owned resources, not the decoder pool or Direct2D internals.
+inline constexpr std::uint32_t FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION = 21u;
 struct FFF3FPVideoRenderDiagnostics {
     std::uint32_t size;
-    std::uint32_t version; // == 21
+    std::uint32_t version; // == FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION
     std::uint32_t requestedBackend;
     std::uint32_t activeBackend;
     std::int32_t backendFallbackHresult;

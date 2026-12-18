@@ -768,8 +768,9 @@ cbuffer ElComposition : register(b3) {
     uint ElMaxValue;         // (1 << base bit depth) - 1
 };
 #if defined(FFF_D3D12_SOURCE_ARRAY) && defined(FFF_EL_PACKED)
-// Combined: the EL surface is also a decoder array; its DPB slice arrives in the
-// spare b0 Reserved uint alongside the base slice in ImageMode.y.
+// Combined: the EL surface is also a decoder array; its DPB slice arrives in
+// ViewPadding.x alongside the base slice in ImageMode.y. Reserved remains the
+// backdrop-mode flag for the picture shader.
 Texture2DArray<float> ElLuma : register(t5);
 Texture2DArray<float2> ElChroma : register(t6);
 #elif defined(FFF_EL_PACKED)
@@ -1138,14 +1139,14 @@ int ElSampleLuma(Texture2DArray<float> plane,float2 uv) {
     plane.GetDimensions(width,height,layers);
     const int2 extent=int2(width,height);
     const int2 texel=clamp(int2(floor(uv*float2(extent))),int2(0,0),extent-1);
-    return ElSampleCode(plane.Load(int4(texel,(int)Reserved,0)));
+    return ElSampleCode(plane.Load(int4(texel,(int)ViewPadding.x,0)));
 }
 uint2 ElSampleChroma(Texture2DArray<float2> plane,float2 uv) {
     uint width,height,layers;
     plane.GetDimensions(width,height,layers);
     const int2 extent=int2(width,height);
     const int2 texel=clamp(int2(floor(uv*float2(extent))),int2(0,0),extent-1);
-    const float2 interleaved=plane.Load(int4(texel,(int)Reserved,0));
+    const float2 interleaved=plane.Load(int4(texel,(int)ViewPadding.x,0));
     return uint2(ElSampleCode(interleaved.x),ElSampleCode(interleaved.y));
 }
 #else
@@ -1340,10 +1341,12 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
                 TransformMatrix2.x,TransformMatrix2.y,TransformMatrix2.z),linearRgb);
         return float4(ToSrgb(SourceTo709(linearRgb)),1);
     }
-    // Plain SDR decodes to the configured paper white (EffectivePaperWhiteNits():
-    // Windows SDRWhiteLevel, fallback 80 nits) -- never the display target peak.
-    // The display-target peak belongs only to the HDR tone-mapping arms below.
-    float3 nits=Transfer==1?PqToNits(rgb):(Transfer==2?HlgToNits(rgb):(Transfer==3?rgb*80.0:DecodeSdr(rgb)*PaperWhite));
+    // Ordinary SDR uses the configured paper white. A domain-0 external table
+    // instead emits SDR-coded RGB baked against its declared target peak (100 nits
+    // for the P5 conversion), so decode it against that same white; otherwise the
+    // SDRWhiteLevel setting rescales the table and breaks its calibrated output.
+    float3 nits=Transfer==1?PqToNits(rgb):(Transfer==2?HlgToNits(rgb):(Transfer==3?rgb*80.0:
+        DecodeSdr(rgb)*((TransformEnabled!=0&&TransformDomain==0)?DynamicTargetPeak:PaperWhite)));
     // Kind-3 output matrix: applied to the linear-light signal after transfer
     // decoding and before any gamut conversion, on both the scRGB and the
     // tone-mapped SDR paths below.
@@ -1927,7 +1930,7 @@ inline bool ResolveVrrWatchdogEnabled() noexcept {
 // ---- VRR capability probe (dynamic NVAPI, no hard link) ----
 // nvapi64.dll exports only nvapi_QueryInterface; resolve each call by interface ID. The
 // IDs below were verified against the official NVIDIA/nvapi repository. If any step
-// fails the snapshot stays known=false and the renderer fails open (state Unknown).
+// fails the snapshot stays known=false; Unknown keeps the vblank-clamped path.
 struct VrrCapabilitySnapshot {
     bool known = false;
     bool possible = false;
@@ -1937,6 +1940,177 @@ struct VrrCapabilitySnapshot {
     bool osVrrKnown = false;
     bool osVrrOn = false;
 };
+
+// EDID is a display-local capability source that works for AMD/Intel panels
+// too, where NVAPI is unavailable. It only proves that the panel declares a
+// VRR range; Windows' explicit global toggle still decides whether the generic
+// OS route may be used.
+inline bool EdidDeclaresVrr(const std::uint8_t* edid, const std::size_t size) noexcept {
+    if (edid == nullptr || size < 128) return false;
+    const auto hdmiVrrDeclared = [](const int minimum, const int maximum) noexcept {
+        return minimum > 0 && minimum <= 48 && (maximum == 0 || maximum >= 100);
+    };
+    const auto extensionCount = static_cast<unsigned>(edid[126]);
+    for (unsigned extension = 0; extension < extensionCount; ++extension) {
+        const std::size_t offset = 128u + 128u * extension;
+        if (offset + 128u > size) break;
+        const auto type = edid[offset];
+        if (type == 0x70 && edid[offset + 1] == 0x12) {
+            // DisplayID 1.2 embeds the same AMD FreeSync vendor block layout
+            // used by CTA-861. DisplayID 2.0 section coding is intentionally
+            // not guessed here.
+            const std::size_t sectionLength = edid[offset + 2];
+            std::size_t cursor = offset + 3;
+            const std::size_t sectionEnd = offset + 3 + sectionLength;
+            while (cursor < sectionEnd && cursor + 1 < offset + 128u) {
+                const auto header = edid[cursor];
+                const auto blockType = header >> 5;
+                const std::size_t blockLength = header & 0x1Fu;
+                if (blockLength == 0x1Fu || cursor + 1 + blockLength > offset + 128u) break;
+                if (blockType == 7 && blockLength >= 7) {
+                    const auto* payload = edid + cursor + 1;
+                    const unsigned oui = payload[0] | (payload[1] << 8) | (payload[2] << 16);
+                    if (oui == 0x00001Au) return true;
+                }
+                cursor += 1 + blockLength;
+            }
+            continue;
+        }
+        if (type != 0x02) continue; // CTA-861 extension
+        const std::size_t dtdOffset = edid[offset + 2];
+        std::size_t cursor = offset + 4;
+        const std::size_t end = offset + dtdOffset;
+        while (cursor + 1 < end && end <= offset + 128u) {
+            const auto header = edid[cursor];
+            const int tag = header >> 5;
+            const std::size_t length = header & 0x1Fu;
+            if (length == 0 || cursor + 1 + length > end) break;
+            const auto* payload = edid + cursor + 1;
+            if (tag == 3 && length >= 3) {
+                const unsigned oui = payload[0] | (payload[1] << 8) | (payload[2] << 16);
+                if (oui == 0x00001Au && length >= 7) return true; // AMD FreeSync VSDB
+                if (oui == 0xC45DD8u && length >= 10) {          // HDMI Forum VSDB
+                    const int minimum = payload[8] & 0x3Fu;
+                    const int maximum = ((payload[8] & 0xC0u) << 2) | payload[9];
+                    if (hdmiVrrDeclared(minimum, maximum)) return true;
+                }
+            }
+            cursor += 1 + length;
+        }
+    }
+    return false;
+}
+
+inline bool MonitorEdidDeclaresVrr(const MONITORINFOEXW& monitorInfo) noexcept {
+    // Resolve the EDID registry path directly from GetMonitorInfo's szDevice.
+    // EnumDisplayDevicesW can return the internal panel's device ID for an
+    // external display on hybrid laptops, which makes the probe read the wrong
+    // EDID and miss the VRR declaration.
+    const std::wstring device(monitorInfo.szDevice);
+    std::array<std::uint8_t, 8192> edid{};
+    const auto readEdid = [&](const std::wstring& path, DWORD& bytes) noexcept -> bool {
+        bytes = static_cast<DWORD>(edid.size());
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, path.c_str(), L"EDID", RRF_RT_REG_BINARY,
+                nullptr, edid.data(), &bytes) != ERROR_SUCCESS || bytes < 128) return false;
+        return true;
+    };
+    DWORD bytes = 0;
+    // "\?\DISPLAY#SAC2765#5&88874d&3&UID4354#{GUID}" or "MONITOR\SAC2765\5&88874d&3&UID4354".
+    const auto displayToken = device.find(L"DISPLAY#");
+    if (displayToken != std::wstring::npos) {
+        const auto afterVendor = device.find(L'#', displayToken + 8);
+        if (afterVendor != std::wstring::npos) {
+            const auto afterInstance = device.find(L'#', afterVendor + 1);
+            const std::wstring vendor = device.substr(displayToken + 8, afterVendor - displayToken - 8);
+            const std::wstring instance = afterInstance == std::wstring::npos
+                ? device.substr(afterVendor + 1)
+                : device.substr(afterVendor + 1, afterInstance - afterVendor - 1);
+            if (!vendor.empty() && !instance.empty() &&
+                readEdid(L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\" + vendor + L"\\" +
+                    instance + L"\\Device Parameters", bytes)) {
+                return EdidDeclaresVrr(edid.data(), static_cast<std::size_t>(bytes));
+            }
+        }
+    }
+    const auto monitorToken = device.find(L"MONITOR\\");
+    if (monitorToken != std::wstring::npos) {
+        const std::wstring rest = device.substr(monitorToken + 8);
+        const auto model = rest.find(L'\\');
+        if (model != std::wstring::npos) {
+            const std::wstring vendor = rest.substr(0, model);
+            const std::wstring instance = rest.substr(model + 1);
+            if (!vendor.empty() && !instance.empty() &&
+                readEdid(L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\" + vendor + L"\\" +
+                    instance + L"\\Device Parameters", bytes)) {
+                return EdidDeclaresVrr(edid.data(), static_cast<std::size_t>(bytes));
+            }
+        }
+    }
+    return false;
+}
+
+inline void ReadWindowsVrrToggle(VrrCapabilitySnapshot& snap) noexcept {
+    // Windows stores the user-facing "Variable refresh rate" switch as one
+    // token inside DirectXUserGlobalSettings, not as an HKLM DWORD.  Keep the
+    // old DWORD read as a compatibility fallback for pre-release Windows
+    // builds, but never treat DXGI tearing support alone as VRR evidence.
+    wchar_t settings[1024] = {};
+    DWORD settingsBytes = sizeof(settings);
+    const auto settingsResult = RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+        L"DirectXUserGlobalSettings", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+        nullptr, settings, &settingsBytes);
+    if (settingsResult == ERROR_SUCCESS) {
+        snap.osVrrKnown = true;
+        const std::wstring value(settings);
+        std::size_t begin = 0;
+        while (begin <= value.size()) {
+            const auto separator = value.find(L';', begin);
+            const auto end = separator == std::wstring::npos ? value.size() : separator;
+            const auto equals = value.find(L'=', begin);
+            if (equals != std::wstring::npos && equals < end) {
+                std::size_t keyBegin = begin;
+                std::size_t keyEnd = equals;
+                while (keyBegin < keyEnd &&
+                    (value[keyBegin] == L' ' || value[keyBegin] == L'\t')) ++keyBegin;
+                while (keyEnd > keyBegin &&
+                    (value[keyEnd - 1] == L' ' || value[keyEnd - 1] == L'\t')) --keyEnd;
+                std::size_t valueBegin = equals + 1;
+                std::size_t valueEnd = end;
+                while (valueBegin < valueEnd &&
+                    (value[valueBegin] == L' ' || value[valueBegin] == L'\t')) ++valueBegin;
+                while (valueEnd > valueBegin &&
+                    (value[valueEnd - 1] == L' ' || value[valueEnd - 1] == L'\t')) --valueEnd;
+                if (keyEnd - keyBegin == 17 &&
+                    value.compare(keyBegin, keyEnd - keyBegin, L"VRROptimizeEnable") == 0) {
+                    snap.osVrrOn = valueEnd - valueBegin == 1 && value[valueBegin] == L'1';
+                    return;
+                }
+            }
+            if (separator == std::wstring::npos) break;
+            begin = separator + 1;
+        }
+        // The setting is absent from an existing value on older systems; its
+        // documented default is off, so it is known-but-off rather than an
+        // invitation to guess a tearing path.
+        return;
+    }
+    if (settingsResult == ERROR_FILE_NOT_FOUND || settingsResult == ERROR_PATH_NOT_FOUND) {
+        snap.osVrrKnown = true;
+        snap.osVrrOn = false;
+        return;
+    }
+
+    // Compatibility with early Windows builds used by the first prototype.
+    DWORD type = 0, value = 0, size = sizeof(value);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+        L"VRROptimizeEnable", RRF_RT_REG_DWORD, &type, &value, &size) == ERROR_SUCCESS &&
+        type == REG_DWORD && size == sizeof(value)) {
+        snap.osVrrKnown = true;
+        snap.osVrrOn = value != 0;
+    }
+}
 
 constexpr std::uint32_t kNvApiInitialize = 0x0150E828u;
 constexpr std::uint32_t kNvApiGetDisplayIdByName = 0xae457190u;
@@ -1958,50 +2132,55 @@ static_assert(sizeof(NvVrrInfoBits) == 24, "NV_GET_VRR_INFO_V1 layout drift");
 
 inline VrrCapabilitySnapshot ProbeVrrCapability(const HWND window) noexcept {
     VrrCapabilitySnapshot snap;
-
-    // OS variable-refresh toggle (read-only). The key is readable: a missing DWORD means
-    // the Windows default, which is off; only an unreadable registry key leaves it unknown.
-    HKEY driverKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-            L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", 0, KEY_READ, &driverKey) == ERROR_SUCCESS) {
-        snap.osVrrKnown = true;
-        DWORD type = 0, value = 0, size = sizeof(value);
-        if (RegQueryValueExW(driverKey, L"VRROptimizeEnable", nullptr, &type,
-                reinterpret_cast<BYTE*>(&value), &size) == ERROR_SUCCESS && type == REG_DWORD) {
-            snap.osVrrOn = value != 0;
-        }
-        RegCloseKey(driverKey);
+    ReadWindowsVrrToggle(snap);
+    MONITORINFOEXW monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    const HMONITOR monitor = window != nullptr
+        ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : nullptr;
+    const bool monitorKnown = monitor != nullptr && GetMonitorInfoW(monitor, &monitorInfo);
+    if (monitorKnown && MonitorEdidDeclaresVrr(monitorInfo)) {
+        snap.known = true;
+        snap.possible = true;
     }
 
-    const HMODULE nv = LoadLibraryW(L"nvapi64.dll");
-    if (nv == nullptr) return snap; // no NVAPI on this box -> Unknown, fail-open
-    auto query = reinterpret_cast<void* (*)(std::uint32_t)>(GetProcAddress(nv, "nvapi_QueryInterface"));
-    if (query == nullptr) return snap;
-    auto initialize = reinterpret_cast<int (*)()>(query(kNvApiInitialize));
-    auto getId = reinterpret_cast<int (*)(const char*, std::uint32_t*)>(query(kNvApiGetDisplayIdByName));
-    auto getVrr = reinterpret_cast<int (*)(std::uint32_t, NvVrrInfoBits*)>(query(kNvApiGetVrrInfo));
-    if (initialize == nullptr || getId == nullptr || getVrr == nullptr) return snap;
-    if (initialize() != 0) return snap;
+    // One module reference, with function pointers valid for its whole lifetime.
+    // The periodic probe must not leak a LoadLibrary reference every two seconds.
+    struct NvApi {
+        HMODULE module = nullptr;
+        int (*getId)(const char*, std::uint32_t*) = nullptr;
+        int (*getVrr)(std::uint32_t, NvVrrInfoBits*) = nullptr;
+        NvApi() noexcept {
+            module = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!module) return;
+            const auto query = reinterpret_cast<void* (*)(std::uint32_t)>(
+                GetProcAddress(module, "nvapi_QueryInterface"));
+            if (!query) return;
+            const auto initialize = reinterpret_cast<int (*)()>(query(kNvApiInitialize));
+            if (!initialize || initialize() != 0) return;
+            getId = reinterpret_cast<decltype(getId)>(query(kNvApiGetDisplayIdByName));
+            getVrr = reinterpret_cast<decltype(getVrr)>(query(kNvApiGetVrrInfo));
+        }
+        ~NvApi() { if (module) FreeLibrary(module); }
+    };
+    static const NvApi nv;
+    if (!nv.getId || !nv.getVrr) return snap;
 
     char deviceName[32] = {};
-    if (window != nullptr) {
-        const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-        MONITORINFOEXW monitorInfo{};
-        monitorInfo.cbSize = sizeof(monitorInfo);
-        if (monitor != nullptr && GetMonitorInfoW(monitor, &monitorInfo)) {
-            WideCharToMultiByte(CP_UTF8, 0, monitorInfo.szDevice, -1,
-                deviceName, sizeof(deviceName), nullptr, nullptr);
-        }
+    if (monitorKnown) {
+        WideCharToMultiByte(CP_UTF8, 0, monitorInfo.szDevice, -1,
+            deviceName, sizeof(deviceName), nullptr, nullptr);
     }
     std::uint32_t displayId = 0;
-    if (deviceName[0] == '\0' || getId(deviceName, &displayId) != 0) return snap;
+    if (deviceName[0] == '\0' || nv.getId(deviceName, &displayId) != 0) return snap;
 
     NvVrrInfoBits info{};
     info.version = static_cast<std::uint32_t>(sizeof(info)) | (1u << 16);
-    if (getVrr(displayId, &info) != 0) return snap;
+    if (nv.getVrr(displayId, &info) != 0) return snap;
 
     snap.known = true;
-    snap.possible = info.bIsVRRPossible != 0;
+    // EDID is display-local and works across vendors; NVAPI augments it with
+    // the driver-owned requested/enabled/in-mode state.
+    snap.possible = snap.possible || info.bIsVRRPossible != 0;
     snap.requested = info.bIsVRRRequested != 0;
     snap.enabled = info.bIsVRREnabled != 0;
     snap.inVrrMode = info.bIsDisplayInVRRMode != 0;
@@ -3257,6 +3436,11 @@ FFFResult PlayerVideoRenderer::SetWindow(const HWND window) noexcept {
         RebindSwapChainToMonitor(monitor);
     }
     window_ = window;
+    {
+        std::lock_guard probeLock(vrrProbeMutex_);
+        vrrProbeWindow_.store(window, std::memory_order_release);
+        vrrCapabilitySnapshot_.store(0, std::memory_order_release);
+    }
     const auto detectedRefresh = DetectDisplayRefreshRate(window_);
     presentationFrameRate_.store(detectedRefresh, std::memory_order_release);
     // Probe output capability lazily on the worker. HDR, wide gamut and
@@ -4143,7 +4327,7 @@ void PlayerVideoRenderer::PublishVideoRenderDiagnostics(const bool force) noexce
 void PlayerVideoRenderer::GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
     status = {};
     status.size = sizeof(status);
-    status.version = 21;
+    status.version = FFF3FP_VIDEO_RENDER_DIAGNOSTICS_VERSION;
     status.requestedBackend = requestedBackend_.load(std::memory_order_acquire);
     status.activeBackend = activeBackend_.load(std::memory_order_acquire);
     status.backendFallbackHresult = d3d12FallbackReason_.load(std::memory_order_acquire);
@@ -4420,6 +4604,9 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
     if (SUCCEEDED(factory.As(&factory5)))
         factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
             &allowTearing, sizeof(allowTearing));
+    // Capability is output-specific; resolve it before choosing the initial
+    // frame queue depth, not after the new chain has already been configured.
+    ProbeVrrCapabilityLocked();
     // Never infer HDR10 from the fallback permission. A normal HDR request
     // arrives with outputBits == 16 and must get the scRGB FP16 format first.
     const bool hdr10Chain = hdr && outputBits == 10;
@@ -4430,7 +4617,7 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
     description.SampleDesc.Count = 1; description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     description.BufferCount = SelectSwapChainBufferCount(width, height);
     baseMaxFrameLatency_ = EffectiveMaxFrameLatency(description.BufferCount);
-    auto maxFrameLatency = (vrrRequested_.load(std::memory_order_acquire) && allowTearing != FALSE)
+    auto maxFrameLatency = VrrActiveForTearingCapability(allowTearing != FALSE)
         ? 1u : baseMaxFrameLatency_;
     maxFrameLatency_ = maxFrameLatency;
     appliedFrameLatency_ = 0;
@@ -4507,8 +4694,6 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
     swapWidth_ = width; swapHeight_ = height; swapHdr_ = hdr; swapOutputBits_ = formatBits;
     PublishSwapGeometry();
     InvalidateHdrMetadataCache();
-    // Refresh the capability view on chain creation (covers monitor move / mode change).
-    ProbeVrrCapabilityLocked();
     swapAllowTearing_ = allowTearing != FALSE;
     ReleaseTimedTextResources();
     if (hdr) {
@@ -4755,7 +4940,7 @@ HRESULT PlayerVideoRenderer::ResizeSwapChain(const std::uint32_t width, const st
     const auto resized = swapChain_->ResizeBuffers(0, width, height, static_cast<DXGI_FORMAT>(format), flags);
     if (FAILED(resized)) return resized;
     baseMaxFrameLatency_ = EffectiveMaxFrameLatency(SelectSwapChainBufferCount(width, height));
-    auto latency = (vrrRequested_.load(std::memory_order_acquire) && swapAllowTearing_)
+    auto latency = VrrActive()
         ? 1u : baseMaxFrameLatency_;
     if (d3d12_) {
         if (FAILED(swapChain_->SetMaximumFrameLatency(latency))) {
@@ -8619,24 +8804,27 @@ bool PlayerVideoRenderer::BuildColorTransformSettings(const HdrFrameState& hdrSt
     if (uploadedTransform_ != payload) {
         if (nativeLut) {
             *nativeLut = payload;
-        } else {
-            // R32G32B32_FLOAT cannot be sampled on this hardware (CheckFormatSupport
-            // returns no SHADER_SAMPLE bit), so the GPU table is RGBA32_FLOAT. Pad
-            // alpha to 1 here, once per installed table.
-            constexpr std::uint32_t texels = kColorTransformLutResolution;
-            transformLutRgba_.resize(static_cast<std::size_t>(texels) * texels * texels * 4u);
-            for (std::size_t i = 0; i < static_cast<std::size_t>(texels) * texels * texels; ++i) {
-                transformLutRgba_[i * 4 + 0] = payload->curveLut[i * 3 + 0];
-                transformLutRgba_[i * 4 + 1] = payload->curveLut[i * 3 + 1];
-                transformLutRgba_[i * 4 + 2] = payload->curveLut[i * 3 + 2];
-                transformLutRgba_[i * 4 + 3] = 1.0f;
-            }
+        }
+        // R32G32B32_FLOAT cannot be sampled on this hardware (CheckFormatSupport
+        // returns no SHADER_SAMPLE bit), so the GPU table is RGBA32_FLOAT. Pad
+        // alpha to 1 here, once per installed table. Filled for both backends:
+        // D3D12 uploads transformLutRgba_ via UploadPicture (plane 4), D3D11
+        // updates transformLutTexture_ directly below.
+        constexpr std::uint32_t texels = kColorTransformLutResolution;
+        transformLutRgba_.resize(static_cast<std::size_t>(texels) * texels * texels * 4u);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(texels) * texels * texels; ++i) {
+            transformLutRgba_[i * 4 + 0] = payload->curveLut[i * 3 + 0];
+            transformLutRgba_[i * 4 + 1] = payload->curveLut[i * 3 + 1];
+            transformLutRgba_[i * 4 + 2] = payload->curveLut[i * 3 + 2];
+            transformLutRgba_[i * 4 + 3] = 1.0f;
+        }
+        if (!nativeLut) {
             constexpr std::uint32_t rowPitch = texels * 4 * static_cast<std::uint32_t>(sizeof(float));
             constexpr std::uint32_t depthPitch = rowPitch * texels;
             context_->UpdateSubresource(transformLutTexture_, 0, nullptr, transformLutRgba_.data(),
                 rowPitch, depthPitch);
-            uploadedTransform_ = payload;
         }
+        uploadedTransform_ = payload;
     }
     settings.transformEnabled = 1;
     settings.transformDomain = payload->lutDomain;
@@ -9740,7 +9928,8 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
             kDynamicCurveLutWidth, kHdrMaxProcessingWindows, 1, DXGI_FORMAT_R32_FLOAT};
         if (dynamicSettings.transformEnabled && nativeLut) {
             constexpr auto n = kColorTransformLutResolution;
-            nativePlanes[4] = {nativeLut->curveLut, n * 3 * sizeof(float), n, n, n, DXGI_FORMAT_R32G32B32_FLOAT};
+            nativePlanes[4] = {transformLutRgba_.data(), n * 4 * sizeof(float), n, n, n,
+                DXGI_FORMAT_R32G32B32A32_FLOAT};
         }
         const auto start = std::chrono::steady_clock::now();
         UINT64 bytes = 0;
@@ -10247,51 +10436,39 @@ FFFResult PlayerVideoRenderer::SetPresentConfig(const bool enableTearing) noexce
 }
 
 FFFResult PlayerVideoRenderer::SetVrrEnabled(const bool enable) noexcept {
-    // Capability gate: probe NVAPI + OS for the window's monitor first. The gate rejects
-    // ONLY an explicit possible=0 (panel reports it is not VRR-capable). A missing/unknown
-    // capability stays fail-open so a user who just enabled G-SYNC is not locked out by a
-    // stale enabled bit; the classification in QueryPresentPacing keeps the evidence visible.
-    ProbeVrrCapabilityLocked();
-    if (vrrCapabilityKnown_.load(std::memory_order_acquire) &&
-        !vrrPossible_.load(std::memory_order_acquire)) {
-        // Fixed-refresh panel: keep the Present(1,0) path, do not tear.
-        OutputDebugStringA("3FP: VRR rejected: panel reports possible=0.\n");
-        vrrRequested_.store(false, std::memory_order_release);
-        return FFFResult::Success;
-    }
+    // Remember the preference even on an unsupported output: a later monitor move
+    // may make it usable. Unknown accepts the preference but cannot enable tearing.
     vrrRequested_.store(enable, std::memory_order_release);
+    if (enable) {
+        // A fresh explicit request is also the user's way to retry after a
+        // previous watchdog downgrade or a monitor/driver setting change.
+        vrrWatchdogDowngraded_.store(false, std::memory_order_release);
+    }
+    vrrWatchdogResetRequested_.store(true, std::memory_order_release);
+    ProbeVrrCapabilityLocked();
+    if (enable && ClassifyVrrState() == FFF3FP_VRR_STATE_UNSUPPORTED) {
+        OutputDebugStringA("3FP: VRR rejected: panel reports possible=0.\n");
+    }
     return FFFResult::Success;
 }
 
 void PlayerVideoRenderer::ProbeVrrCapabilityLocked() noexcept {
-    VrrCapabilitySnapshot snap = ProbeVrrCapability(window_);
+    std::lock_guard probeLock(vrrProbeMutex_);
+    VrrCapabilitySnapshot snap = ProbeVrrCapability(vrrProbeWindow_.load(std::memory_order_acquire));
     if (ResolveVrrForceActive()) {
         snap.known = true; snap.possible = true; snap.requested = true;
         snap.enabled = true; snap.inVrrMode = true;
         snap.osVrrKnown = true; snap.osVrrOn = true;
     }
-    vrrCapabilityKnown_.store(snap.known, std::memory_order_release);
-    vrrPossible_.store(snap.possible, std::memory_order_release);
-    vrrRequestedDriver_.store(snap.requested, std::memory_order_release);
-    vrrEnabledDriver_.store(snap.enabled, std::memory_order_release);
-    vrrInVrrMode_.store(snap.inVrrMode, std::memory_order_release);
-    osVrrKnown_.store(snap.osVrrKnown, std::memory_order_release);
-    osVrrOn_.store(snap.osVrrOn, std::memory_order_release);
+    using namespace FFFVrrPolicy;
+    const std::uint32_t bits = (snap.known ? Known : 0u) | (snap.possible ? Possible : 0u) |
+        (snap.requested ? DriverRequested : 0u) | (snap.enabled ? DriverEnabled : 0u) |
+        (snap.inVrrMode ? InMode : 0u) | (snap.osVrrKnown ? OsKnown : 0u) | (snap.osVrrOn ? OsOn : 0u);
+    vrrCapabilitySnapshot_.store(bits, std::memory_order_release);
 }
 
 std::uint32_t PlayerVideoRenderer::ClassifyVrrState() const noexcept {
-    // Order matters: unknown first, then explicit unsupported, then OS gate, then driver gate.
-    if (!vrrCapabilityKnown_.load(std::memory_order_acquire)) return FFF3FP_VRR_STATE_UNKNOWN;
-    if (!vrrPossible_.load(std::memory_order_acquire)) return FFF3FP_VRR_STATE_UNSUPPORTED;
-    if (osVrrKnown_.load(std::memory_order_acquire) && !osVrrOn_.load(std::memory_order_acquire))
-        return FFF3FP_VRR_STATE_OS_OFF;
-    if (!vrrRequestedDriver_.load(std::memory_order_acquire) ||
-        !vrrEnabledDriver_.load(std::memory_order_acquire))
-        return FFF3FP_VRR_STATE_DRIVER_OFF;
-    if (vrrEnabledDriver_.load(std::memory_order_acquire) &&
-        vrrInVrrMode_.load(std::memory_order_acquire))
-        return FFF3FP_VRR_STATE_ACTIVE;
-    return FFF3FP_VRR_STATE_DRIVER_OFF;
+    return FFFVrrPolicy::Classify(vrrCapabilitySnapshot_.load(std::memory_order_acquire));
 }
 
 std::uint32_t PlayerVideoRenderer::VrrState() const noexcept {
@@ -10299,39 +10476,47 @@ std::uint32_t PlayerVideoRenderer::VrrState() const noexcept {
 }
 
 void PlayerVideoRenderer::UpdateVrrWatchdog(const std::int64_t syncRefreshCount,
-    const std::int64_t presentCount) noexcept {
+    const std::int64_t presentCount, const std::int64_t sampleQpc,
+    const bool statisticsValid) noexcept {
+    if (vrrWatchdogResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+        watchdogLastSync_ = watchdogLastPresent_ = watchdogLastQpc_ = -1;
+        watchdogStreak_ = 0;
+    }
     // One-way downgrade: if already tripped, never re-upgrade from the count stream.
     if (!vrrWatchdogEnabled_.load(std::memory_order_acquire)) return;
     if (vrrWatchdogDowngraded_.load(std::memory_order_acquire)) return;
     // Only the Active state has an off-vblank path to protect; OsOff/DriverOff/Unknown are
     // already on Present(1,0), so the watchdog has nothing to downgrade there.
-    if (ClassifyVrrState() != FFF3FP_VRR_STATE_ACTIVE) {
-        watchdogLastSync_ = syncRefreshCount;
-        watchdogLastPresent_ = presentCount;
+    if (!VrrActive() || !statisticsValid || sampleQpc <= 0) {
+        watchdogLastSync_ = watchdogLastPresent_ = watchdogLastQpc_ = -1;
+        watchdogStreak_ = 0;
         return;
     }
     if (watchdogLastSync_ < 0) {
         watchdogLastSync_ = syncRefreshCount;
         watchdogLastPresent_ = presentCount;
+        watchdogLastQpc_ = sampleQpc;
         return;
     }
     const std::int64_t dSync = syncRefreshCount - watchdogLastSync_;
     const std::int64_t dPresent = presentCount - watchdogLastPresent_;
+    const std::int64_t dQpc = sampleQpc - watchdogLastQpc_;
     watchdogLastSync_ = syncRefreshCount;
     watchdogLastPresent_ = presentCount;
-    // Count-ratio health gate. On this driver junk streams report dSync ~65.6M while dPresent
-    // is ~4600; that falls far outside the [0, 4x] window and must be skipped, never allowed
-    // to trip the downgrade. An unhealthy sample resets the streak and keeps both last counts.
-    if (dPresent <= 0 || dSync < 0 || dSync > 4 * dPresent) {
+    watchdogLastQpc_ = sampleQpc;
+    // Count/time health gate. On this driver junk streams report dSync ~65.6M while
+    // dPresent is ~4600; absurd or discontinuous samples reset the streak.
+    if (!FFFVrrPolicy::WatchdogSampleHealthy(dSync, dPresent, dQpc, QpcTicks(),
+        presentationFrameRate_.load(std::memory_order_acquire))) {
         watchdogStreak_ = 0;
         return;
     }
-    // Main verdict: refresh runs >1.5x ahead of the presents (not following). Second verdict:
-    // refresh stalled (dSync == 0). Both require a healthy sample; 60 consecutive bad
+    // Refresh runs >1.5x ahead of presents (not following), or the sync count
+    // stalls while present/QPC counts progress. 60 consecutive bad
     // windows downgrade one-way to Present(1,0). This is best-effort, not an authoritative
     // VRR verdict.
-    const bool stalled = dSync <= 0;
-    const bool ahead = 2 * dSync > 3 * dPresent;
+    const bool stalled = dSync == 0;
+    const bool ahead = static_cast<double>(dSync) > 1.5 * static_cast<double>(dPresent);
     if (stalled || ahead) {
         if (++watchdogStreak_ >= 60) {
             vrrWatchdogDowngraded_.store(true, std::memory_order_release);
@@ -10472,6 +10657,7 @@ void PlayerVideoRenderer::PublishPacingStatus() noexcept {
     // APIs wait on that lock. The atomics still describe the presenter cadence.
     const auto frequency = QpcTicks();
     const auto nowQpc = QpcNowValue();
+    const auto probeWindow = vrrProbeWindow_.load(std::memory_order_acquire);
     // 声明刷新率要能自己变新鲜。输出窗口是宿主的 HWND，内核没有它的 wndproc，也不去
     // subclass 或注册什么，所以用"漂移当触发器 + 翻帧当节拍"：用户在 Windows 设置里把面板
     // 从 144 调到 60 时，窗口和交换链都没动，而重取声明值原本只发生在四个站点
@@ -10481,8 +10667,8 @@ void PlayerVideoRenderer::PublishPacingStatus() noexcept {
     // 标定值为 0 时不重取：它表示序列尚未标定或刚被 DXGI 判为 disjoint，不是"声明值可能变了"；
     // 播放中每秒 EnumDisplaySettingsExW 反而会让帧统计一直重启，把 measured 永久钉在 0。
     // 换显示器仍由上面的 MonitorFromWindow 分支立即处理。
-    // window_ 在这里不加锁读，与 :4485 那条已有的写路径同一口径；指针短暂过期最多是拿
-    // 邻近显示器重取一次，而 DetectDisplayRefreshRate 自己对 null 返回 60。
+    // Use the atomically published window instead of racing SetWindow's window_.
+    // A concurrent rebind may leave this local snapshot stale for one poll only.
     // 同一 HWND 被拖到另一块显示器时 MonitorFromWindow 会换值；这里先把声明刷新率
     // 刷新到新输出，EnsureSwapChain 每次链决策会直接重查并重建链，不需要 subclass。
     if (nowQpc - pacingPollQpc_ >= frequency) {
@@ -10500,15 +10686,15 @@ void PlayerVideoRenderer::PublishPacingStatus() noexcept {
                 OutputDebugStringA("3FP: VRR reclassified to Active; off-vblank path re-engaged.\n");
             }
         }
-        if (window_ != nullptr && IsWindow(window_)) {
-            const auto monitorNow = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+        if (probeWindow != nullptr && IsWindow(probeWindow)) {
+            const auto monitorNow = MonitorFromWindow(probeWindow, MONITOR_DEFAULTTONEAREST);
             if (monitorNow != nullptr &&
                 monitorNow != outputMonitor_.load(std::memory_order_acquire)) {
                 // No wndproc subclass: keep the declared rate fresh until the
                 // next EnsureSwapChain observes the move and rebuilds the chain.
                 // The rate is atomic now; this query is outside timedTextMutex_.
                 presentationFrameRate_.store(
-                    DetectDisplayRefreshRate(window_), std::memory_order_release);
+                    DetectDisplayRefreshRate(probeWindow), std::memory_order_release);
             }
         }
         const auto declared =
@@ -10520,7 +10706,7 @@ void PlayerVideoRenderer::PublishPacingStatus() noexcept {
         // declared rate is the correct bound in that mode.
         if (!VrrActive() && measured > 0.0 && declared > 0.0 &&
             std::fabs(measured - declared) / declared > 0.05) {
-            const auto fresh = static_cast<double>(DetectDisplayRefreshRate(window_));
+            const auto fresh = static_cast<double>(DetectDisplayRefreshRate(probeWindow));
             if (fresh > 0.0 && fresh !=
                 static_cast<double>(presentationFrameRate_.load(std::memory_order_acquire))) {
                 presentationFrameRate_.store(static_cast<float>(fresh),
@@ -10545,7 +10731,8 @@ void PlayerVideoRenderer::PublishPacingStatus() noexcept {
         pacingBypass_.store(1, std::memory_order_release);
         return;
     }
-    if (tearingRequested_.load(std::memory_order_acquire) &&
+    if (swapAllowTearing_.load(std::memory_order_acquire) &&
+        tearingRequested_.load(std::memory_order_acquire) &&
         paceFloorHz_.load(std::memory_order_acquire) > 0.0) {
         // Tearing-on-pace-floor variant: the host requested tearing and the pacer
         // is holding a floor, so this layer stands down and lets the flip go out
@@ -10562,7 +10749,7 @@ void PlayerVideoRenderer::PublishPacingStatus() noexcept {
         pacingBypass_.store(3, std::memory_order_release);
         return;
     }
-    if (window_ == nullptr ||
+    if (probeWindow == nullptr ||
         presentationFrameRate_.load(std::memory_order_acquire) <= 0.0f) {
         // 上限不可用：没有输出窗口（无头/剪辑播放），或者声明刷新率取不到。这时排程只能
         // 走 FrameRateBoundHz 那条 fallback，等于面板那一半也没有。
@@ -11361,7 +11548,8 @@ FFFResult PlayerVideoRenderer::PresentCurrentFrame(IDXGISwapChain4* chain,
             static_cast<std::int64_t>(frameStatistics.PresentCount), renderedVideoGeneration,
             statisticsResult == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || FAILED(statisticsResult));
     UpdateVrrWatchdog(static_cast<std::int64_t>(frameStatistics.SyncRefreshCount),
-        static_cast<std::int64_t>(frameStatistics.PresentCount));
+        static_cast<std::int64_t>(frameStatistics.PresentCount), QpcNowValue(),
+        SUCCEEDED(statisticsResult));
     presentedVideoGeneration_.store(renderedVideoGeneration);
     const auto previous = countedVideoGeneration_.exchange(renderedVideoGeneration);
     if (renderedVideoGeneration != 0 && renderedVideoGeneration != previous)

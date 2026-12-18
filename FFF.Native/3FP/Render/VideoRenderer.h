@@ -3,6 +3,7 @@
 #include "3FP/Api/FFF.Player.Api.h"
 #include "3FP/Hdr/HdrProcessor.h"
 #include "3FP/Render/VideoShaderSettings.h"
+#include "3FP/Render/VrrPolicy.h"
 #include "3FP/Render/CudaD3D11Interop.h"
 
 #include <array>
@@ -193,10 +194,11 @@ public:
     // Presentation policy toggle (PlayerApi exports FFF3FP_SetPresentConfig).
     FFFResult SetPresentConfig(bool enableTearing) noexcept;
     // Explicit variable-refresh policy (PlayerApi exports FFF3FP_SetVrrConfig).
-    // DXGI has no reliable display-side VRR query, so this is host/user opt-in:
-    // when enabled and the chain carries ALLOW_TEARING, video presents use
-    // SyncInterval 0 and the queue is kept at one frame in flight. On a display
-    // that is not actually VRR-capable this would tear, hence off by default.
+    // The host requests the automatic policy: driver-managed G-SYNC/G-SYNC
+    // Compatible first, then an explicitly enabled Windows VRR route. When
+    // enabled and the chain carries ALLOW_TEARING, video presents use
+    // SyncInterval 0 and the queue is kept at one frame in flight. If neither
+    // route is proven, the presenter remains on the vblank-clamped path.
     FFFResult SetVrrEnabled(bool enable) noexcept;
     // Read-only VRR state classification (FFF3FPVrrState). Filled into the pacing status.
     std::uint32_t VrrState() const noexcept;
@@ -559,27 +561,26 @@ public:
     std::uint32_t HdrMetadataSource() const noexcept;
 
 private:
-    bool VrrActive() const noexcept {
-        if (!vrrRequested_.load(std::memory_order_acquire)) return false;
-        if (!swapAllowTearing_) return false;
-        // Explicit possible=0 rejects; Unknown accepts the request but must NOT go off-vblank.
-        if (vrrCapabilityKnown_.load(std::memory_order_acquire) &&
-            !vrrPossible_.load(std::memory_order_acquire)) return false;
-        if (vrrWatchdogDowngraded_.load(std::memory_order_acquire)) return false;
-        // Tight gate: only a driver-confirmed Active state may tear. OsOff / DriverOff /
-        // Unsupported / Unknown all stay on Present(1,0). A stale enabled bit must not
-        // refuse the request, but neither may an unconfirmed state take the off-vblank path.
-        if (ClassifyVrrState() != FFF3FP_VRR_STATE_ACTIVE) return false;
-        return true;
+    bool VrrActiveForTearingCapability(const bool allowTearing) const noexcept {
+        return allowTearing && vrrRequested_.load(std::memory_order_acquire) &&
+            !vrrWatchdogDowngraded_.load(std::memory_order_acquire) &&
+            FFFVrrPolicy::VariableRefreshPathReady(
+                vrrCapabilitySnapshot_.load(std::memory_order_acquire));
     }
-    // Re-read NVAPI + OS capability for the window's monitor and cache the bits. Called
-    // under deviceMutex_ on the API/session thread.
+    bool VrrActive() const noexcept {
+        // Only a driver-confirmed or explicitly OS-enabled VRR route may tear.
+        // OsOff / DriverOff / Unsupported / Unknown all stay on Present(1,0).
+        return VrrActiveForTearingCapability(swapAllowTearing_.load(std::memory_order_acquire));
+    }
+    // Re-read NVAPI + OS capability for the atomically published probe window. Probe calls
+    // are serialized independently of deviceMutex_ so the presenter never races SetWindow.
     void ProbeVrrCapabilityLocked() noexcept;
     // Map the cached capability/driver/OS bits to an FFF3FPVrrState value.
     std::uint32_t ClassifyVrrState() const noexcept;
     // Presenter-thread watchdog: stall detection over the present-count window. One-way
     // downgrade only; no automatic re-upgrade.
-    void UpdateVrrWatchdog(std::int64_t syncRefreshCount, std::int64_t presentCount) noexcept;
+    void UpdateVrrWatchdog(std::int64_t syncRefreshCount, std::int64_t presentCount,
+        std::int64_t sampleQpc, bool statisticsValid) noexcept;
     // TrueHDR follows the colour mode unless the host explicitly opts out:
     // SetColorMode(MapToHdr) is the HDR switch, so it must not also require a
     // separate SetVideoAutoHdr(Auto) call. An explicit SetVideoAutoHdr(Off)
@@ -1159,24 +1160,24 @@ private:
     // when this is set and the chain actually carries ALLOW_TEARING.
     std::atomic<bool> vrrRequested_{ false };
     // ---- VRR capability / watchdog state ----
-    // Capability probe result, refreshed lazily on first SetVrrEnabled and chain creation.
-    // known=false means no source could be read: fail-open (do not reject), but the state
-    // bit stays Unknown so the missing evidence stays visible.
-    std::atomic<bool> vrrCapabilityKnown_{ false };
-    std::atomic<bool> vrrPossible_{ false };
-    std::atomic<bool> vrrRequestedDriver_{ false };
-    std::atomic<bool> vrrEnabledDriver_{ false };
-    std::atomic<bool> vrrInVrrMode_{ false };
-    std::atomic<bool> osVrrKnown_{ false };
-    std::atomic<bool> osVrrOn_{ false };
+    // A single atomic publication prevents readers from combining capability bits from
+    // different probes. Probe requests have their own lock; SetWindow publishes only the
+    // HWND needed to resolve the monitor, avoiding a presenter/session-thread data race.
+    std::atomic<std::uint32_t> vrrCapabilitySnapshot_{ 0 };
+    std::atomic<HWND> vrrProbeWindow_{ nullptr };
+    std::mutex vrrProbeMutex_;
     // Watchdog is on by default; FFF3FP_VRR_WATCHDOG=0 turns it off. It runs only in the
     // Active state, gates every verdict on a count-ratio health check, downgrades one-way
     // only, and never re-upgrades. Junk/unhealthy count samples are skipped and never trip it.
     std::atomic<bool> vrrWatchdogEnabled_{ true };
     std::atomic<bool> vrrWatchdogDowngraded_{ false };
-    // Presenter-thread-only watchdog streak and last-count pair.
+    // Set by the session/API thread and consumed by the presenter thread. The
+    // counters below are intentionally presenter-thread-only.
+    std::atomic<bool> vrrWatchdogResetRequested_{ false };
+    // Presenter-thread-only watchdog streak and last-count/QPC sample.
     std::int64_t watchdogLastSync_ = -1;
     std::int64_t watchdogLastPresent_ = -1;
+    std::int64_t watchdogLastQpc_ = -1;
     std::uint32_t watchdogStreak_ = 0;
     // Last periodic VRR capability reprobe, QPC ticks; lets a later G-SYNC/OS toggle
     // reclassify OFF -> Active without restarting playback.

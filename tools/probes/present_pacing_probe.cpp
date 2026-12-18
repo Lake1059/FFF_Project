@@ -107,7 +107,7 @@ void PumpFor(HWND hwnd, int ms) {
 }
 
 FFF3FPSnapshot ReadSnapshot(FFF3FPHandle player) {
-    FFF3FPSnapshot s{}; s.size = sizeof(s); s.version = 23;
+    FFF3FPSnapshot s{}; s.size = sizeof(s); s.version = FFF3FP_SNAPSHOT_VERSION;
     FFF3FP_GetSnapshot(player, &s);
     return s;
 }
@@ -287,7 +287,14 @@ int main(int argc, char** argv) {
         std::printf("会话未进入 Ready/Playing（state=%d）\n", static_cast<int>(readyState));
         return 2;
     }
-    if (tearing) FFF3FP_SetPresentConfig(player, 1);
+    if (tearing) {
+        // SetPresentConfig exercises the adaptive pace-floor tearing arm;
+        // SetVrrConfig is the explicit steady-state G-SYNC/VRR request.  The
+        // probe must set both so its tearing arm can also validate the real
+        // variable-refresh route when the display/driver allows it.
+        FFF3FP_SetPresentConfig(player, 1);
+        FFF3FP_SetVrrConfig(player, 1);
+    }
     if (FFF3FP_Play(player) != FFFResult::Success) { std::printf("Play 失败\n"); return 2; }
     PumpFor(hwnd, 600);   // 让首帧落地，并给出两次交换链帧统计（实测面板周期要两个采样才反解得出）
 
