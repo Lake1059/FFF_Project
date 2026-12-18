@@ -141,7 +141,7 @@ Friend NotInheritable Class HrtfQuiz
     End Function
 
     Private Shared Function MakeButton(title As String, Optional primary As Boolean = False) As ModernButton
-        Return New ModernButton With {
+        Return New KeyboardActivatableButton With {
             .AutoSize = False, .BackColor = Color.Transparent,
             .BackColor1 = If(primary, Accent, Surface), .BorderColor = Color.Transparent,
             .BorderRadius = 5, .BorderSize = 0, .Dock = DockStyle.Fill,
@@ -180,6 +180,32 @@ Friend NotInheritable Class HrtfQuiz
             If child.HasChildren Then AssignTabOrder(child, index)
         Next
     End Sub
+
+    Private NotInheritable Class KeyboardActivatableButton
+        Inherits ModernButton
+
+        Friend Sub Activate()
+            MyBase.OnClick(EventArgs.Empty)
+        End Sub
+    End Class
+
+    Private Function KeyboardTarget() As Control
+        Dim focused = FindFocusedControl(Me)
+        If focused IsNot Nothing Then Return focused
+        If TypeOf ActiveControl Is ModernButton OrElse TypeOf ActiveControl Is ModernCheckBox Then Return ActiveControl
+        Return Nothing
+    End Function
+
+    Private Shared Function FindFocusedControl(parent As Control) As Control
+        For Each child As Control In parent.Controls
+            If child.Focused Then Return child
+            If child.ContainsFocus Then
+                Dim nested = FindFocusedControl(child)
+                If nested IsNot Nothing Then Return nested
+            End If
+        Next
+        Return Nothing
+    End Function
 
     Private Async Sub Prepare(sender As Object, e As EventArgs) Handles Me.Shown
         Try
@@ -285,11 +311,42 @@ Friend NotInheritable Class HrtfQuiz
         MyBase.OnFormClosed(e)
     End Sub
 
+    Private Sub CancelAndClose()
+        ReleasePlayback()
+        DialogResult = DialogResult.Cancel
+        Close()
+    End Sub
+
+    Protected Overrides Function ProcessCmdKey(ByRef msg As Message, keyData As Keys) As Boolean
+        Dim keyCode = keyData And Keys.KeyCode
+        If keyCode = Keys.Escape Then
+            CancelAndClose()
+            Return True
+        End If
+
+        If keyCode = Keys.Space OrElse keyCode = Keys.Enter Then
+            Dim target = KeyboardTarget()
+            If target IsNot Nothing AndAlso target.Enabled Then
+                Dim button = TryCast(target, KeyboardActivatableButton)
+                If button IsNot Nothing Then
+                    button.Activate()
+                    Return True
+                End If
+
+                Dim choice = TryCast(target, ModernCheckBox)
+                If choice IsNot Nothing AndAlso answers.Concat(ratings).Contains(choice) Then
+                    choice.Checked = True
+                    Return True
+                End If
+            End If
+        End If
+
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
+
     Protected Overrides Function ProcessDialogKey(keyData As Keys) As Boolean
         If (keyData And Keys.KeyCode) = Keys.Escape Then
-            ReleasePlayback()
-            DialogResult = DialogResult.Cancel
-            Close()
+            CancelAndClose()
             Return True
         End If
         Return MyBase.ProcessDialogKey(keyData)

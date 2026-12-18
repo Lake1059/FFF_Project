@@ -165,7 +165,8 @@ Friend NotInheritable Class 声航设备处理
     End Function
 
     Private Sub 调整布局(sender As Object, e As EventArgs)
-        Dim available = Math.Max(120, 内容.ClientSize.Width - 内容.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth)
+        Dim 最小宽度 = LogicalToDeviceUnits(120)
+        Dim available = Math.Max(最小宽度, 内容.ClientSize.Width - 内容.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth)
         For Each item As Control In 内容.Controls
             If TypeOf item Is HtmlColorLabel Then
                 item.Width = available
@@ -173,9 +174,13 @@ Friend NotInheritable Class 声航设备处理
                 item.MaximumSize = New Size(available, 0)
             End If
         Next
-        Dim pathWidth = Math.Max(120, available - 230)
-        FIR路径.Width = pathWidth
-        SOFA路径.Width = pathWidth
+        Dim 预留宽度 = LogicalToDeviceUnits(230)
+        ' 内容/FlowLayoutPanel 是原生控件，ClientSize 为设备像素；ModernTextBox.Width 是逻辑单位。
+        ' 先按设备像素分配，再转换回逻辑宽度，避免高 DPI 下重复缩放或把输入框压缩到最小值。
+        Dim 路径物理宽度 = Math.Max(最小宽度, available - 预留宽度)
+        Dim 路径逻辑宽度 = Math.Max(120, CInt(Math.Floor(路径物理宽度 * 96.0F / Math.Max(96, DeviceDpi))))
+        FIR路径.Width = 路径逻辑宽度
+        SOFA路径.Width = 路径逻辑宽度
     End Sub
 
     Private Function 标签(parent As Control, text As String, Optional title As Boolean = False) As HtmlColorLabel

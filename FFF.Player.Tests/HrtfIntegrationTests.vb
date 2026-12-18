@@ -134,13 +134,61 @@ Friend Module HrtfIntegrationTests
             box.Text = merged
             window.Show()
             Application.DoEvents()
+
+            checks(0).Focus()
+            Check(checks(0).Focused, "模型复选框可通过 Tab 焦点接收键盘输入")
+            Dim checkedBeforeKeys = checks(0).Checked
+            Check(DispatchCommandKey(window, Keys.Space) AndAlso checks(0).Checked <> checkedBeforeKeys,
+                  "模型复选框 Space 应切换参测状态")
+            Check(DispatchCommandKey(window, Keys.Enter) AndAlso checks(0).Checked = checkedBeforeKeys,
+                  "模型复选框 Enter 应切换参测状态")
+
+            Dim tabTargetBefore = FindFocusedControl(window)
+            Check(DispatchDialogKey(window, Keys.Tab), "档案窗口应处理 Tab 导航")
+            Check(FindFocusedControl(window) IsNot Nothing AndAlso FindFocusedControl(window) IsNot tabTargetBefore,
+                  "Tab 应将焦点移至下一个控件")
+
             Using bitmap As New Bitmap(window.ClientSize.Width, window.ClientSize.Height)
                 window.DrawToBitmap(bitmap, New Rectangle(0, 0, bitmap.Width, bitmap.Height))
                 bitmap.Save(Path.Combine(Path.GetTempPath(), "3FP-HrtfProfiles.png"))
             End Using
-            Dim escMethod = window.GetType().GetMethod("ProcessDialogKey", BindingFlags.NonPublic Or BindingFlags.Instance)
-            Check(escMethod IsNot Nothing AndAlso CBool(escMethod.Invoke(window, New Object() {Keys.Escape})) AndAlso window.IsDisposed,
-                  "档案窗口 Esc 应关闭窗口")
+            Dim listenersField = window.GetType().GetField("_listeners", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Dim listeners = TryCast(listenersField.GetValue(window), LakeUI.ModernComboBox)
+            Check(listeners IsNot Nothing, "档案听者下拉框")
+            listeners.Focus()
+            Check(DispatchCommandKey(window, Keys.Escape) AndAlso window.IsDisposed,
+                  "子控件焦点下的 Esc 应关闭档案窗口")
+        End Using
+
+        Using applyWindow As New HrtfProfiles(Function() IntPtr.Zero)
+            Dim applyButton = FindButton(applyWindow, "将高亮模型写入草稿")
+            Check(applyButton IsNot Nothing, "档案草稿按钮")
+            Dim enterDispatched = False
+            Dim applyFocused = False
+            AddHandler applyWindow.Shown, Sub()
+                                              applyButton.Focus()
+                                              applyFocused = applyButton.Focused
+                                              enterDispatched = DispatchCommandKey(applyWindow, Keys.Enter)
+                                          End Sub
+            applyWindow.ShowDialog()
+            Check(applyFocused, "草稿按钮可获得 Tab 焦点")
+            Check(enterDispatched, "草稿按钮 Enter 应被本地键盘适配处理")
+            Check(applyWindow.SelectedModel IsNot Nothing, "草稿按钮 Enter 应执行草稿选择")
+            Check(applyWindow.DialogResult = DialogResult.OK AndAlso Not applyWindow.Visible,
+                  "草稿按钮 Enter 应完成并关闭档案窗口")
+        End Using
+
+        Using closeWindow As New HrtfProfiles(Function() IntPtr.Zero)
+            Dim closeButton = FindButton(closeWindow, "关闭")
+            Check(closeButton IsNot Nothing, "档案关闭按钮")
+            Dim spaceDispatched = False
+            AddHandler closeWindow.Shown, Sub()
+                                              closeButton.Focus()
+                                              spaceDispatched = DispatchCommandKey(closeWindow, Keys.Space)
+                                          End Sub
+            closeWindow.ShowDialog()
+            Check(spaceDispatched AndAlso closeWindow.DialogResult = DialogResult.Cancel AndAlso Not closeWindow.Visible,
+                  "关闭按钮 Space 应关闭档案窗口")
         End Using
 
         Dim candidateModel As New HrtfModel With {
@@ -165,11 +213,73 @@ Friend Module HrtfIntegrationTests
             Check(answers(1).Checked, "评分组勾选不得清除答案组")
             ratings(1).Checked = True
             Check(Not ratings(0).Checked AndAlso ratings(1).Checked AndAlso answers(1).Checked, "评分组内部互斥且与答案组隔离")
-            Dim quizEsc = quiz.GetType().GetMethod("ProcessDialogKey", BindingFlags.NonPublic Or BindingFlags.Instance)
-            Check(quizEsc IsNot Nothing AndAlso CBool(quizEsc.Invoke(quiz, New Object() {Keys.Escape})) AndAlso quiz.IsDisposed,
-                  "盲测窗口 Esc 应退出并释放试听")
+
+            Dim heardField = quiz.GetType().GetField("heard", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Dim heard = TryCast(heardField.GetValue(quiz), Boolean())
+            Check(heard IsNot Nothing, "盲测试听状态")
+            Array.Fill(heard, True)
+            quiz.GetType().GetField("busy", BindingFlags.NonPublic Or BindingFlags.Instance).SetValue(quiz, False)
+            quiz.GetType().GetMethod("UpdateButtons", BindingFlags.NonPublic Or BindingFlags.Instance).Invoke(quiz, Nothing)
+
+            quiz.ActiveControl = answers(0)
+            Check(DispatchCommandKey(quiz, Keys.Space) AndAlso answers(0).Checked,
+                  "答案单选框 Space 应选择答案")
+            quiz.ActiveControl = answers(1)
+            Check(DispatchCommandKey(quiz, Keys.Enter) AndAlso answers(1).Checked AndAlso Not answers(0).Checked,
+                  "答案单选框 Enter 应选择答案并保持单选互斥")
+            quiz.ActiveControl = ratings(0)
+            Check(DispatchCommandKey(quiz, Keys.Space) AndAlso ratings(0).Checked AndAlso answers(1).Checked,
+                  "评分单选框 Space 应选择评分且不影响答案组")
+            quiz.ActiveControl = ratings(1)
+            Check(DispatchCommandKey(quiz, Keys.Enter) AndAlso ratings(1).Checked AndAlso Not ratings(0).Checked AndAlso answers(1).Checked,
+                  "评分单选框 Enter 应保持组内互斥和组间隔离")
+
+            Dim submit = TryCast(quiz.GetType().GetField("submitButton", BindingFlags.NonPublic Or BindingFlags.Instance).GetValue(quiz), LakeUI.ModernButton)
+            Check(submit IsNot Nothing, "盲测提交按钮")
+            quiz.ActiveControl = submit
+            Check(DispatchCommandKey(quiz, Keys.Enter) AndAlso Not answers.Any(Function(a) a.Checked) AndAlso
+                  Not ratings.Any(Function(r) r.Checked), "提交按钮 Enter 应提交并进入下一题")
+
+            quiz.ActiveControl = answers(0)
+            Check(DispatchCommandKey(quiz, Keys.Escape) AndAlso quiz.IsDisposed AndAlso
+                  CBool(quiz.GetType().GetField("released", BindingFlags.NonPublic Or BindingFlags.Instance).GetValue(quiz)),
+                  "子控件焦点下的 Esc 应退出盲测并释放试听")
         End Using
     End Sub
+
+    Private Function DispatchCommandKey(form As Form, key As Keys) As Boolean
+        Dim method = form.GetType().GetMethod("ProcessCmdKey", BindingFlags.NonPublic Or BindingFlags.Instance)
+        Check(method IsNot Nothing, "表单键盘命令入口")
+        Dim keyMessage As Message = Message.Create(form.Handle, &H100, New IntPtr(CInt(key)), IntPtr.Zero)
+        Dim arguments As Object() = {keyMessage, key}
+        Return CBool(method.Invoke(form, arguments))
+    End Function
+
+    Private Function DispatchDialogKey(form As Form, key As Keys) As Boolean
+        Dim method = form.GetType().GetMethod("ProcessDialogKey", BindingFlags.NonPublic Or BindingFlags.Instance)
+        Check(method IsNot Nothing, "表单对话键入口")
+        Return CBool(method.Invoke(form, New Object() {key}))
+    End Function
+
+    Private Function FindFocusedControl(parent As Control) As Control
+        For Each child As Control In parent.Controls
+            If child.Focused Then Return child
+            If child.ContainsFocus Then
+                Dim nested = FindFocusedControl(child)
+                If nested IsNot Nothing Then Return nested
+            End If
+        Next
+        Return Nothing
+    End Function
+
+    Private Function FindButton(parent As Control, caption As String) As LakeUI.ModernButton
+        For Each child As Control In parent.Controls
+            If TypeOf child Is LakeUI.ModernButton AndAlso child.Text = caption Then Return DirectCast(child, LakeUI.ModernButton)
+            Dim nested = FindButton(child, caption)
+            If nested IsNot Nothing Then Return nested
+        Next
+        Return Nothing
+    End Function
 
     Private Sub CheckInvalid(library As HrtfLibrary, id As String, report As String, abxReport As String)
         Check(Not library.VerifyModel(id), "失效模型仍通过校验")

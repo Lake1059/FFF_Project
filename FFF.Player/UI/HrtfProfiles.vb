@@ -153,7 +153,7 @@ Friend NotInheritable Class HrtfProfiles
     Private Function CommandButton(caption As String, action As Action,
                                    Optional primary As Boolean = False, Optional width As Integer = 0) As ModernButton
         If width <= 0 Then width = Math.Max(84, 24 + caption.Length * 14)
-        Dim button As New ModernButton With {
+        Dim button As New KeyboardActivatableButton With {
             .AutoSize = False, .Size = New Size(width, 32), .BackColor = Color.Transparent,
             .BackColor1 = If(primary, Accent, Surface), .BorderColor = Color.Transparent,
             .BorderRadius = 5, .BorderSize = 0, .ForeColor = If(primary, Color.White, Ink),
@@ -174,14 +174,7 @@ Friend NotInheritable Class HrtfProfiles
         AddHandler check.Click, Sub()
                                       Dim updateDetails = _highlightedModel Is Nothing OrElse _highlightedModel.Id <> model.Id
                                       SetHighlightedModel(model, updateDetails)
-                                  End Sub
-        AddHandler check.KeyDown, Sub(sender As Object, e As KeyEventArgs)
-                                      If e.KeyCode <> Keys.Enter Then Return
-                                      Dim updateDetails = _highlightedModel Is Nothing OrElse _highlightedModel.Id <> model.Id
-                                      SetHighlightedModel(model, updateDetails)
-                                      e.Handled = True
-                                      e.SuppressKeyPress = True
-                                  End Sub
+                                   End Sub
         AddHandler check.CheckedChanged, Sub() ApplyHighlightVisual(check)
         ApplyHighlightVisual(check)
         Return check
@@ -426,10 +419,72 @@ Friend NotInheritable Class HrtfProfiles
         End Using
     End Sub
 
+    Private NotInheritable Class KeyboardActivatableButton
+        Inherits ModernButton
+
+        Friend Sub Activate()
+            MyBase.OnClick(EventArgs.Empty)
+        End Sub
+    End Class
+
+    Private Function KeyboardTarget() As Control
+        Dim focused = FindFocusedControl(Me)
+        If focused IsNot Nothing Then Return focused
+        If TypeOf ActiveControl Is ModernButton OrElse TypeOf ActiveControl Is ModernCheckBox Then Return ActiveControl
+        Return Nothing
+    End Function
+
+    Private Shared Function FindFocusedControl(parent As Control) As Control
+        For Each child As Control In parent.Controls
+            If child.Focused Then Return child
+            If child.ContainsFocus Then
+                Dim nested = FindFocusedControl(child)
+                If nested IsNot Nothing Then Return nested
+            End If
+        Next
+        Return Nothing
+    End Function
+
+    Private Sub CancelAndClose()
+        DialogResult = DialogResult.Cancel
+        Close()
+    End Sub
+
+    Protected Overrides Function ProcessCmdKey(ByRef msg As Message, keyData As Keys) As Boolean
+        Dim keyCode = keyData And Keys.KeyCode
+        If keyCode = Keys.Escape Then
+            CancelAndClose()
+            Return True
+        End If
+
+        If keyCode = Keys.Space OrElse keyCode = Keys.Enter Then
+            Dim target = KeyboardTarget()
+            If target IsNot Nothing AndAlso target.Enabled Then
+                Dim button = TryCast(target, KeyboardActivatableButton)
+                If button IsNot Nothing Then
+                    button.Activate()
+                    Return True
+                End If
+
+                Dim check = TryCast(target, ModernCheckBox)
+                If check IsNot Nothing AndAlso _modelChecks.Contains(check) Then
+                    check.Checked = Not check.Checked
+                    Dim model = TryCast(check.Tag, HrtfModel)
+                    If model IsNot Nothing Then
+                        Dim updateDetails = _highlightedModel Is Nothing OrElse _highlightedModel.Id <> model.Id
+                        SetHighlightedModel(model, updateDetails)
+                    End If
+                    Return True
+                End If
+            End If
+        End If
+
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
+
     Protected Overrides Function ProcessDialogKey(keyData As Keys) As Boolean
         If (keyData And Keys.KeyCode) = Keys.Escape Then
-            DialogResult = DialogResult.Cancel
-            Close()
+            CancelAndClose()
             Return True
         End If
         Return MyBase.ProcessDialogKey(keyData)

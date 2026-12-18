@@ -9,6 +9,7 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 渲染 As 声航渲染接口
     Friend ReadOnly 场景页控件 As New 声航场景页()
     Private ReadOnly 根布局 As New TableLayoutPanel()
+    Private ReadOnly 场景元素布局 As New TableLayoutPanel()
     Private ReadOnly 标题区 As New LakeUI.ModernPanel()
     Private ReadOnly 标题文案 As New Label()
     Private ReadOnly 说明文案 As New Label()
@@ -295,14 +296,13 @@ Friend NotInheritable Class Form声航
 
     ''' <summary>IAMF 对象编辑抽屉：只有可调元素时才出现在右栏底部。</summary>
     Private Sub 构建场景元素编辑器()
-        Dim 布局 As New TableLayoutPanel With {
-            .Dock = DockStyle.Fill,
-            .Margin = New Padding(0),
-            .Padding = New Padding(14, 8, 14, 10),
-            .BackColor = Color.FromArgb(24, 24, 24),
-            .ColumnCount = 1,
-            .RowCount = 8
-        }
+        Dim 布局 = 场景元素布局
+        布局.Dock = DockStyle.Fill
+        布局.Margin = New Padding(0)
+        布局.Padding = New Padding(14, 8, 14, 10)
+        布局.BackColor = Color.FromArgb(24, 24, 24)
+        布局.ColumnCount = 1
+        布局.RowCount = 8
         布局.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
         布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 30.0F))
         布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 76.0F))
@@ -1161,6 +1161,18 @@ Friend NotInheritable Class Form声航
             AutoScaleDimensions = New SizeF(96.0F, 96.0F)
             PerformAutoScale()
         End If
+        更新场景监听行高()
+    End Sub
+
+    Protected Overrides Sub OnDpiChanged(e As DpiChangedEventArgs)
+        MyBase.OnDpiChanged(e)
+        更新场景监听行高()
+    End Sub
+
+    Private Sub 更新场景监听行高()
+        If 场景元素布局.RowStyles.Count <= 2 Then Return
+        场景元素布局.RowStyles(2).Height = LogicalToDeviceUnits(30)
+        场景元素布局.PerformLayout()
     End Sub
 
     Protected Overrides Sub Dispose(disposing As Boolean)

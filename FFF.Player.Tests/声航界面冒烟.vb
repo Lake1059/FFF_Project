@@ -3,6 +3,7 @@ Imports System.Drawing
 Imports System.Drawing.Imaging
 Imports System.IO
 Imports System.Runtime.InteropServices
+Imports System.Reflection
 Imports System.Text
 Imports System.Text.Json
 Imports System.Threading
@@ -431,6 +432,7 @@ Friend Module 声航界面冒烟
             监听窗口.刷新场景()
             监听窗口.元素列表.SelectedIndex = 0
             Application.DoEvents()
+            失败 += 验证内部Dpi布局(监听窗口)
             If Not 监听窗口.独奏开关.Enabled OrElse Not 监听窗口.静音开关.Enabled Then
                 Console.WriteLine("FAIL 场景页：元素监听能力没有落到 Solo/Mute")
                 失败 += 1
@@ -472,6 +474,7 @@ Friend Module 声航界面冒烟
             Application.DoEvents()
             渲染窗口.刷新场景()
             Application.DoEvents()
+            失败 += 验证内部Dpi布局(渲染窗口)
 
             If Not 渲染窗口.渲染页控件.低音开关.Enabled Then
                 Console.WriteLine("FAIL 渲染页：能力位允许时低音管理应可用")
@@ -718,6 +721,64 @@ Friend Module 声航界面冒烟
             导航.SelectedIndex = 0
             Application.DoEvents()
         End If
+        Return 失败
+    End Function
+
+    ''' <summary>检查内部 LakeUI/native 混合容器的实际设备像素边界，覆盖 DPI 缩放后仍可操作。</summary>
+    Private Function 验证内部Dpi布局(窗口 As Form声航) As Integer
+        Dim 失败 As Integer = 0
+        Dim 页面 = 窗口.场景页控件
+        If 页面.元素宿主.Visible AndAlso 页面.元素宿主.Controls.Count > 0 Then
+            Dim table = TryCast(页面.元素宿主.Controls(0), TableLayoutPanel)
+            If table Is Nothing Then
+                Console.WriteLine("FAIL 场景元素抽屉没有 TableLayoutPanel")
+                失败 += 1
+            Else
+                Dim tableContent = New Rectangle(Point.Empty, table.ClientSize)
+                For Each child As Control In table.Controls
+                    If child.Visible AndAlso Not tableContent.Contains(child.Bounds) Then
+                        Console.WriteLine($"FAIL 场景抽屉控件越界：{child.GetType().Name}={child.Bounds} 容器={tableContent}")
+                        失败 += 1
+                    End If
+                    If TypeOf child Is FlowLayoutPanel Then
+                        Dim row = DirectCast(child, FlowLayoutPanel)
+                        For Each nested As Control In row.Controls
+                            Dim rowContent = New Rectangle(Point.Empty, row.ClientSize)
+                            If nested.Visible AndAlso Not rowContent.Contains(nested.Bounds) Then
+                                Console.WriteLine($"FAIL 场景抽屉行控件越界：{nested.GetType().Name}={nested.Bounds} 行={rowContent}")
+                                失败 += 1
+                            End If
+                        Next
+                    End If
+                Next
+            End If
+        End If
+
+        If 窗口.设备页控件 IsNot Nothing Then
+            For Each fieldName In New String() {"FIR路径", "SOFA路径"}
+                Dim field = 窗口.设备页控件.GetType().GetField(fieldName, BindingFlags.NonPublic Or BindingFlags.Instance)
+                Dim path = If(field Is Nothing, Nothing, TryCast(field.GetValue(窗口.设备页控件), Control))
+                If path Is Nothing OrElse path.Parent Is Nothing OrElse
+                   Not New Rectangle(Point.Empty, DirectCast(path.Parent, Control).ClientSize).Contains(path.Bounds) Then
+                    Dim boundsText = If(path Is Nothing, "Nothing", path.Bounds.ToString())
+                    Dim parentText = If(path Is Nothing OrElse path.Parent Is Nothing, "Nothing", New Rectangle(Point.Empty, path.Parent.ClientSize).ToString())
+                    Console.WriteLine($"FAIL {fieldName} 路径框越界：控件={boundsText} 父容器={parentText}")
+                    失败 += 1
+                End If
+            Next
+        End If
+
+        Dim render = 窗口.渲染页控件
+        For Each card As Control In render.Controls
+            If Not card.Visible OrElse Not TypeOf card Is LakeUI.ModernPanel Then Continue For
+            Dim cardClient = New Rectangle(Point.Empty, DirectCast(card, Control).ClientSize)
+            For Each child As Control In card.Controls
+                If child.Visible AndAlso Not cardClient.Contains(child.Bounds) Then
+                    Console.WriteLine($"FAIL 渲染卡片控件越界：{child.GetType().Name}={child.Bounds} 卡片={cardClient}")
+                    失败 += 1
+                End If
+            Next
+        Next
         Return 失败
     End Function
 

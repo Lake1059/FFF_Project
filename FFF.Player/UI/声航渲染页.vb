@@ -1404,94 +1404,86 @@ Friend NotInheritable Class 声航渲染页
        重置响度.Enabled = 启用
         If Not 启用 Then 更新扬声器可用性()
    End Sub
-   ''' <summary>卡片、行与文本都按当前宽度重新摆放；滚动由 ModernPanel 自己处理。</summary>
-   Private Sub 重新布局()
-       If 页标题 Is Nothing Then Return
-       SuspendLayout()
-       Try
-           Dim 边 = 缩放(边距)
-           Dim 宽 = Math.Max(缩放(600), ClientSize.Width - 边 * 2 - 缩放(10))
-           页标题.Location = New Point(边, 缩放(18))
-           恢复默认.Location = New Point(ClientSize.Width - 边 - 恢复默认.Width, 缩放(16))
-           Dim 工具Y = 缩放(90)
-           导出按钮.Location = New Point(ClientSize.Width - 边 - 导出按钮.Width, 工具Y)
-           导入按钮.Location = New Point(导出按钮.Left - 缩放(6) - 导入按钮.Width, 工具Y)
-           槽B按钮.Location = New Point(导入按钮.Left - 缩放(8) - 槽B按钮.Width, 工具Y)
-           槽A按钮.Location = New Point(槽B按钮.Left - 缩放(4) - 槽A按钮.Width, 工具Y)
-           预设.Location = New Point(槽A按钮.Left - 缩放(8) - 缩放(132), 工具Y)
-           预设.Size = New Size(缩放(132), 缩放(32))
-           页说明.Location = New Point(边, 缩放(52))
-           页说明.MaximumSize = New Size(宽, 0)
-           端点标签.Location = New Point(边, 缩放(96))
-           内容标签.Location = New Point(边, 缩放(118))
-           Dim y = 缩放(150)
-           For Each 卡 In 卡片集合
-               Dim 卡宽 = 宽
-               Dim 首行 = 缩放(If(卡.开关 IsNot Nothing, 106, 74))
-               Dim 内容高 As Integer = 0
-               For Each 项 In 卡.项
-                   内容高 += 缩放(项.高度)
-               Next
-               卡.高度 = 首行 + 内容高 + 缩放(14)
-               卡.面板.Location = New Point(边, y)
-               卡.面板.Size = New Size(卡宽, 卡.高度)
-               卡.面板.SuspendLayout()
-               卡.标题.Location = New Point(缩放(18), 缩放(14))
-               卡.说明.Location = New Point(缩放(18), 缩放(40))
-               卡.说明.MaximumSize = New Size(卡宽 - 缩放(36), 0)
-               If 卡.开关 IsNot Nothing Then 卡.开关.Location = New Point(缩放(18), 缩放(68))
-               Dim 行Y = 首行
-               For Each 项 In 卡.项
-                   If 项.名称 IsNot Nothing Then
-                       项.名称.Location = New Point(缩放(18), 行Y + 缩放(9))
-                       项.名称.Size = New Size(缩放(150), 缩放(26))
-                   End If
-                   Select Case 项.类型
-                       Case 项类型.滑条
-                           项.控件.Location = New Point(缩放(172), 行Y + 缩放(2))
-                           项.控件.Size = New Size(Math.Max(缩放(180), 卡宽 - 缩放(192)), 缩放(38))
-                       Case 项类型.下拉
-                           项.控件.Location = New Point(缩放(172), 行Y + 缩放(4))
-                           项.控件.Size = New Size(Math.Max(缩放(180), 卡宽 - 缩放(192)), 缩放(32))
-                       Case 项类型.电平
-                           项.控件.Location = New Point(缩放(120), 行Y + 缩放(5))
-                           项.控件.Size = New Size(Math.Max(缩放(140), 卡宽 - 缩放(268)), 缩放(30))
-                           If 项.值标签 IsNot Nothing Then
-                               项.值标签.Location = New Point(卡宽 - 缩放(18) - 缩放(118), 行Y + 缩放(7))
-                               项.值标签.Size = New Size(缩放(118), 缩放(26))
-                           End If
-                       Case 项类型.开关
-                           项.控件.Location = New Point(缩放(18), 行Y + 缩放(2))
-                           项.控件.Size = New Size(卡宽 - 缩放(36), 缩放(32))
-                       Case 项类型.文本
-                           项.控件.Location = New Point(缩放(18), 行Y + 缩放(4))
-                           项.控件.Size = New Size(卡宽 - 缩放(36), 缩放(22))
-                       Case 项类型.按钮
-                           Dim 按钮 = CType(项.控件, LakeUI.ModernButton)
-                           按钮.Size = New Size(缩放(92), 缩放(30))
-                           按钮.Location = New Point(卡宽 - 缩放(18) - 按钮.Width, 行Y + 缩放(4))
-                   End Select
-                   行Y += 缩放(项.高度)
-               Next
-               卡.面板.ResumeLayout(False)
-               y += 卡.高度 + 缩放(卡片间距)
-           Next
-           状态标签.Location = New Point(边, y + 缩放(34))
-           状态标签.MaximumSize = New Size(宽, 0)
-           提示标签.Location = New Point(边, y + 缩放(62))
-           提示标签.MaximumSize = New Size(宽, 0)
-       Finally
-           ResumeLayout(True)
-       End Try
-   End Sub
-   Private ReadOnly Property 比例 As Single
-       Get
-           Return DeviceDpi / 96.0F
-       End Get
-   End Property
-   Private Function 缩放(值 As Integer) As Integer
-       Return CInt(Math.Round(值 * 比例))
-   End Function
+    ''' <summary>按 ModernPanel 的逻辑坐标摆放控件；滚动由 ModernPanel 自己处理。</summary>
+    Private Sub 重新布局()
+        If 页标题 Is Nothing Then Return
+        SuspendLayout()
+        Try
+            Dim 边 = 边距
+            Dim 宽 = Math.Max(600, ClientSize.Width - 边 * 2 - 10)
+            页标题.Location = New Point(边, 18)
+            恢复默认.Location = New Point(ClientSize.Width - 边 - 恢复默认.Width, 16)
+            Dim 工具Y = 90
+            导出按钮.Location = New Point(ClientSize.Width - 边 - 导出按钮.Width, 工具Y)
+            导入按钮.Location = New Point(导出按钮.Left - 6 - 导入按钮.Width, 工具Y)
+            槽B按钮.Location = New Point(导入按钮.Left - 8 - 槽B按钮.Width, 工具Y)
+            槽A按钮.Location = New Point(槽B按钮.Left - 4 - 槽A按钮.Width, 工具Y)
+            预设.Location = New Point(槽A按钮.Left - 8 - 132, 工具Y)
+            预设.Size = New Size(132, 32)
+            页说明.Location = New Point(边, 52)
+            页说明.MaximumSize = New Size(宽, 0)
+            端点标签.Location = New Point(边, 96)
+            内容标签.Location = New Point(边, 118)
+            Dim y = 150
+            For Each 卡 In 卡片集合
+                Dim 首行 = If(卡.开关 IsNot Nothing, 106, 74)
+                Dim 内容高 As Integer = 0
+                For Each 项 In 卡.项
+                    内容高 += 项.高度
+                Next
+                卡.高度 = 首行 + 内容高 + 14
+                卡.面板.Location = New Point(边, y)
+                卡.面板.Size = New Size(宽, 卡.高度)
+                卡.面板.SuspendLayout()
+                Dim 卡宽 = 卡.面板.ClientSize.Width
+                卡.标题.Location = New Point(18, 14)
+                卡.说明.Location = New Point(18, 40)
+                卡.说明.MaximumSize = New Size(Math.Max(0, 卡宽 - 36), 0)
+                If 卡.开关 IsNot Nothing Then 卡.开关.Location = New Point(18, 68)
+                Dim 行Y = 首行
+                For Each 项 In 卡.项
+                    If 项.名称 IsNot Nothing Then
+                        项.名称.Location = New Point(18, 行Y + 9)
+                        项.名称.Size = New Size(150, 26)
+                    End If
+                    Select Case 项.类型
+                        Case 项类型.滑条
+                            项.控件.Location = New Point(172, 行Y + 2)
+                            项.控件.Size = New Size(Math.Max(180, 卡宽 - 192), 38)
+                        Case 项类型.下拉
+                            项.控件.Location = New Point(172, 行Y + 4)
+                            项.控件.Size = New Size(Math.Max(180, 卡宽 - 192), 32)
+                        Case 项类型.电平
+                            项.控件.Location = New Point(120, 行Y + 5)
+                            项.控件.Size = New Size(Math.Max(140, 卡宽 - 268), 30)
+                            If 项.值标签 IsNot Nothing Then
+                                项.值标签.Location = New Point(卡宽 - 18 - 118, 行Y + 7)
+                                项.值标签.Size = New Size(118, 26)
+                            End If
+                        Case 项类型.开关
+                            项.控件.Location = New Point(18, 行Y + 2)
+                            项.控件.Size = New Size(卡宽 - 36, 32)
+                        Case 项类型.文本
+                            项.控件.Location = New Point(18, 行Y + 4)
+                            项.控件.Size = New Size(卡宽 - 36, 22)
+                        Case 项类型.按钮
+                            Dim 按钮 = CType(项.控件, LakeUI.ModernButton)
+                            按钮.Size = New Size(92, 30)
+                            按钮.Location = New Point(卡宽 - 18 - 按钮.Width, 行Y + 4)
+                    End Select
+                    行Y += 项.高度
+                Next
+                卡.面板.ResumeLayout(False)
+                y += 卡.高度 + 卡片间距
+            Next
+            状态标签.Location = New Point(边, y + 34)
+            状态标签.MaximumSize = New Size(宽, 0)
+            提示标签.Location = New Point(边, y + 62)
+            提示标签.MaximumSize = New Size(宽, 0)
+        Finally
+            ResumeLayout(True)
+        End Try
+    End Sub
    Private Shared Function 钳制(值 As Single, 条 As LakeUI.ExcellentTrackBar) As Double
        Return Math.Clamp(CDbl(值), 条.Minimum, 条.Maximum)
    End Function
