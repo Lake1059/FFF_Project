@@ -111,6 +111,7 @@ $Suites = @(
     # ---- 需要原生库 / HTTP / 素材 / 夹具 ----
     # ApiProbeTests: 本地夹具 slow-test.mp4（相对 exe 的 ..\assets）；HTTP 用例硬编码 127.0.0.1:9。
     @{ Name = "ApiProbeTests";          Kind = "Media";   Seek = $false; LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    @{ Name = "ColorTransformPayloadTests"; Kind = "Pure"; Seek = $false; LinkLib = $true; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     # CacheSeekTests: 本地素材路径 argv[1]。
     @{ Name = "CacheSeekTests";         Kind = "Media";   Seek = $true;  LinkLib = $true;  FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("{Media}\slow-test.mp4") },
     # CommandStormTests: argv[1]=URL，argv[2]=seek 次数，argv[3]=eof/stall 子模式（缺省默认）。

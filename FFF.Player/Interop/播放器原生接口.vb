@@ -1338,7 +1338,8 @@ Friend Module 播放器原生接口
     '   调用方按"不请求合成"处理，其余通路逐位不变。
     '
     ' 结构必须与内核 FFF3FPAuxiliaryComposition 逐字段同宽同序：2×UInteger + Long +
-    '   3×UInteger + Integer = 32 字节。版本门是内核自己的 1（FFF3FP_AUXILIARY_COMPOSITION_VERSION），
+    '   2×UInteger + 3×UInteger + 3×UInteger + 5×(3×Single) + 9×Single = 120 字节。
+    ' 版本门是内核自己的 2（FFF3FP_AUXILIARY_COMPOSITION_VERSION），
     '   不是 PlayerApiVersion —— 这一面按"同版本号内追加"演进，版本号归它自己所有。
     <StructLayout(LayoutKind.Sequential)>
     Friend Structure 原生辅层合成
@@ -1346,12 +1347,34 @@ Friend Module 播放器原生接口
         Public 版本 As UInteger
         Public 帧序号 As Long
         Public 是否启用 As UInteger
-        Public 残差中心 As UInteger
-        Public 残差移位 As Integer
-        Public 最大值 As UInteger
+        Public 保留 As UInteger
+        Public NLQ有效Y As UInteger
+        Public NLQ有效U As UInteger
+        Public NLQ有效V As UInteger
+        Public NLQ偏移Y As UInteger
+        Public NLQ偏移U As UInteger
+        Public NLQ偏移V As UInteger
+        Public NLQ斜率Y As Single
+        Public NLQ斜率U As Single
+        Public NLQ斜率V As Single
+        Public NLQ阈值Y As Single
+        Public NLQ阈值U As Single
+        Public NLQ阈值V As Single
+        Public NLQ输入上限Y As Single
+        Public NLQ输入上限U As Single
+        Public NLQ输入上限V As Single
+        Public YccToRgb00 As Single
+        Public YccToRgb01 As Single
+        Public YccToRgb02 As Single
+        Public YccToRgb10 As Single
+        Public YccToRgb11 As Single
+        Public YccToRgb12 As Single
+        Public YccToRgb20 As Single
+        Public YccToRgb21 As Single
+        Public YccToRgb22 As Single
     End Structure
 
-    Private Const 辅层合成版本 As UInteger = 1UI
+    Private Const 辅层合成版本 As UInteger = 2UI
 
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 设置辅层合成原型(播放器 As 播放器原生句柄,
@@ -1371,17 +1394,30 @@ Friend Module 播放器原生接口
     ''' <summary>把一帧的合成请求交给内核。参数由模块的合成面给出，宿主不解释。
     ''' 内核按帧号取"最后一条 ≤ 当前帧"，并在该帧未能配到辅层时扣下 kind=3 表。</summary>
     Friend Function 设置辅层合成(播放器 As 播放器原生句柄, 帧序号 As Long, 是否启用 As Boolean,
-        残差中心 As UInteger, 残差移位 As Integer, 最大值 As UInteger) As Boolean
+        NLQ有效() As UInteger, NLQ偏移() As UInteger, NLQ斜率() As Single,
+        NLQ阈值() As Single, NLQ输入上限() As Single, YccToRgb() As Single) As Boolean
         Dim 函数 = 设置辅层合成函数
         If 函数 Is Nothing Then Return False
+        If NLQ有效 Is Nothing OrElse NLQ有效.Length <> 3 OrElse
+           NLQ偏移 Is Nothing OrElse NLQ偏移.Length <> 3 OrElse
+           NLQ斜率 Is Nothing OrElse NLQ斜率.Length <> 3 OrElse
+           NLQ阈值 Is Nothing OrElse NLQ阈值.Length <> 3 OrElse
+           NLQ输入上限 Is Nothing OrElse NLQ输入上限.Length <> 3 OrElse
+           YccToRgb Is Nothing OrElse YccToRgb.Length <> 9 Then Return False
         Dim 请求 As New 原生辅层合成 With {
             .大小 = CUInt(Marshal.SizeOf(Of 原生辅层合成)()),
             .版本 = 辅层合成版本,
             .帧序号 = 帧序号,
             .是否启用 = If(是否启用, 1UI, 0UI),
-            .残差中心 = 残差中心,
-            .残差移位 = 残差移位,
-            .最大值 = 最大值
+            .保留 = 0UI,
+            .NLQ有效Y = NLQ有效(0), .NLQ有效U = NLQ有效(1), .NLQ有效V = NLQ有效(2),
+            .NLQ偏移Y = NLQ偏移(0), .NLQ偏移U = NLQ偏移(1), .NLQ偏移V = NLQ偏移(2),
+            .NLQ斜率Y = NLQ斜率(0), .NLQ斜率U = NLQ斜率(1), .NLQ斜率V = NLQ斜率(2),
+            .NLQ阈值Y = NLQ阈值(0), .NLQ阈值U = NLQ阈值(1), .NLQ阈值V = NLQ阈值(2),
+            .NLQ输入上限Y = NLQ输入上限(0), .NLQ输入上限U = NLQ输入上限(1), .NLQ输入上限V = NLQ输入上限(2),
+            .YccToRgb00 = YccToRgb(0), .YccToRgb01 = YccToRgb(1), .YccToRgb02 = YccToRgb(2),
+            .YccToRgb10 = YccToRgb(3), .YccToRgb11 = YccToRgb(4), .YccToRgb12 = YccToRgb(5),
+            .YccToRgb20 = YccToRgb(6), .YccToRgb21 = YccToRgb(7), .YccToRgb22 = YccToRgb(8)
         }
         Try
             Return 函数(播放器, 请求) = 原生播放器结果.成功
