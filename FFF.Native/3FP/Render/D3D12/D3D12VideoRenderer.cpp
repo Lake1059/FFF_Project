@@ -844,7 +844,16 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         // is 0 for a 2D resource), and the packed 2D pipeline + TEXTURE2D plane
         // views consume it. Any other case keeps the owned copy so the pipeline
         // stays matched.
-        elDirect = direct && elSurface->sync_ctx.fence != nullptr;
+        // The packed shader has separate resource declarations for a 2D source and
+        // a texture-array source. Both layers therefore have to have the same array
+        // shape before they can be sampled directly. Independently opened D3D12VA
+        // decoders may hand back different shapes, so mixed shapes use the owned 2D
+        // copies instead of binding an array SRV to a Texture2D slot.
+        const bool baseArray = surface != nullptr &&
+            surface->texture->GetDesc().DepthOrArraySize > 1;
+        const bool auxiliaryArray = source.DepthOrArraySize > 1;
+        elDirect = direct && elSurface->sync_ctx.fence != nullptr &&
+            baseArray == auxiliaryArray;
         if (elDirect) {
             av_buffer_unref(&elDirectFrameRef_);
             elDirectFrameRef_ = av_buffer_ref(elDecoded->buf[0]);
@@ -859,6 +868,13 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             elDirectArray_ = source.DepthOrArraySize > 1;
             elDirectActive_ = true;
         } else {
+            // A previous frame may have used a direct EL surface. Clear that
+            // per-frame borrow before preparing the copy path; the draw-slot AVBuffer
+            // lease, not this raw pointer, keeps an already submitted surface alive.
+            elDirectActive_ = false;
+            elDirectDecoded_.Reset();
+            elDirectFence_.Reset();
+            av_buffer_unref(&elDirectFrameRef_);
             const bool bridgeSource = NeedsNvidiaBridgeSource();
             hr = EnsureTexture(elTexture_, TextureDesc(elWidth, elHeight, source.Format,
                     bridgeSource ? D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS :
@@ -873,6 +889,7 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
     // A base-direct frame whose EL could not go direct must not bind an array-base
     // SRV to the packed 2D pipeline: fall the base back to the owned copy as well.
     if (decoded && directDecodeActive_ && elDecoded && !elDirect) {
+        direct = false;
         directDecodeActive_ = false;
         directFallbackPending_ = false;
         directDecoded_.Reset();
@@ -1943,7 +1960,7 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
     std::array<View, VideoPlaneCount> source{};
     bool decodedNeedsTransition = false;
     constexpr DXGI_FORMAT nullFormats[ResourceCount] = {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM,
-        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT};
     bool scale = false;
     bool directSource = false;
