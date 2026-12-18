@@ -194,26 +194,26 @@ Friend NotInheritable Class 声航渲染页
 
     Friend Sub New()
         BackColor = Color.Transparent
-        BackColor1 = Color.FromArgb(14, 17, 22)
+        BackColor1 = Color.FromArgb(24, 24, 24)
         BorderSize = 0
         ScrollBarMode = ScrollMode.Vertical
         ScrollBarWidth = 8
         VerticalScrollStep = 56
         ScrollBarTrackColor = Color.FromArgb(18, 220, 220, 220)
         ScrollBarThumbColor = Color.FromArgb(48, 220, 220, 220)
-        ScrollBarThumbHoverColor = Color.FromArgb(90, 220, 220, 220)
+        ScrollBarThumbHoverColor = Color.FromArgb(80, 220, 220, 220)
 
         页标题.AutoSize = True
         页标题.BackColor = Color.Transparent
         页标题.Font = 标题字体
-        页标题.ForeColor = Color.FromArgb(120, 235, 240)
+        页标题.ForeColor = Color.YellowGreen
         页标题.Text = "渲染与监听"
         Controls.Add(页标题)
 
         页说明.AutoSize = True
         页说明.BackColor = Color.Transparent
         页说明.Font = 说明字体
-        页说明.ForeColor = Color.FromArgb(140, 150, 162)
+        页说明.ForeColor = Color.FromArgb(160, 160, 160)
         页说明.Text = "统一空间引擎的监听控制台：声床路由、HOA 阶数、对象宽度、低音管理、" &
             "峰值限幅、双耳 HRTF、BS.1770 空间引擎输出响度与真峰值，以及最后一帧的真实电平。"
         Controls.Add(页说明)
@@ -221,14 +221,14 @@ Friend NotInheritable Class 声航渲染页
         端点标签.AutoSize = True
         端点标签.BackColor = Color.Transparent
         端点标签.Font = 说明字体
-        端点标签.ForeColor = Color.FromArgb(170, 180, 192)
+        端点标签.ForeColor = Color.FromArgb(220, 220, 220)
         端点标签.Text = "端点：未连接"
         Controls.Add(端点标签)
 
         内容标签.AutoSize = True
         内容标签.BackColor = Color.Transparent
         内容标签.Font = 说明字体
-        内容标签.ForeColor = Color.FromArgb(138, 148, 160)
+        内容标签.ForeColor = Color.FromArgb(160, 160, 160)
         内容标签.Text = "当前内容：无活动空间场景"
         Controls.Add(内容标签)
 
@@ -249,16 +249,16 @@ Friend NotInheritable Class 声航渲染页
         Controls.Add(恢复默认)
 
         预设.BackColor = Color.Transparent
-        预设.BackColor1 = Color.FromArgb(40, 0, 0, 0)
+        预设.BackColor1 = Color.FromArgb(32, 32, 32)
         预设.BorderColor = Color.FromArgb(40, 220, 220, 220)
         预设.BorderSize = 0
-        预设.BorderRadius = 6
+        预设.BorderRadius = 5
         预设.DropDownBackdropMode = LakeUI.PopupBackdropMode.Auto
         预设.DropDownItemHeight = 30
         预设.DropDownSelectedColor = Color.FromArgb(40, 220, 220, 220)
         预设.DropDownHoverColor = Color.FromArgb(24, 220, 220, 220)
         预设.Font = 控件字体
-        预设.ForeColor = Color.FromArgb(220, 228, 236)
+        预设.ForeColor = Color.FromArgb(220, 220, 220)
         预设.Items.AddRange(New String() {"预设…", "直通", "电影", "音乐", "夜间", "耳机"})
         预设.SelectedIndex = 0
         AddHandler 预设.SelectedIndexChanged, AddressOf 预设选择
@@ -283,14 +283,14 @@ Friend NotInheritable Class 声航渲染页
         状态标签.AutoSize = True
         状态标签.BackColor = Color.Transparent
         状态标签.Font = 说明字体
-        状态标签.ForeColor = Color.FromArgb(140, 150, 162)
+        状态标签.ForeColor = Color.FromArgb(160, 160, 160)
         状态标签.Text = "等待内核渲染能力…"
         Controls.Add(状态标签)
 
         提示标签.AutoSize = True
         提示标签.BackColor = Color.Transparent
         提示标签.Font = 说明字体
-        提示标签.ForeColor = Color.FromArgb(110, 120, 132)
+        提示标签.ForeColor = Color.FromArgb(160, 160, 160)
         提示标签.Text = "设备处理页可导入已设计的校正 FIR；测量 IR 不能直接作为校正滤镜。" &
             "可选 SOFA 与手动姿态旋转也在设备处理页，当前没有自动头部跟踪。" &
             "本页 A/B 为整套渲染配置槽；同源、延迟对齐的平滑 A/B 请用设备处理页。" &
@@ -347,7 +347,7 @@ Friend NotInheritable Class 声航渲染页
         Dim 卡 = 新建卡片("空间引擎电平",
             "内核最后一帧的真实快照：输入/输出峰值、限幅衰减、LFE 与削波计数；不是 UI 动画。", Nothing)
         配置电平条(输入电平, Color.FromArgb(120, 210, 170))
-        配置电平条(输出电平, Color.FromArgb(120, 235, 240))
+        配置电平条(输出电平, Color.YellowGreen)
         配置电平条(限幅电平, Color.FromArgb(255, 190, 100))
         配置电平条(LFE电平, Color.FromArgb(200, 150, 230))
         添加电平(卡, "输入峰值", 输入电平, 输入值标签)
@@ -357,7 +357,7 @@ Friend NotInheritable Class 声航渲染页
         削波标签.AutoSize = False
         削波标签.BackColor = Color.Transparent
         削波标签.Font = 说明字体
-        削波标签.ForeColor = Color.FromArgb(150, 160, 172)
+        削波标签.ForeColor = Color.FromArgb(160, 160, 160)
         削波标签.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft
         削波标签.Text = "削波计数 0"
         卡.面板.Controls.Add(削波标签)
@@ -376,7 +376,7 @@ Friend NotInheritable Class 声航渲染页
         扬声器状态.AutoSize = False
         扬声器状态.BackColor = Color.Transparent
         扬声器状态.Font = 说明字体
-        扬声器状态.ForeColor = Color.FromArgb(150, 160, 172)
+        扬声器状态.ForeColor = Color.FromArgb(160, 160, 160)
         扬声器状态.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft
         扬声器状态.Text = "—"
         卡.面板.Controls.Add(扬声器状态)
@@ -661,7 +661,7 @@ Friend NotInheritable Class 声航渲染页
             标签.AutoSize = False
             标签.BackColor = Color.Transparent
             标签.Font = 说明字体
-            标签.ForeColor = Color.FromArgb(150, 160, 172)
+            标签.ForeColor = Color.FromArgb(160, 160, 160)
             标签.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft
             卡.面板.Controls.Add(标签)
             卡.项.Add(New 卡片项(Nothing, 标签, 项类型.文本, 26))
@@ -691,7 +691,7 @@ Friend NotInheritable Class 声航渲染页
         Dim 卡 = 新建卡片("空间引擎输出响度（BS.1770）",
             "空间引擎末端的实时测量（非设备输出）：Momentary 400 ms，Short-term 3 s，Integrated 带 -70 LUFS 绝对门与相对 -10 LU 门，LRA 取 10–95 分位，True Peak 为 4× 过采样。", Nothing)
         配置电平条(瞬时响度, Color.FromArgb(120, 210, 170))
-        配置电平条(短时响度, Color.FromArgb(120, 235, 240))
+        配置电平条(短时响度, Color.YellowGreen)
         配置电平条(综合响度, Color.FromArgb(150, 190, 255))
         配置电平条(范围响度, Color.FromArgb(200, 150, 230))
         添加电平(卡, "Momentary", 瞬时响度, 瞬时响度值)
@@ -701,7 +701,7 @@ Friend NotInheritable Class 声航渲染页
         真峰值标签.AutoSize = False
         真峰值标签.BackColor = Color.Transparent
         真峰值标签.Font = 说明字体
-        真峰值标签.ForeColor = Color.FromArgb(150, 160, 172)
+        真峰值标签.ForeColor = Color.FromArgb(160, 160, 160)
         真峰值标签.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft
         真峰值标签.Text = "True Peak — · 样本峰值 —"
         卡.面板.Controls.Add(真峰值标签)
@@ -750,16 +750,16 @@ Friend NotInheritable Class 声航渲染页
                                开关 As LakeUI.ModernCheckBox) As 渲染卡
         Dim 面板 As New LakeUI.ModernPanel With {
             .BackColor = Color.Transparent,
-            .BackColor1 = Color.FromArgb(20, 24, 30),
-            .BorderColor = Color.FromArgb(38, 46, 56),
+            .BackColor1 = Color.FromArgb(32, 32, 32),
+            .BorderColor = Color.FromArgb(52, 52, 52),
             .BorderSize = 1,
-            .BorderRadius = 12
+            .BorderRadius = 5
         }
         Dim 标题标签 As New LakeUI.HtmlColorLabel With {
             .AutoSize = True,
             .BackColor = Color.Transparent,
             .Font = 卡片标题字体,
-            .ForeColor = Color.FromArgb(222, 230, 238),
+            .ForeColor = Color.FromArgb(220, 220, 220),
             .Text = 标题
         }
         面板.Controls.Add(标题标签)
@@ -767,7 +767,7 @@ Friend NotInheritable Class 声航渲染页
             .AutoSize = True,
             .BackColor = Color.Transparent,
             .Font = 说明字体,
-            .ForeColor = Color.FromArgb(138, 148, 160),
+            .ForeColor = Color.FromArgb(160, 160, 160),
             .Text = 说明
         }
         面板.Controls.Add(说明标签)
@@ -813,16 +813,16 @@ Friend NotInheritable Class 声航渲染页
     Private Sub 添加下拉(卡 As 渲染卡, 名称 As String, 组合 As LakeUI.ModernComboBox,
                          项目 As String())
       组合.BackColor = Color.Transparent
-      组合.BackColor1 = Color.FromArgb(34, 40, 48)
-      组合.BorderColor = Color.FromArgb(52, 62, 74)
+      组合.BackColor1 = Color.FromArgb(32, 32, 32)
+      组合.BorderColor = Color.FromArgb(52, 52, 52)
       组合.BorderSize = 0
-      组合.BorderRadius = 7
+       组合.BorderRadius = 5
       组合.DropDownBackdropMode = LakeUI.PopupBackdropMode.Auto
       组合.DropDownItemHeight = 30
       组合.DropDownSelectedColor = Color.FromArgb(40, 220, 220, 220)
       组合.DropDownHoverColor = Color.FromArgb(24, 220, 220, 220)
       组合.Font = 控件字体
-      组合.ForeColor = Color.FromArgb(220, 228, 236)
+      组合.ForeColor = Color.FromArgb(220, 220, 220)
       组合.Items.Clear()
       组合.Items.AddRange(项目)
       组合.SelectedIndex = 0
@@ -839,7 +839,7 @@ Friend NotInheritable Class 声航渲染页
        值标签.AutoSize = False
        值标签.BackColor = Color.Transparent
        值标签.Font = 说明字体
-       值标签.ForeColor = Color.FromArgb(210, 220, 230)
+        值标签.ForeColor = Color.FromArgb(220, 220, 220)
        值标签.TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleRight
        值标签.Text = "—"
        卡.面板.Controls.Add(名称标签)
@@ -853,7 +853,7 @@ Friend NotInheritable Class 声航渲染页
            .AutoSize = False,
            .BackColor = Color.Transparent,
            .Font = 控件字体,
-           .ForeColor = Color.FromArgb(200, 210, 220),
+            .ForeColor = Color.FromArgb(220, 220, 220),
            .TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft,
            .Text = 文本
        }
@@ -870,7 +870,7 @@ Friend NotInheritable Class 声航渲染页
        开关.BoxSize = 24
        开关.BoxTextSpacing = 10
        开关.ClickAnywhere = True
-       开关.ForeColor = Color.FromArgb(210, 220, 230)
+        开关.ForeColor = Color.FromArgb(220, 220, 220)
        开关.Font = 控件字体
        开关.Text = 文本
        AddHandler 开关.CheckedChanged, 处理器
@@ -880,10 +880,10 @@ Friend NotInheritable Class 声航渲染页
        条.Maximum = 1000
        条.Value = 0
        条.BackColor = Color.Transparent
-       条.BackColor1 = Color.FromArgb(26, 30, 36)
-       条.TrackColor = Color.FromArgb(32, 38, 46)
+        条.BackColor1 = Color.FromArgb(32, 32, 32)
+        条.TrackColor = Color.FromArgb(48, 48, 48)
        条.FillColor = 填充
-       条.BorderColor = Color.FromArgb(44, 52, 62)
+        条.BorderColor = Color.FromArgb(52, 52, 52)
        条.BorderSize = 1
        条.BorderRadius = 5
        条.AnimationDuration = 80
@@ -891,7 +891,7 @@ Friend NotInheritable Class 声航渲染页
        条.TextAlign = ContentAlignment.MiddleRight
        条.TextPadding = New Padding(8, 0, 8, 0)
        条.Font = New Font("Microsoft YaHei UI", 8.5F)
-       条.ForeColor = Color.FromArgb(220, 228, 236)
+        条.ForeColor = Color.FromArgb(220, 220, 220)
        条.Text = "—"
    End Sub
 
@@ -899,12 +899,13 @@ Friend NotInheritable Class 声航渲染页
        按钮.AutoSize = False
        按钮.Size = New Size(宽度, 32)
        按钮.BackColor = Color.Transparent
-       按钮.BackColor1 = Color.FromArgb(34, 40, 48)
-       按钮.BorderColor = Color.FromArgb(52, 62, 74)
-       按钮.BorderRadius = 6
-       按钮.ForeColor = Color.FromArgb(214, 222, 232)
-       按钮.HoverBackColor1 = Color.FromArgb(30, 220, 220, 220)
-       按钮.PressedBackColor1 = Color.FromArgb(50, 220, 220, 220)
+        按钮.BackColor1 = Color.FromArgb(48, 48, 48)
+        按钮.BorderColor = Color.FromArgb(52, 52, 52)
+        按钮.BorderSize = 0
+        按钮.BorderRadius = 5
+        按钮.ForeColor = Color.FromArgb(220, 220, 220)
+        按钮.HoverBackColor1 = Color.FromArgb(40, 220, 220, 220)
+        按钮.PressedBackColor1 = Color.FromArgb(80, 220, 220, 220)
        按钮.Font = 按钮字体
        按钮.Text = 文本
    End Sub
@@ -1048,10 +1049,10 @@ Friend NotInheritable Class 声航渲染页
    End Sub
 
    Private Sub 更新槽按钮()
-       槽A按钮.ForeColor = If(当前槽 = "A", Color.FromArgb(120, 235, 240), Color.FromArgb(180, 190, 202))
-       槽B按钮.ForeColor = If(当前槽 = "B", Color.FromArgb(120, 235, 240), Color.FromArgb(180, 190, 202))
-       槽A按钮.BackColor1 = If(当前槽 = "A", Color.FromArgb(46, 70, 74), Color.FromArgb(34, 40, 48))
-       槽B按钮.BackColor1 = If(当前槽 = "B", Color.FromArgb(46, 70, 74), Color.FromArgb(34, 40, 48))
+        槽A按钮.ForeColor = If(当前槽 = "A", Color.YellowGreen, Color.FromArgb(160, 160, 160))
+        槽B按钮.ForeColor = If(当前槽 = "B", Color.YellowGreen, Color.FromArgb(160, 160, 160))
+        槽A按钮.BackColor1 = If(当前槽 = "A", Color.OliveDrab, Color.FromArgb(48, 48, 48))
+        槽B按钮.BackColor1 = If(当前槽 = "B", Color.OliveDrab, Color.FromArgb(48, 48, 48))
    End Sub
 
    Private Function 读取控件() As 声航渲染配置

@@ -12,7 +12,7 @@ Friend NotInheritable Class 声航场景页
     Friend ReadOnly 链路栏 As New 声航链路栏()
     Friend ReadOnly 元素宿主 As New Panel()
 
-    Private Shared ReadOnly 页背景 As Color = Color.FromArgb(10, 13, 18)
+    Private Shared ReadOnly 页背景 As Color = Color.FromArgb(24, 24, 24)
 
     Friend Sub New()
         AutoScaleMode = AutoScaleMode.None
@@ -32,6 +32,7 @@ Friend NotInheritable Class 声航场景页
         元素宿主.Margin = New Padding(0)
         元素宿主.Padding = New Padding(0, 0, 0, 10)
         元素宿主.BackColor = Color.Transparent
+        元素宿主.AutoScroll = True
         元素宿主.Visible = False
         Controls.Add(元素宿主)
 
@@ -46,20 +47,34 @@ Friend NotInheritable Class 声航场景页
     End Sub
 
     Private Sub 排布()
+        If 舞台 Is Nothing OrElse 链路栏 Is Nothing OrElse 电平卡 Is Nothing OrElse 元素宿主 Is Nothing Then Return
         Dim w = ClientSize.Width
         Dim h = ClientSize.Height
         If w < 40 OrElse h < 40 Then Return
-        Dim 边距 = 14
-        Dim 栏宽 = Math.Max(250, Math.Min(372, CInt(w * 0.27)))
-        Dim 底高 = Math.Max(150, Math.Min(206, CInt(h * 0.265)))
-        Dim 间距 = 10
-        Dim 舞台宽 = Math.Max(200, w - 边距 * 2 - 栏宽 - 间距)
-        Dim 舞台高 = Math.Max(150, h - 边距 * 2 - 底高 - 间距)
+        Dim 缩放 = DeviceDpi / 96.0F
+        Dim 边距 = 缩放像素(12, 缩放)
+        Dim 间距 = 缩放像素(10, 缩放)
+        Dim 栏宽 = Math.Clamp(CInt(w * 0.27F), 缩放像素(250, 缩放), 缩放像素(372, 缩放))
+        ' 最小窗体也必须给右栏和底部测量卡留下真实空间；电平卡在窄高窗口
+        ' 降低到可读的紧凑高度，避免右栏最小高度把舞台/底栏顶出页面。
+        Dim 底高 = Math.Clamp(CInt(h * 0.30F), 缩放像素(150, 缩放), 缩放像素(240, 缩放))
+        Dim 舞台宽 = Math.Max(缩放像素(200, 缩放), w - 边距 * 2 - 栏宽 - 间距)
+        Dim 舞台高 = Math.Max(缩放像素(150, 缩放), h - 边距 * 2 - 底高 - 间距)
         舞台.Bounds = New Rectangle(边距, 边距, 舞台宽, 舞台高)
         Dim 右X = 边距 + 舞台宽 + 间距
         If 元素宿主.Visible Then
-            Dim 抽屉高 = Math.Max(190, Math.Min(255, CInt(舞台高 * 0.51)))
-            Dim 链高 = Math.Max(150, 舞台高 - 抽屉高 - 间距)
+            Dim 可用右高 = Math.Max(1, 舞台高 - 间距)
+            Dim 链最小 = 缩放像素(96, 缩放)
+            Dim 抽屉最小 = 缩放像素(132, 缩放)
+            Dim 抽屉高 = Math.Clamp(CInt(舞台高 * 0.51F), 抽屉最小, 缩放像素(255, 缩放))
+            If 可用右高 >= 链最小 + 抽屉最小 Then
+                抽屉高 = Math.Min(抽屉高, 可用右高 - 链最小)
+            Else
+                ' 极窄窗口下仍保持两个独立卡片，不把任一 Bounds 推到舞台/底栏之外；
+                ' 元素宿主启用滚动，链路栏则只绘制其可见安全摘要。
+                抽屉高 = Math.Max(1, 按比例取整(可用右高, 0.58F))
+            End If
+            Dim 链高 = Math.Max(1, 可用右高 - 抽屉高)
             链路栏.Bounds = New Rectangle(右X, 边距, 栏宽, 链高)
             元素宿主.Bounds = New Rectangle(右X, 边距 + 链高 + 间距, 栏宽, 抽屉高)
         Else
@@ -67,6 +82,28 @@ Friend NotInheritable Class 声航场景页
             元素宿主.Bounds = Rectangle.Empty
         End If
         电平卡.Bounds = New Rectangle(边距, 边距 + 舞台高 + 间距, w - 边距 * 2, 底高)
+        调整元素宿主滚动布局(缩放)
+    End Sub
+
+    Private Shared Function 缩放像素(值 As Integer, 比例 As Single) As Integer
+        Return Math.Max(1, CInt(Math.Round(值 * Math.Max(1.0F, 比例))))
+    End Function
+
+    Private Shared Function 按比例取整(值 As Integer, 比例 As Single) As Integer
+        Return Math.Max(1, CInt(Math.Round(值 * Math.Clamp(比例, 0.1F, 0.9F))))
+    End Function
+
+    Private Sub 调整元素宿主滚动布局(比例 As Single)
+        If Not 元素宿主.Visible OrElse 元素宿主.Controls.Count = 0 Then Return
+        Dim 布局 = TryCast(元素宿主.Controls(0), TableLayoutPanel)
+        If 布局 Is Nothing Then Return
+        ' 让宿主本身负责滚动；内部表格保持完整高度，避免固定行被压扁后
+        ' 交互控件互相覆盖。布局表只在宿主内部滚动，不改变页面卡片 Bounds。
+        元素宿主.AutoScroll = True
+        布局.Dock = DockStyle.Top
+        布局.AutoSize = False
+        布局.Width = Math.Max(1, 元素宿主.ClientSize.Width - SystemInformation.VerticalScrollBarWidth)
+        布局.Height = Math.Max(缩放像素(250, 比例), 元素宿主.ClientSize.Height)
     End Sub
 
     Friend Sub 同步(场景 As 声航场景, 快照 As 声航监听快照, 有快照 As Boolean,
@@ -244,11 +281,11 @@ Friend Module 声航绘制
     Friend ReadOnly 蓝 As Color = Color.FromArgb(89, 168, 255)
     Friend ReadOnly 琥 As Color = Color.FromArgb(244, 184, 96)
     Friend ReadOnly 红 As Color = Color.FromArgb(255, 107, 107)
-    Friend ReadOnly 卡背景 As Color = Color.FromArgb(17, 23, 31)
-    Friend ReadOnly 卡背景二 As Color = Color.FromArgb(21, 28, 38)
-    Friend ReadOnly 边线 As Color = Color.FromArgb(34, 47, 61)
-    Friend ReadOnly 文字 As Color = Color.FromArgb(220, 228, 238)
-    Friend ReadOnly 次要 As Color = Color.FromArgb(138, 151, 168)
+    Friend ReadOnly 卡背景 As Color = Color.FromArgb(32, 32, 32)
+    Friend ReadOnly 卡背景二 As Color = Color.FromArgb(40, 40, 40)
+    Friend ReadOnly 边线 As Color = Color.FromArgb(56, 56, 56)
+    Friend ReadOnly 文字 As Color = Color.FromArgb(220, 220, 220)
+    Friend ReadOnly 次要 As Color = Color.FromArgb(160, 160, 160)
 
     Friend Function 圆角路径(矩形 As RectangleF, 半径 As Single) As GraphicsPath
         Dim 路径 As New GraphicsPath()
@@ -415,6 +452,7 @@ Friend NotInheritable Class 声航空间舞台
     Private ReadOnly _三维标签 As New List(Of 三维标签项)()
     Private _三维障碍 As New List(Of RectangleF)()
     Private _视图按钮 As RectangleF
+    Private _命中半径 As Single = 22.0F
 
     Private NotInheritable Class 三维标签项
         Public 文本 As String
@@ -437,7 +475,7 @@ Friend NotInheritable Class 声航空间舞台
 
     Friend Sub New()
         DoubleBuffered = True
-        BackColor = Color.FromArgb(10, 13, 18)
+        BackColor = Color.FromArgb(24, 24, 24)
         SetStyle(ControlStyles.ResizeRedraw Or ControlStyles.OptimizedDoubleBuffer Or
                  ControlStyles.AllPaintingInWmPaint Or ControlStyles.UserPaint Or
                  ControlStyles.Selectable, True)
@@ -569,7 +607,7 @@ Friend NotInheritable Class 声航空间舞台
     Private Sub 命中对象(位置 As Point)
         If _场景 Is Nothing Then Return
         Dim 最近 As 声航源 = Nothing
-        Dim 最近距 As Single = 22.0F
+        Dim 最近距 As Single = _命中半径
         For Each 源 In _场景.源列表
             If 源.类型 = 声航源类型.声床 Then Continue For
             Dim 三维 = 对象位置(源)
@@ -626,43 +664,59 @@ Friend NotInheritable Class 声航空间舞台
         Dim 槽 = 声航扬声器布局.生成(_快照.channelMask, 节目数, _场景, _快照)
         Dim 有逐路 = _有快照 AndAlso _快照.channels > 0UI AndAlso CInt(_快照.channels) = 节目数
 
-        ' 标题与状态胶囊
-        g.DrawString("空间舞台", 标题字体, New SolidBrush(文字), 20, 16)
-        g.DrawString("按节目声床布局摆放；电平只读取物理 PCM 槽位", 小字, New SolidBrush(次要), 21, 44)
+        ' 标题区按实际字体高度推进，避免高 DPI 下说明和状态提示互相覆盖。
+        Dim 标题X = 16.0F
+        Dim 标题Y = 10.0F
+        Dim 标题高 = Math.Max(18.0F, g.MeasureString("空间舞台", 标题字体).Height)
+        Dim 说明Y = 标题Y + 标题高 + 2.0F
+        Dim 说明高 = Math.Max(14.0F, g.MeasureString("按节目声床布局摆放；电平只读取物理 PCM 槽位", 小字).Height)
+        Dim 提示Y = 说明Y + 说明高 + 1.0F
+        Dim 提示高 = Math.Max(12.0F, g.MeasureString("3D · 偏航 18° 俯仰 20° · 拖拽旋转 / 滚轮缩放 / 右键切换", 微字).Height)
+        Dim 左内容顶 = 提示Y + 提示高 + 8.0F
+        g.DrawString("空间舞台", 标题字体, New SolidBrush(文字), 标题X, 标题Y)
+        g.DrawString("按节目声床布局摆放；电平只读取物理 PCM 槽位", 小字, New SolidBrush(次要), 标题X + 1.0F, 说明Y)
         Dim 视图提示 = If(_视图 = 声航视图模式.三维,
             $"3D · 偏航 {CInt(_相机.偏航)}° 俯仰 {CInt(_相机.俯仰)}° · 拖拽旋转 / 滚轮缩放 / 右键切换",
             "平面 · 右键切换 3D")
-        g.DrawString(视图提示, 微字, New SolidBrush(Color.FromArgb(130, 次要)), 21, 61)
+        g.DrawString(视图提示, 微字, New SolidBrush(Color.FromArgb(130, 次要)), 标题X + 1.0F, 提示Y)
         Dim 切换文本 = If(_视图 = 声航视图模式.三维, "3D", "平面")
         Dim 切换色 = If(_视图 = 声航视图模式.三维, 青, 琥)
         Dim 切换宽 = g.MeasureString(切换文本, 小字).Width + 18
         Dim 标题宽 = g.MeasureString("空间舞台", 标题字体).Width
-        _视图按钮 = New RectangleF(20 + 标题宽 + 12, 14, 切换宽, 23)
+        _视图按钮 = New RectangleF(标题X + 标题宽 + 12, 标题Y - 1, 切换宽,
+                                    Math.Max(23.0F, 标题高 + 2.0F))
         填充圆角(g, _视图按钮, 5, Color.FromArgb(24, 切换色))
         描边圆角(g, _视图按钮, 5, Color.FromArgb(110, 切换色), 1)
         Using sf As New StringFormat With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
             g.DrawString(切换文本, 小字, New SolidBrush(切换色), _视图按钮, sf)
         End Using
 
-        Dim 胶囊Y = 17.0F
+        Dim 胶囊高 = Math.Max(23.0F, g.MeasureString("头部追踪 开", 小字).Height + 8.0F)
+        Dim 胶囊步 = 胶囊高 + 5.0F
+        Dim 胶囊Y = Math.Max(标题Y + 2.0F, 10.0F)
         Dim 路由 = If(_场景 Is Nothing, 声航路由.锁定, _场景.路由)
         Dim 路由宽 = 绘制胶囊(g, ClientSize.Width - 20, 胶囊Y, 路由文本(路由), 路由颜色(路由), True)
-        胶囊Y += 28
+        胶囊Y += 胶囊步
         Dim 追踪 = If(_场景 IsNot Nothing AndAlso _场景.头部追踪, "头部追踪 开", "头部追踪 关")
         绘制胶囊(g, ClientSize.Width - 20, 胶囊Y, 追踪, 次要, False)
+        Dim 右内容底 = 胶囊Y + 胶囊高
         If 节目数 > 0 Then
             Dim 输出数 = If(_有快照, CInt(_快照.channels), 0)
             Dim 文本 = If(有逐路, $"节目 {节目数}ch · 输出 {输出数}ch", $"节目 {节目数}ch · 输出 {输出数}ch 下混")
-            绘制胶囊(g, ClientSize.Width - 20, 胶囊Y + 28, 文本, If(有逐路, 青, 琥), False)
+            胶囊Y += 胶囊步
+            绘制胶囊(g, ClientSize.Width - 20, 胶囊Y, 文本, If(有逐路, 青, 琥), False)
+            右内容底 = 胶囊Y + 胶囊高
         End If
 
+        _命中半径 = Math.Clamp(Math.Min(ClientSize.Width, ClientSize.Height) * 0.035F, 18.0F, 30.0F)
+        Dim 视图内容顶 = Math.Max(左内容顶, 右内容底) + 8.0F
         If _视图 = 声航视图模式.三维 Then
-            绘制三维视图(g, 节目数, 槽, 有逐路)
+            绘制三维视图(g, 节目数, 槽, 有逐路, 视图内容顶)
             Return
         End If
 
-        Dim 顶 = 78.0F
-        Dim 底 = ClientSize.Height - 30.0F
+        Dim 顶 = Math.Max(视图内容顶, 72.0F)
+        Dim 底 = ClientSize.Height - Math.Max(24.0F, 提示高 + 10.0F)
         If 底 - 顶 < 120 Then 底 = 顶 + 120
         Dim 中心 = New PointF(ClientSize.Width * 0.5F, 顶 + (底 - 顶) * 0.53F)
         Dim 半径X = Math.Max(110.0F, Math.Min(ClientSize.Width * 0.42F, (底 - 顶) * 0.72F))
@@ -757,9 +811,11 @@ Friend NotInheritable Class 声航空间舞台
     End Sub
 
     Private Sub 绘制三维视图(g As Graphics, 节目数 As Integer,
-                              槽 As List(Of 声航布局槽位), 有逐路 As Boolean)
-        _视口 = New RectangleF(20, 100, Math.Max(1.0F, ClientSize.Width - 40.0F),
-                               Math.Max(1.0F, ClientSize.Height - 132.0F))
+                              槽 As List(Of 声航布局槽位), 有逐路 As Boolean,
+                              视口顶 As Single)
+        Dim 视口底距 = Math.Max(26.0F, g.MeasureString("场景源 0 · 3D", 微字).Height + 12.0F)
+        _视口 = New RectangleF(20, 视口顶, Math.Max(1.0F, ClientSize.Width - 40.0F),
+                               Math.Max(1.0F, ClientSize.Height - 视口顶 - 视口底距))
         If _视口.Width < 80 OrElse _视口.Height < 80 Then Return
         更新投影()
         _三维标签.Clear()
@@ -1267,7 +1323,8 @@ Friend NotInheritable Class 声航空间舞台
     Private Function 绘制胶囊(g As Graphics, 右边缘 As Single, y As Single, 文本 As String, 色 As Color, 强调 As Boolean) As Single
         Dim 大小 = g.MeasureString(文本, 小字)
         Dim 宽 = 大小.Width + 18
-        Dim 矩形 = New RectangleF(右边缘 - 宽, y, 宽, 23)
+        Dim 高 = Math.Max(23.0F, 大小.Height + 8.0F)
+        Dim 矩形 = New RectangleF(右边缘 - 宽, y, 宽, 高)
         填充圆角(g, 矩形, 5, Color.FromArgb(24, 色))
         描边圆角(g, 矩形, 5, Color.FromArgb(110, 色), 1)
         Using sf As New StringFormat With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
@@ -1294,7 +1351,7 @@ Friend NotInheritable Class 声航电平卡
 
     Friend Sub New()
         DoubleBuffered = True
-        BackColor = Color.FromArgb(10, 13, 18)
+        BackColor = Color.FromArgb(24, 24, 24)
         SetStyle(ControlStyles.ResizeRedraw Or ControlStyles.OptimizedDoubleBuffer Or
                  ControlStyles.AllPaintingInWmPaint Or ControlStyles.UserPaint, True)
     End Sub
@@ -1327,26 +1384,33 @@ Friend NotInheritable Class 声航电平卡
         Dim 输出数 = If(_有快照, CInt(_快照.channels), 0)
         Dim 有逐路 = _有快照 AndAlso 输出数 > 0 AndAlso 输出数 = 节目数
 
-        g.DrawString("物理输出", 标题字体, New SolidBrush(文字), 18, 12)
+        Dim 标题Y = 10.0F
+        Dim 标题高 = Math.Max(18.0F, g.MeasureString("物理输出", 标题字体).Height)
+        Dim 内容顶 = 标题Y + 标题高 + 8.0F
+        g.DrawString("物理输出", 标题字体, New SolidBrush(文字), 18, 标题Y)
         Dim 格式 = If(Not _有快照, "等待 PCM",
             If(_快照.route = 2UI, "编码直通 · 监听不可用",
             $"PCM {输出数}ch · {_快照.sampleRate / 1000.0:0.#} kHz"))
         Dim 格式宽 = g.MeasureString(格式, 正文字体).Width
         g.DrawString(格式, 正文字体, New SolidBrush(If(_有快照 AndAlso _快照.route = 1UI, 青, 次要)),
-            ClientSize.Width - 18 - 格式宽, 17)
+            ClientSize.Width - 18 - 格式宽, 标题Y + 3.0F)
 
         Dim 左宽 = Math.Max(420.0F, ClientSize.Width * 0.64F)
-        Dim 表区 = New RectangleF(18, 45, 左宽 - 28, ClientSize.Height - 58)
+        Dim 表区 = New RectangleF(18, 内容顶, 左宽 - 28,
+                                  Math.Max(1.0F, ClientSize.Height - 内容顶 - 12.0F))
         If 槽.Count > 0 Then
             绘制电平表(g, 槽, 表区, 节目数, 输出数, 有逐路)
         Else
-            g.DrawString("等待节目声床或物理输出。", 正文字体, New SolidBrush(次要), 18, 66)
+            g.DrawString("等待节目声床或物理输出。", 正文字体, New SolidBrush(次要), 18, 内容顶 + 8.0F)
         End If
 
         Dim 右X = 左宽 + 8
         Dim 右宽 = ClientSize.Width - 右X - 18
         If 右宽 > 180 Then
-            Dim 响度卡 = New RectangleF(右X, 44, 右宽, 62)
+            Dim 响度高 = Math.Max(62.0F, g.MeasureString("节目响度", 小字).Height +
+                g.MeasureString("M —   S —   I — LUFS", 数值字体).Height +
+                g.MeasureString("LRA —   TP —", 微字).Height + 18.0F)
+            Dim 响度卡 = New RectangleF(右X, 内容顶 - 1.0F, 右宽, 响度高)
             填充圆角(g, 响度卡, 8, 卡背景二)
             g.DrawString("节目响度", 小字, New SolidBrush(次要), 响度卡.X + 10, 响度卡.Y + 6)
             Dim 有响度 = _有快照 AndAlso _快照.programmeChannels > 0UI
@@ -1355,9 +1419,13 @@ Friend NotInheritable Class 声航电平卡
             Dim 副 = If(有响度, $"LRA {读数(_快照.rangeLu)} LU   TP {读数(_快照.maxTruePeak)} dBTP", "LRA —   TP —")
             g.DrawString(副, 微字, New SolidBrush(次要), 响度卡.X + 10, 响度卡.Y + 44)
 
-            Dim 流卡 = New RectangleF(右X, 114, 右宽, ClientSize.Height - 128)
+            Dim 流顶 = 响度卡.Bottom + 8.0F
+            Dim 流卡 = New RectangleF(右X, 流顶, 右宽,
+                                      Math.Max(1.0F, ClientSize.Height - 流顶 - 12.0F))
             填充圆角(g, 流卡, 8, 卡背景二)
-            g.DrawString("信号流", 小字, New SolidBrush(次要), 流卡.X + 10, 流卡.Y + 6)
+            If 流卡.Height >= Math.Max(22.0F, g.MeasureString("Ag", 小字).Height + 8.0F) + 44.0F Then
+                g.DrawString("信号流", 小字, New SolidBrush(次要), 流卡.X + 10, 流卡.Y + 6)
+            End If
             绘制信号流(g, 流卡, 节目数, 输出数)
         End If
     End Sub
@@ -1470,26 +1538,40 @@ Friend NotInheritable Class 声航电平卡
     End Sub
 
     Private Sub 绘制信号流(g As Graphics, 卡 As RectangleF, 节目数 As Integer, 输出数 As Integer)
-        Dim y = 卡.Y + 25
-        Dim x = 卡.X + 10
-        Dim 节目 = $"{若(节目数)}ch"
-        Dim 监听 = If(节目数 = 输出数, "直通", "下混")
-        Dim 输出 = $"{若(输出数)}ch"
-        x = 绘制流芯片(g, x, y, 节目, 次要)
-        x = 绘制箭头(g, x, y, 卡.Right - 10)
-        x = 绘制流芯片(g, x, y, 监听, If(节目数 = 输出数, 青, 琥))
-        x = 绘制箭头(g, x, y, 卡.Right - 10)
-        x = 绘制流芯片(g, x, y, 输出, 青)
-        Dim 副1 = If(_有快照 AndAlso 节目数 > 0 AndAlso 输出数 > 0,
-            $"{_快照.programmeRate / 1000.0:0.#} kHz → {_快照.sampleRate / 1000.0:0.#} kHz · 线性 PCM", "等待输出")
-        g.DrawString(副1, 微字, New SolidBrush(次要), 卡.X + 10, y + 27)
-        Dim 副2 = 接线建议(输出数)
-        g.DrawString(副2, 微字, New SolidBrush(If(输出数 > 8, 琥, 次要)), 卡.X + 10, y + 43)
+        Dim 芯高 = Math.Max(22.0F, g.MeasureString("Ag", 小字).Height + 8.0F)
+        Dim 状态 = g.Save()
+        g.SetClip(Rectangle.Ceiling(卡))
+        Try
+            Dim 紧凑 = 卡.Height < 芯高 + 44.0F
+            Dim y = If(紧凑, 卡.Y + 2.0F,
+                       卡.Y + Math.Max(22.0F, g.MeasureString("信号流", 小字).Height + 10.0F))
+            Dim x = 卡.X + 10
+            Dim 节目 = $"{若(节目数)}ch"
+            Dim 监听 = If(节目数 = 输出数, "直通", "下混")
+            Dim 输出 = $"{若(输出数)}ch"
+            x = 绘制流芯片(g, x, y, 节目, 次要)
+            x = 绘制箭头(g, x, y, 卡.Right - 10)
+            x = 绘制流芯片(g, x, y, 监听, If(节目数 = 输出数, 青, 琥))
+            x = 绘制箭头(g, x, y, 卡.Right - 10)
+            x = 绘制流芯片(g, x, y, 输出, 青)
+            If 紧凑 Then Return
+            Dim 副1 = If(_有快照 AndAlso 节目数 > 0 AndAlso 输出数 > 0,
+                $"{_快照.programmeRate / 1000.0:0.#} kHz → {_快照.sampleRate / 1000.0:0.#} kHz · 线性 PCM", "等待输出")
+            g.DrawString(副1, 微字, New SolidBrush(次要), 卡.X + 10, y + 芯高 + 5.0F)
+            Dim 副2 = 接线建议(输出数)
+            If 卡.Height >= 芯高 + 62.0F Then
+                g.DrawString(副2, 微字, New SolidBrush(If(输出数 > 8, 琥, 次要)),
+                             卡.X + 10, y + 芯高 + Math.Max(20.0F, g.MeasureString(副1, 微字).Height + 8.0F))
+            End If
+        Finally
+            g.Restore(状态)
+        End Try
     End Sub
 
     Private Function 绘制流芯片(g As Graphics, x As Single, y As Single, 文本 As String, 色 As Color) As Single
         Dim 宽 = g.MeasureString(文本, 小字).Width + 14
-        Dim 矩形 = New RectangleF(x, y, 宽, 22)
+        Dim 高 = Math.Max(22.0F, g.MeasureString(文本, 小字).Height + 8.0F)
+        Dim 矩形 = New RectangleF(x, y, 宽, 高)
         填充圆角(g, 矩形, 5, Color.FromArgb(22, 色))
         描边圆角(g, 矩形, 5, Color.FromArgb(90, 色), 1)
         Using sf As New StringFormat With {.Alignment = StringAlignment.Center, .LineAlignment = StringAlignment.Center}
@@ -1499,11 +1581,13 @@ Friend NotInheritable Class 声航电平卡
     End Function
 
     Private Function 绘制箭头(g As Graphics, x As Single, y As Single, 最大 As Single) As Single
+        Dim 高 = Math.Max(22.0F, g.MeasureString("Ag", 小字).Height + 8.0F)
         If x + 24 > 最大 Then Return x
         Using 笔 As New Pen(次要, 1)
-            g.DrawLine(笔, x + 4, y + 11, x + 18, y + 11)
-            g.DrawLine(笔, x + 14, y + 7, x + 18, y + 11)
-            g.DrawLine(笔, x + 14, y + 15, x + 18, y + 11)
+            Dim 中线 = y + 高 / 2.0F
+            g.DrawLine(笔, x + 4, 中线, x + 18, 中线)
+            g.DrawLine(笔, x + 14, 中线 - 4, x + 18, 中线)
+            g.DrawLine(笔, x + 14, 中线 + 4, x + 18, 中线)
         End Using
         Return x + 24
     End Function
@@ -1552,7 +1636,7 @@ Friend NotInheritable Class 声航链路栏
 
     Friend Sub New()
         DoubleBuffered = True
-        BackColor = Color.FromArgb(10, 13, 18)
+        BackColor = Color.FromArgb(24, 24, 24)
         SetStyle(ControlStyles.ResizeRedraw Or ControlStyles.OptimizedDoubleBuffer Or
                  ControlStyles.AllPaintingInWmPaint Or ControlStyles.UserPaint, True)
     End Sub
@@ -1581,9 +1665,36 @@ Friend NotInheritable Class 声航链路栏
         描边圆角(g, 卡, 12, 边线, 1)
 
         Dim x = 18.0F
-        Dim y = 14.0F
+        Dim 标题Y = 10.0F
+        Dim 标题高 = Math.Max(18.0F, g.MeasureString("输出链路", 标题字体).Height)
+        Dim y = 标题Y
         g.DrawString("输出链路", 标题字体, New SolidBrush(文字), x, y)
-        y += 28
+        y += 标题高 + 8.0F
+
+        ' 右栏在最小窗体下会被分给 IAMF 抽屉；保留一个始终可见的安全摘要，
+        ' 避免把安全状态排到裁切区域之后。窗口变高后恢复完整链路内容。
+        If ClientSize.Height < 180.0F * DeviceDpi / 96.0F Then
+            Dim 摘要运行 = If(Not _有快照, "—", If(_快照.running <> 0UI, "运行中", "等待输出"))
+            Dim 摘要削波 = If(_有快照, _快照.clips.ToString(), "—")
+            Dim 摘要行高 = Math.Max(16.0F, g.MeasureString("安全状态", 小字).Height + 4.0F)
+            Dim 摘要值高 = g.MeasureString($"{摘要运行} · 削波 {摘要削波}", 微字).Height
+            Dim 摘要Y = Math.Max(y, ClientSize.Height - 摘要行高 - 摘要值高 - 12.0F)
+            Dim 摘要明细行高 = g.MeasureString("节目 Ag", 微字).Height + 2.0F
+            Dim 节目摘要 = If(_有快照 AndAlso _快照.programmeChannels > 0UI,
+                $"{_快照.programmeChannels}ch · {_快照.programmeRate / 1000.0:0.#} kHz", "—")
+            Dim 监听摘要 = If(_有快照 AndAlso _快照.channels > 0UI,
+                $"{_快照.channels}ch · {_快照.sampleRate / 1000.0:0.#} kHz", "—")
+            Dim 输出摘要 = If(_有快照 AndAlso _快照.channels > 0UI,
+                $"PCM · {If(_快照.route = 1UI, "监听处理", "直通")}", "—")
+            For Each 摘要行 In New String() {$"节目  {节目摘要}", $"监听  {监听摘要}", $"输出  {输出摘要}"}
+                If y + 摘要明细行高 > 摘要Y - 4.0F Then Exit For
+                g.DrawString(摘要行, 微字, New SolidBrush(次要), x, y)
+                y += 摘要明细行高
+            Next
+            g.DrawString("安全状态", 小字, New SolidBrush(次要), x, 摘要Y)
+            g.DrawString($"{摘要运行} · 削波 {摘要削波}", 微字, New SolidBrush(If(_有快照 AndAlso _快照.clips > 0UI, 红, 文字)), x, 摘要Y + 摘要行高)
+            Return
+        End If
 
         Dim 路由 = If(_场景 Is Nothing, 声航路由.锁定, _场景.路由)
         Dim 节目 = If(_有快照 AndAlso _快照.programmeChannels > 0UI,
@@ -1601,7 +1712,7 @@ Friend NotInheritable Class 声航链路栏
 
         y = 绘制分隔(g, x, y + 4, ClientSize.Width - 18)
         g.DrawString("监听处理", 小字, New SolidBrush(次要), x, y)
-        y += 22
+        y += Math.Max(22.0F, g.MeasureString("监听处理", 小字).Height + 8.0F)
         Dim 处理 As New List(Of String)
         If _有快照 Then
             If _快照.dimDb < 0 Then 处理.Add($"DIM {_快照.dimDb:0.#} dB")
@@ -1618,7 +1729,7 @@ Friend NotInheritable Class 声航链路栏
 
         y = 绘制分隔(g, x, y + 6, ClientSize.Width - 18)
         g.DrawString("安全状态", 小字, New SolidBrush(次要), x, y)
-        y += 22
+        y += Math.Max(22.0F, g.MeasureString("安全状态", 小字).Height + 8.0F)
         Dim 运行 = If(Not _有快照, "—", If(_快照.running <> 0UI, "运行中", "等待输出"))
         Dim 运行色 = If(Not _有快照, 次要, If(_快照.running <> 0UI, 青, 琥))
         y = 绘制行(g, x, y, "时钟", $"{运行} · {(If(_有快照, "请求 " & _快照.requestId & " / 回执 " & _快照.appliedRequest, "—"))}", 运行色)
@@ -1633,7 +1744,7 @@ Friend NotInheritable Class 声航链路栏
         If 剩余 > 58 Then
             y = 绘制分隔(g, x, y + 4, ClientSize.Width - 18)
             g.DrawString("接线提示", 小字, New SolidBrush(次要), x, y)
-            y += 22
+            y += Math.Max(22.0F, g.MeasureString("接线提示", 小字).Height + 8.0F)
             Dim 提示 = 声航电平卡.接线建议(If(_有快照, CInt(_快照.channels), 0))
             y = 绘制自动换行(g, 提示, 正文字体, If(CInt(_快照.channels) > 8, 琥, 文字), x, y, ClientSize.Width - 36, 18)
         End If
@@ -1642,7 +1753,7 @@ Friend NotInheritable Class 声航链路栏
             (_场景 Is Nothing OrElse Not _场景.可编辑IAMF增益) Then
             y = 绘制分隔(g, x, y + 8, ClientSize.Width - 18)
             g.DrawString("专业接入", 小字, New SolidBrush(次要), x, y)
-            y += 22
+            y += Math.Max(22.0F, g.MeasureString("专业接入", 小字).Height + 8.0F)
             y = 绘制自动换行(g, "DAW / NLE：导出多声道 WAV 或 ADM，3FP 只做最终听检。", 正文字体, 文字, x, y, ClientSize.Width - 36, 17)
             y = 绘制自动换行(g, "实时：ASIO + VoiceMeeter / Dante；测量：REW 独立链路。", 正文字体, 文字, x, y, ClientSize.Width - 36, 17)
         End If
@@ -1653,7 +1764,8 @@ Friend NotInheritable Class 声航链路栏
         g.DrawString(名称, 小字, New SolidBrush(次要), x, y + 2)
         Dim 值宽 = g.MeasureString(值, 正文字体).Width
         g.DrawString(值, 正文字体, New SolidBrush(色), ClientSize.Width - 18 - 值宽, y)
-        Return y + 24
+        Return y + Math.Max(24.0F, Math.Max(g.MeasureString(名称, 小字).Height,
+                                           g.MeasureString(值, 正文字体).Height) + 8.0F)
     End Function
 
     Private Function 绘制分隔(g As Graphics, x As Single, y As Single, 右 As Single) As Single
@@ -1681,7 +1793,7 @@ Friend NotInheritable Class 声航链路栏
             End Using
             当前X = 矩形.Right + 5
         Next
-        Return 当前Y + 26
+        Return 当前Y + Math.Max(26.0F, g.MeasureString("Ag", 微字).Height + 12.0F)
     End Function
 
     Private Function 绘制自动换行(g As Graphics, 文本 As String, 字体 As Font, 色 As Color,

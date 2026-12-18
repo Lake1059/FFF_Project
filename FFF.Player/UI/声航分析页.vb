@@ -1,5 +1,6 @@
 Option Strict On
 Imports System.Runtime.InteropServices
+Imports LakeUI
 
 ' 单个绘制面；只有可见时才订阅。原生快照只含分析结果，不向 UI 传 PCM。
 Friend NotInheritable Class 声航分析页
@@ -64,10 +65,17 @@ Friend NotInheritable Class 声航分析页
     End Function
 
     Private Const 数据大小 As UInteger = 23576UI
-    Private Const 工具高 As Integer = 34
+    Private Const 工具高 As Integer = 40
+    Private Shared ReadOnly 背景色 As Color = Color.FromArgb(24, 24, 24)
+    Private Shared ReadOnly 表面色 As Color = Color.FromArgb(32, 32, 32)
+    Private Shared ReadOnly 正文色 As Color = Color.FromArgb(220, 220, 220)
+    Private Shared ReadOnly 次字色 As Color = Color.FromArgb(160, 160, 160)
+    Private Shared ReadOnly 图表背景刷 As Brush = New SolidBrush(表面色)
+    Private Shared ReadOnly 正文画刷 As Brush = New SolidBrush(正文色)
+    Private Shared ReadOnly 次字画刷 As Brush = New SolidBrush(次字色)
     Private 输出视图 As Boolean
-    Private ReadOnly 模式 As New Button With {.Text = "Programme 历史", .Width = 130, .Height = 28, .FlatStyle = FlatStyle.Flat}
-    Private ReadOnly 段选择 As New ComboBox With {.DropDownStyle = ComboBoxStyle.DropDownList, .Width = 110}
+    Private ReadOnly 模式 As ModernButton = 按钮("Programme 历史", 148)
+    Private ReadOnly 段选择 As ModernComboBox = 下拉(124)
     Private ReadOnly 段编号 As New List(Of ULong)()
     Private ReadOnly 节目历史 As New List(Of 节目条目)(9000)
     Private 节目 As New 节目数据 With {.大小 = 184UI, .版本 = 1UI}
@@ -94,26 +102,42 @@ Friend NotInheritable Class 声航分析页
         .历史峰值 = New Single(299) {}, .历史标志 = New UInteger(299) {}, .历史时间 = New Long(299) {}}
     Private 最近更新 As Long
 
+    Private Shared Function 按钮(text As String, width As Integer) As ModernButton
+        Return New ModernButton With {.Text = text, .AutoSize = False, .Size = New Size(width, 32), .BackColor = Color.Transparent,
+            .BackColor1 = 表面色, .BorderColor = 表面色, .BorderSize = 0, .BorderRadius = 5,
+            .HoverBackColor1 = Color.FromArgb(40, 220, 220, 220), .PressedBackColor1 = Color.FromArgb(80, 220, 220, 220),
+            .ForeColor = 正文色, .Margin = New Padding(3, 1, 3, 1)}
+    End Function
+
+    Private Shared Function 下拉(width As Integer) As ModernComboBox
+        Return New ModernComboBox With {.Size = New Size(width, 32), .Editable = False, .BackColor = Color.Transparent,
+            .BackColor1 = 表面色, .ForeColor = 正文色, .BorderColor = Color.FromArgb(64, 64, 64),
+            .BorderColorFocus = Color.OliveDrab, .BorderSize = 1, .BorderRadius = 5,
+            .Margin = New Padding(3, 1, 3, 1)}
+    End Function
+
     Friend Sub New(取句柄 As Func(Of IntPtr))
         当前句柄 = 取句柄
         DoubleBuffered = True
         ResizeRedraw = True
         Dock = DockStyle.Fill
-        BackColor = Color.FromArgb(24, 28, 35)
-        ForeColor = Color.Gainsboro
+        BackColor = 背景色
+        ForeColor = 正文色
         不兼容 = Marshal.SizeOf(Of 分析数据)() <> CInt(数据大小)
         节目不兼容 = Marshal.SizeOf(Of 节目条目)() <> 96 OrElse Marshal.SizeOf(Of 节目数据)() <> 184 OrElse Marshal.SizeOf(Of 节目分页)() <> 104
         分页内存 = Marshal.AllocHGlobal(512 * 96)
-        Dim 工具 As New FlowLayoutPanel With {.Dock = DockStyle.Top, .Height = 工具高, .WrapContents = False, .BackColor = BackColor}
-        Dim 返回播放 As New Button With {.Text = "跟随播放", .Width = 80, .Height = 28, .FlatStyle = FlatStyle.Flat}
-        Dim 放大 As New Button With {.Text = "+", .Width = 32, .Height = 28, .FlatStyle = FlatStyle.Flat}
-        Dim 缩小 As New Button With {.Text = "−", .Width = 32, .Height = 28, .FlatStyle = FlatStyle.Flat}
+        Dim 工具 As New FlowLayoutPanel With {.Dock = DockStyle.Top, .Height = 工具高, .WrapContents = False, .BackColor = 背景色, .Padding = New Padding(4, 1, 4, 1)}
+        Dim 返回播放 = 按钮("跟随播放", 96)
+        返回播放.BackColor1 = Color.OliveDrab
+        Dim 放大 = 按钮("＋", 38)
+        Dim 缩小 = 按钮("−", 38)
         工具.Controls.AddRange(New Control() {模式, 段选择, 返回播放, 放大, 缩小})
         Controls.Add(工具)
         AddHandler 模式.Click, Sub()
                                   输出视图 = Not 输出视图
                                   模式.Text = If(输出视图, "Output 分析", "Programme 历史")
-                                  段选择.Enabled = Not 输出视图
+                                   段选择.Enabled = Not 输出视图
+                                   模式.BackColor1 = If(输出视图, Color.OliveDrab, 表面色)
                                   If Not 输出视图 Then 退订()
                                   刷新数据(Me, EventArgs.Empty)
                               End Sub
@@ -461,41 +485,41 @@ Friend NotInheritable Class 声航分析页
         Dim 行 = Font.Height + 6, 边 = 行, 宽 = ClientSize.Width - 2 * 边
         Dim 顶 = 工具高 + 边
         If 宽 <= 0 Then Return
-        g.DrawString("Programme · 媒体时间 · 监听增益 / 变速前", Font, Brushes.WhiteSmoke, 边, 顶)
+        g.DrawString("Programme · 媒体时间 · 监听增益 / 变速前", Font, 正文画刷, 边, 顶)
         If 节目状态 <> "" Then
-            g.DrawString(节目状态, Font, Brushes.Silver, New RectangleF(边, 顶 + 行, 宽, 3 * 行))
+            g.DrawString(节目状态, Font, 次字画刷, New RectangleF(边, 顶 + 行, 宽, 3 * 行))
         Else
             Dim 有当前 = (节目.标志 And 1UI) <> 0 AndAlso (节目.标志 And (32UI Or 64UI)) = 0
             Dim 当前项 = If(有当前, 节目.当前, New 节目条目())
             Dim 播放 = If(节目.播放时间 = Long.MinValue, "—", $"{节目.播放时间 / 10000000.0:F2} s")
-            g.DrawString($"当前段 {节目.当前段} · 播放 {播放} · M {节目读数(当前项, 1UI, 当前项.瞬时, "LUFS")} · S {节目读数(当前项, 2UI, 当前项.短时, "LUFS")} · TP {节目读数(当前项, 4UI, 当前项.真峰, "dBTP")}", Font, Brushes.WhiteSmoke, 边, 顶 + 行)
+            g.DrawString($"当前段 {节目.当前段} · 播放 {播放} · M {节目读数(当前项, 1UI, 当前项.瞬时, "LUFS")} · S {节目读数(当前项, 2UI, 当前项.短时, "LUFS")} · TP {节目读数(当前项, 4UI, 当前项.真峰, "dBTP")}", Font, 正文画刷, 边, 顶 + 行)
         End If
         Dim 说明 = If(正在分页, "正在载入历史 · ", "") & If((节目.标志 And 2UI) <> 0, "播放头之后的测量尚未显示 · ", "") &
                    If((节目.标志 And 128UI) <> 0, "精确读数缓存已淘汰旧块 · ", "")
-        g.DrawString($"{说明}保留 {节目.保留桶}/9000 桶 · 丢块 {节目.丢块} · 无效 {节目.无效块} · 缺口 {节目.缺口} · 淘汰 {节目.淘汰桶}", Font, Brushes.Silver, 边, 顶 + 2 * 行)
+        g.DrawString($"{说明}保留 {节目.保留桶}/9000 桶 · 丢块 {节目.丢块} · 无效 {节目.无效块} · 缺口 {节目.缺口} · 淘汰 {节目.淘汰桶}", Font, 次字画刷, 边, 顶 + 2 * 行)
         Dim 底 = ClientSize.Height - 3 * 行, 图顶 = 顶 + 4 * 行
         If 宽 < 18 * 行 OrElse 底 - 图顶 < 5 * 行 Then
             节目图区域 = Rectangle.Empty
-            g.DrawString("请放大窗口查看 Programme 历史", Font, Brushes.Silver, 边, 顶 + 3 * 行)
+            g.DrawString("请放大窗口查看 Programme 历史", Font, 次字画刷, 边, 顶 + 3 * 行)
             Return
         End If
         Dim 图左 = 边 + 3 * 行, 图宽 = 宽 - 3 * 行
         Dim 图高 = (底 - 图顶 - 2 * 行) \ 2, 峰顶 = 图顶 + 图高 + 2 * 行
         节目图区域 = Rectangle.FromLTRB(图左, 图顶, 图左 + 图宽, 峰顶 + 图高)
-        g.FillRectangle(Brushes.Black, 图左, 图顶, 图宽, 图高)
-        g.FillRectangle(Brushes.Black, 图左, 峰顶, 图宽, 图高)
+        g.FillRectangle(图表背景刷, 图左, 图顶, 图宽, 图高)
+        g.FillRectangle(图表背景刷, 图左, 峰顶, 图宽, 图高)
         For db = -60 To 0 Step 20
             Dim y = 图顶 + CInt(-db / 70.0 * 图高)
             g.DrawLine(Pens.DimGray, 图左, y, 图左 + 图宽, y)
-            g.DrawString(db.ToString(), Font, Brushes.Gray, 边, y)
+            g.DrawString(db.ToString(), Font, 次字画刷, 边, y)
         Next
         For db = -60 To 0 Step 20
             Dim y = 峰顶 + CInt((6 - db) / 66.0 * 图高)
             g.DrawLine(Pens.DimGray, 图左, y, 图左 + 图宽, y)
-            g.DrawString(db.ToString(), Font, Brushes.Gray, 边, y - 行 \ 2)
+            g.DrawString(db.ToString(), Font, 次字画刷, 边, y - 行 \ 2)
         Next
-        g.DrawString("青 M / 金 S · LUFS", Font, Brushes.Silver, 图左, 图顶 - 行)
-        g.DrawString("TP · dBTP（跨桶块显示保守峰值）", Font, Brushes.Silver, 图左, 峰顶 - 行)
+        g.DrawString("青 M / 金 S · LUFS", Font, 次字画刷, 图左, 图顶 - 行)
+        g.DrawString("TP · dBTP（跨桶块显示保守峰值）", Font, 次字画刷, 图左, 峰顶 - 行)
         Dim 开始秒 = 查看末尾秒 - 查看跨度秒
         Dim 上个M As Point?, 上个S As Point?, 上个末尾 As Long = Long.MinValue
         Dim 存在 As Boolean
@@ -533,13 +557,13 @@ Friend NotInheritable Class 声航分析页
             If (项.标志 And 2UI) <> 0 Then g.DrawLine(Pens.SlateGray, x, 峰顶 + 图高 - 3, x, 峰顶 + 图高)
             上个末尾 = 项.测量末尾
         Next
-        If Not 存在 Then g.DrawString("此范围尚无已播放的 Programme 测量", Font, Brushes.Silver, 图左, 图顶 + 行)
+        If Not 存在 Then g.DrawString("此范围尚无已播放的 Programme 测量", Font, 次字画刷, 图左, 图顶 + 行)
         If 查看段 = 节目.当前段 AndAlso 节目.播放时间 <> Long.MinValue Then
             Dim x = 图左 + CInt((节目.播放时间 / 10000000.0 - 开始秒) / 查看跨度秒 * (图宽 - 1))
             If x >= 图左 AndAlso x < 图左 + 图宽 Then g.DrawLine(Pens.WhiteSmoke, x, 图顶, x, 峰顶 + 图高)
         End If
-        g.DrawString($"段 {查看段} · {开始秒:F1} → {查看末尾秒:F1} s · {If(跟随播放, "跟随播放", "历史回看")} · 拖动/滚轮平移 · Ctrl+滚轮缩放", Font, Brushes.Silver, 边, 底 + 行 \ 2)
-        g.DrawString("灰线：缺口/无效 · 底部灰点：部分覆盖 · 仅含已测量 PCM；非整节目离线报告", Font, Brushes.Silver, 边, 底 + 行 + 行 \ 2)
+        g.DrawString($"段 {查看段} · {开始秒:F1} → {查看末尾秒:F1} s · {If(跟随播放, "跟随播放", "历史回看")} · 拖动/滚轮平移 · Ctrl+滚轮缩放", Font, 次字画刷, 边, 底 + 行 \ 2)
+        g.DrawString("灰线：缺口/无效 · 底部灰点：部分覆盖 · 仅含已测量 PCM；非整节目离线报告", Font, 次字画刷, 边, 底 + 行 + 行 \ 2)
     End Sub
 
     Private Sub 绘制输出(g As Graphics)
@@ -547,12 +571,12 @@ Friend NotInheritable Class 声航分析页
         Dim 宽 = ClientSize.Width - 2 * 边, 高 = ClientSize.Height - 工具高 - 2 * 边
         If 宽 <= 0 OrElse 高 <= 0 Then Return
         If 状态 <> "" Then
-            g.DrawString(状态, Font, Brushes.Silver, New RectangleF(边, 边, 宽, 高))
+            g.DrawString(状态, Font, 次字画刷, New RectangleF(边, 边, 宽, 高))
             Return
         End If
-        g.DrawString($"提交输出  {数据.输出时间 / 10000000.0:F2} s  ·  {数据.采样率} Hz / {数据.声道数} ch  ·  丢块 {数据.丢块}  ·  非媒体时间", Font, Brushes.WhiteSmoke, 边, 边)
+        g.DrawString($"提交输出  {数据.输出时间 / 10000000.0:F2} s  ·  {数据.采样率} Hz / {数据.声道数} ch  ·  丢块 {数据.丢块}  ·  非媒体时间", Font, 正文画刷, 边, 边)
         If 宽 < 18 * 行 OrElse 高 < 12 * 行 Then
-            g.DrawString("请放大窗口查看分析图", Font, Brushes.Silver, 边, 边 + 行)
+            g.DrawString("请放大窗口查看分析图", Font, 次字画刷, 边, 边 + 行)
             Return
         End If
         Dim 图高 = (高 - 7 * 行) \ 2, 图宽 = 宽 * 2 \ 3 - 行
@@ -560,13 +584,13 @@ Friend NotInheritable Class 声航分析页
         Dim 右宽 = 宽 - 图宽 - 行
         Dim 下 = 顶 + 图高 + 2 * 行
         Dim 相关 = If(数据.相关有效 <> 0, 数据.相关度.ToString("+0.000;-0.000;0.000"), "—")
-        g.DrawString($"通道 1 · Hann 4096 · {数据.频率间隔:F2} Hz/格 · −96…0 dBFS", Font, Brushes.Silver, 边, 顶 - 行)
-        g.DrawString($"通道 1/2 相关度  {相关}", Font, Brushes.Silver, 右, 顶 - 行)
-        g.DrawString("样本峰值 · 红：满幅  蓝：静音候选  灰：缺口", Font, Brushes.Silver, 边, 下 - 行)
-        g.DrawString("通道 RMS / 峰值保持", Font, Brushes.Silver, 右, 下 - 行)
+        g.DrawString($"通道 1 · Hann 4096 · {数据.频率间隔:F2} Hz/格 · −96…0 dBFS", Font, 次字画刷, 边, 顶 - 行)
+        g.DrawString($"通道 1/2 相关度  {相关}", Font, 次字画刷, 右, 顶 - 行)
+        g.DrawString("样本峰值 · 红：满幅  蓝：静音候选  灰：缺口", Font, 次字画刷, 边, 下 - 行)
+        g.DrawString("通道 RMS / 峰值保持", Font, 次字画刷, 右, 下 - 行)
         For Each y In {顶, 下}
-            g.FillRectangle(Brushes.Black, 边, y, 图宽, 图高)
-            g.FillRectangle(Brushes.Black, 右, y, 右宽, 图高)
+            g.FillRectangle(图表背景刷, 边, y, 图宽, 图高)
+            g.FillRectangle(图表背景刷, 右, y, 右宽, 图高)
         Next
         If 数据.频点数 > 1 Then
             Dim 上限 = 数据.采样率 / 2.0, 对数 = Math.Log(上限 / 20.0)
@@ -577,9 +601,9 @@ Friend NotInheritable Class 声航分析页
                 g.DrawLine(Pens.SteelBlue, x, 顶 + 图高, x, 顶 + 图高 - CInt(图高 * 高度比(数据.频谱保持(k))))
                 g.DrawLine(Pens.Turquoise, x, 顶 + 图高, x, 顶 + 图高 - CInt(图高 * 高度比(数据.幅值(k))))
             Next
-            g.DrawString($"20 Hz  →  {上限 / 1000:F1} kHz（对数） · 蓝色保持", Font, Brushes.Silver, 边, 顶 + 图高)
+            g.DrawString($"20 Hz  →  {上限 / 1000:F1} kHz（对数） · 蓝色保持", Font, 次字画刷, 边, 顶 + 图高)
         Else
-            g.DrawString("等待完整分析窗", Font, Brushes.Silver, 边, 顶)
+            g.DrawString("等待完整分析窗", Font, 次字画刷, 边, 顶)
         End If
         Dim 中横 = 右 + 右宽 \ 2, 中纵 = 顶 + 图高 \ 2, 半径 = Math.Min(右宽, 图高) \ 2
         g.DrawLine(Pens.DimGray, 右, 中纵, 右 + 右宽, 中纵)
@@ -597,7 +621,7 @@ Friend NotInheritable Class 声航分析页
                 g.DrawLine(笔, x, 下 + 图高, x, 下 + 图高 - Math.Max(3, CInt(图高 * 高度比(数据.历史峰值(i)))))
                 If (标记 And 4UI) <> 0 Then g.DrawLine(Pens.Gray, x, 下, x, 下 + 图高 \ 3)
             Next
-            g.DrawString($"{起点 / 10000000.0:F1} → {数据.输出时间 / 10000000.0:F1} s · 含提交补零，非节目质检", Font, Brushes.Silver, 边, 下 + 图高)
+            g.DrawString($"{起点 / 10000000.0:F1} → {数据.输出时间 / 10000000.0:F1} s · 含提交补零，非节目质检", Font, 次字画刷, 边, 下 + 图高)
         End If
         Dim 格宽 = 右宽 / CDbl(数据.声道数)
         For c = 0 To CInt(数据.声道数) - 1
@@ -605,7 +629,7 @@ Friend NotInheritable Class 声航分析页
             Dim h = CInt(图高 * 高度比(数据.均方根(c))), y = 下 + 图高 - CInt(图高 * 高度比(数据.峰值保持(c)))
             g.FillRectangle(Brushes.Teal, x, 下 + 图高 - h, w, h)
             g.DrawLine(Pens.Gold, x, y, x + w, y)
-            If 格宽 > 行 Then g.DrawString((c + 1).ToString(), Font, Brushes.Silver, x, 下 + 图高)
+            If 格宽 > 行 Then g.DrawString((c + 1).ToString(), Font, 次字画刷, x, 下 + 图高)
         Next
     End Sub
 End Class

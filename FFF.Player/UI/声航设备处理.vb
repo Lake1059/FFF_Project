@@ -14,27 +14,31 @@ Friend NotInheritable Class 声航设备处理
         .WrapContents = False, .AutoScroll = True, .Padding = New Padding(14, 10, 14, 16)}
     Private ReadOnly 正文字体 As New Font("Microsoft YaHei UI", 9.0F)
     Private ReadOnly 标题字体 As New Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold)
+    Private Shared ReadOnly 背景色 As Color = Color.FromArgb(24, 24, 24)
+    Private Shared ReadOnly 表面色 As Color = Color.FromArgb(32, 32, 32)
+    Private Shared ReadOnly 正文色 As Color = Color.FromArgb(220, 220, 220)
+    Private Shared ReadOnly 次字色 As Color = Color.FromArgb(160, 160, 160)
     Private ReadOnly 路由, 处理状态, 匹配状态, 分支仪表, 延迟状态, 声学状态, 反馈, 草稿状态 As HtmlColorLabel
     Private ReadOnly 启用 As New ModernCheckBox()
-    Private ReadOnly 淡化 As NumericUpDown = 数字(0, 100, 10, 1)
-    Private ReadOnly 窗长 As NumericUpDown = 数字(0, 60000, 400, 0)
-    Private ReadOnly 余量 As NumericUpDown = 数字(0, 24, 1, 1)
+    Private ReadOnly 淡化 As ModernNumericUpDown = 数字(0, 100, 10, 1)
+    Private ReadOnly 窗长 As ModernNumericUpDown = 数字(0, 60000, 400, 0)
+    Private ReadOnly 余量 As ModernNumericUpDown = 数字(0, 24, 1, 1)
     Private ReadOnly 分支选择 As New ModernComboBox()
     Private ReadOnly 矩阵开关 As New ModernCheckBox()
     Private ReadOnly 布局确认 As New ModernCheckBox()
-    Private ReadOnly 分频 As NumericUpDown = 数字(20, 300, 80, 1)
-    Private ReadOnly 重定向 As NumericUpDown = 数字(-60, 12, 0, 1)
-    Private ReadOnly 原始LFE As NumericUpDown = 数字(-60, 12, 0, 1)
+    Private ReadOnly 分频 As ModernNumericUpDown = 数字(20, 300, 80, 1)
+    Private ReadOnly 重定向 As ModernNumericUpDown = 数字(-60, 12, 0, 1)
+    Private ReadOnly 原始LFE As ModernNumericUpDown = 数字(-60, 12, 0, 1)
     Private ReadOnly FIR开关 As New ModernCheckBox()
-    Private ReadOnly FIR路径 As New TextBox With {.Width = 390}
-    Private ReadOnly FIR延迟 As NumericUpDown = 数字(0, 10000000, 0, 0)
+    Private ReadOnly FIR路径 As New ModernTextBox With {.Size = New Size(120, 32), .MultiLine = False}
+    Private ReadOnly FIR延迟 As ModernNumericUpDown = 数字(0, 10000000, 0, 0)
     Private ReadOnly 通道区 As New FlowLayoutPanel With {.FlowDirection = Global.System.Windows.Forms.FlowDirection.TopDown, .WrapContents = False, .AutoSize = True}
     Private ReadOnly 通道行 As New List(Of 物理行)()
     Private ReadOnly SOFA开关 As New ModernCheckBox()
-    Private ReadOnly SOFA路径 As New TextBox With {.Width = 390}
-    Private ReadOnly 偏航 As NumericUpDown = 数字(-180, 180, 0, 1)
-    Private ReadOnly 俯仰 As NumericUpDown = 数字(-180, 180, 0, 1)
-    Private ReadOnly 横滚 As NumericUpDown = 数字(-180, 180, 0, 1)
+    Private ReadOnly SOFA路径 As New ModernTextBox With {.Size = New Size(120, 32), .MultiLine = False}
+    Private ReadOnly 偏航 As ModernNumericUpDown = 数字(-180, 180, 0, 1)
+    Private ReadOnly 俯仰 As ModernNumericUpDown = 数字(-180, 180, 0, 1)
+    Private ReadOnly 横滚 As ModernNumericUpDown = 数字(-180, 180, 0, 1)
     Private ReadOnly 应用处理, 应用声学, A路, B路, 开始匹配, 锁定匹配, 清除匹配, 保存Profile, 导入Profile As ModernButton
     Private 当前播放器 As IntPtr
     Private 当前代 As UInteger
@@ -49,17 +53,19 @@ Friend NotInheritable Class 声航设备处理
     Private Shared ReadOnly 扬声器名 As String() = {"FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC", "TFR", "TBL", "TBC", "TBR"}
 
     Private NotInheritable Class 物理行
-        Friend Trim, Delay As NumericUpDown
+        Friend Trim, Delay As ModernNumericUpDown
         Friend Polarity, Small, Subwoofer, MuteSub, OriginalLfe As ModernCheckBox
     End Class
 
     Friend Sub New(获取播放器 As Func(Of IntPtr))
         ArgumentNullException.ThrowIfNull(获取播放器)
         取句柄 = 获取播放器
-        BackColor = Color.FromArgb(14, 17, 22)
+        BackColor = 背景色
         BackColor1 = BackColor
         BorderSize = 0
         Font = 正文字体
+        ForeColor = 正文色
+        内容.BackColor = 背景色
         Controls.Add(内容)
         内容.SuspendLayout()
         路由 = 标签(内容, "设备处理 · 等待当前 PCM 端点", True)
@@ -81,7 +87,7 @@ Friend NotInheritable Class 声航设备处理
         行标签(总行, "淡化 ms") : 总行.Controls.Add(淡化)
         行标签(总行, "最短 RMS ms") : 总行.Controls.Add(窗长)
         行标签(总行, "余量 dB") : 总行.Controls.Add(余量)
-        应用处理 = 按钮(总行, "应用两分支", 114, AddressOf 提交处理)
+        应用处理 = 按钮(总行, "应用两分支", 114, AddressOf 提交处理, True)
         Dim 分支行 = 新行()
         行标签(分支行, "编辑分支")
         配置组合(分支选择, {"A", "B"}, 70, 分支行)
@@ -128,12 +134,17 @@ Friend NotInheritable Class 声航设备处理
                                       偏航.Value = 0 : 俯仰.Value = 0 : 横滚.Value = 0
                                   End Sub)
         Dim 声学操作 = 新行()
-        应用声学 = 按钮(声学操作, "应用声学设置", 126, AddressOf 提交声学)
+        应用声学 = 按钮(声学操作, "应用声学设置", 126, AddressOf 提交声学, True)
         按钮(声学操作, "个人声学档案与盲测", 176, AddressOf 打开听者库)
         声学状态 = 标签(内容, "尚未读取声学状态。")
         标签(内容, "姿态正方向：Yaw 向右转头，Pitch 抬头，Roll 右耳向下（均为 ±180°）。<br>SOFA 未准备、资产失败或布局不支持时使用参数化回退；已双耳输入不重复处理。姿态只作用于监听，节目参考不旋转。")
         反馈 = 标签(内容, "等待当前播放会话。")
+        For Each c As HtmlColorLabel In New HtmlColorLabel() {路由, 处理状态, 匹配状态, 分支仪表, 延迟状态, 声学状态, 反馈, 草稿状态}
+            c.ForeColor = 正文色
+        Next
         内容.ResumeLayout()
+        AddHandler 内容.SizeChanged, AddressOf 调整布局
+        调整布局(Nothing, EventArgs.Empty)
         AddHandler 分支选择.SelectedIndexChanged, AddressOf 切换编辑分支
         监听编辑(启用, False) : 监听编辑(淡化, False) : 监听编辑(窗长, False) : 监听编辑(余量, False)
         For Each c As Control In New Control() {矩阵开关, 布局确认, 分频, 重定向, 原始LFE, FIR开关, FIR路径, FIR延迟}
@@ -147,29 +158,45 @@ Friend NotInheritable Class 声航设备处理
 
     Private Function 新行() As FlowLayoutPanel
         Dim row As New FlowLayoutPanel With {.AutoSize = True, .AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            .WrapContents = True, .MaximumSize = New Size(760, 0), .Margin = New Padding(0, 3, 0, 3)}
+            .WrapContents = True, .MaximumSize = New Size(760, 0), .BackColor = 表面色,
+            .Padding = New Padding(6), .Margin = New Padding(0, 4, 0, 4)}
         内容.Controls.Add(row)
         Return row
     End Function
 
+    Private Sub 调整布局(sender As Object, e As EventArgs)
+        Dim available = Math.Max(120, 内容.ClientSize.Width - 内容.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth)
+        For Each item As Control In 内容.Controls
+            If TypeOf item Is HtmlColorLabel Then
+                item.Width = available
+            ElseIf TypeOf item Is FlowLayoutPanel AndAlso item IsNot 通道区 Then
+                item.MaximumSize = New Size(available, 0)
+            End If
+        Next
+        Dim pathWidth = Math.Max(120, available - 230)
+        FIR路径.Width = pathWidth
+        SOFA路径.Width = pathWidth
+    End Sub
+
     Private Function 标签(parent As Control, text As String, Optional title As Boolean = False) As HtmlColorLabel
         Dim c As New HtmlColorLabel With {.AutoSize = False, .Size = New Size(740, If(title, 30, 44)), .Text = text,
-            .BackColor = Color.Transparent, .ForeColor = If(title, Color.FromArgb(120, 235, 220), Color.FromArgb(205, 216, 229)),
-            .Font = If(title, 标题字体, 正文字体), .TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft, .Margin = New Padding(3, 2, 3, 2)}
+            .BackColor = If(title, 表面色, Color.Transparent), .ForeColor = If(title, Color.YellowGreen, 次字色),
+            .Font = If(title, 标题字体, 正文字体), .TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft, .Margin = New Padding(3, 3, 3, 3)}
         parent.Controls.Add(c)
         Return c
     End Function
 
     Private Sub 行标签(parent As Control, text As String)
-        Dim c As New Label With {.Text = text, .AutoSize = True, .ForeColor = Color.Silver,
-            .Font = 正文字体, .Margin = New Padding(4, 7, 2, 3)}
+        Dim c As New Label With {.Text = text, .AutoSize = True, .ForeColor = 次字色,
+            .Font = 正文字体, .Margin = New Padding(4, 9, 2, 3)}
         parent.Controls.Add(c)
     End Sub
 
-    Private Function 按钮(parent As Control, text As String, width As Integer, action As Action) As ModernButton
-        Dim c As New ModernButton With {.Text = text, .AutoSize = False, .Size = New Size(width, 31), .BackColor = Color.Transparent,
-            .BackColor1 = Color.FromArgb(34, 40, 48), .BorderColor = Color.FromArgb(52, 62, 74), .BorderRadius = 6,
-            .HoverBackColor1 = Color.FromArgb(60, 90, 100), .ForeColor = Color.Gainsboro, .Font = 正文字体}
+    Private Function 按钮(parent As Control, text As String, width As Integer, action As Action, Optional accent As Boolean = False) As ModernButton
+        Dim c As New ModernButton With {.Text = text, .AutoSize = False, .Size = New Size(width, 32), .BackColor = Color.Transparent,
+            .BackColor1 = If(accent, Color.OliveDrab, 表面色), .BorderColor = 表面色, .BorderSize = 0, .BorderRadius = 5,
+            .HoverBackColor1 = Color.FromArgb(40, 220, 220, 220), .PressedBackColor1 = Color.FromArgb(80, 220, 220, 220),
+            .ForeColor = 正文色, .Font = 正文字体}
         AddHandler c.Click, Sub() action()
         parent.Controls.Add(c)
         Return c
@@ -184,17 +211,23 @@ Friend NotInheritable Class 声航设备处理
     End Sub
 
     Private Sub 配置组合(c As ModernComboBox, items As String(), width As Integer, parent As Control)
-        c.Items.AddRange(items) : c.Width = width : c.SelectedIndex = 0 : c.Font = 正文字体
+        c.Items.AddRange(items) : c.Size = New Size(width, 32) : c.SelectedIndex = 0 : c.Font = 正文字体
+        c.BackColor = Color.Transparent : c.BackColor1 = 表面色 : c.ForeColor = 正文色
+        c.BorderColor = Color.FromArgb(64, 64, 64) : c.BorderColorFocus = Color.OliveDrab : c.BorderSize = 1 : c.BorderRadius = 5
         parent.Controls.Add(c)
     End Sub
 
-    Private Shared Function 数字(lo As Decimal, hi As Decimal, value As Decimal, places As Integer) As NumericUpDown
-        Return New NumericUpDown With {.Minimum = lo, .Maximum = hi, .Value = value, .DecimalPlaces = places,
-            .Increment = If(places > 0, 0.1D, 1D), .Width = If(places > 0, 73, 91), .BackColor = Color.FromArgb(30, 36, 44), .ForeColor = Color.Gainsboro}
+    Private Shared Function 数字(lo As Decimal, hi As Decimal, value As Decimal, places As Integer) As ModernNumericUpDown
+        Return New ModernNumericUpDown With {.Minimum = CDbl(lo), .Maximum = CDbl(hi), .Value = CDbl(value), .DecimalPlaces = places,
+            .Increment = CDbl(If(places > 0, 0.1D, 1D)), .Size = New Size(96, 32), .BackColor = Color.Transparent,
+            .BackColor1 = 表面色, .BorderColor = Color.FromArgb(64, 64, 64), .BorderColorFocus = Color.OliveDrab,
+            .BorderSize = 1, .BorderRadius = 5, .ForeColor = 正文色}
     End Function
 
-    Private Sub 装饰文本框(c As TextBox)
-        c.BackColor = Color.FromArgb(30, 36, 44) : c.ForeColor = Color.Gainsboro : c.Font = 正文字体
+    Private Sub 装饰文本框(c As ModernTextBox)
+        c.BackColor = Color.Transparent : c.BackColor1 = 表面色 : c.ForeColor = 正文色 : c.Font = 正文字体
+        c.BorderColor = Color.FromArgb(64, 64, 64) : c.BorderColorFocus = Color.OliveDrab : c.BorderSize = 1 : c.BorderRadius = 5
+        c.Height = 32
     End Sub
 
     Private Sub 监听编辑(c As Control, acoustic As Boolean)
@@ -209,8 +242,8 @@ Friend NotInheritable Class 声航设备处理
                                       End Sub
         If TypeOf c Is ModernCheckBox Then
             AddHandler DirectCast(c, ModernCheckBox).CheckedChanged, changed
-        ElseIf TypeOf c Is NumericUpDown Then
-            AddHandler DirectCast(c, NumericUpDown).ValueChanged, changed
+        ElseIf TypeOf c Is ModernNumericUpDown Then
+            AddHandler DirectCast(c, ModernNumericUpDown).ValueChanged, changed
         ElseIf TypeOf c Is ModernComboBox Then
             AddHandler DirectCast(c, ModernComboBox).SelectedIndexChanged, changed
         Else
@@ -320,8 +353,8 @@ Friend NotInheritable Class 声航设备处理
         清除匹配.Enabled = A路.Enabled
         保存Profile.Enabled = 处理已读取 AndAlso 声学已读取 AndAlso 当前监听.设备键 <> ""
         导入Profile.Enabled = processing AndAlso 当前监听.channels > 0UI
-        A路.BackColor1 = If(processing AndAlso 当前处理.targetBranch = 0UI, Color.FromArgb(25, 104, 100), Color.FromArgb(34, 40, 48))
-        B路.BackColor1 = If(processing AndAlso 当前处理.targetBranch = 1UI, Color.FromArgb(25, 104, 100), Color.FromArgb(34, 40, 48))
+        A路.BackColor1 = If(processing AndAlso 当前处理.targetBranch = 0UI, Color.OliveDrab, 表面色)
+        B路.BackColor1 = If(processing AndAlso 当前处理.targetBranch = 1UI, Color.OliveDrab, 表面色)
     End Sub
 
     Private Sub 创建通道(channels As Integer, mask As UInteger)
@@ -365,9 +398,9 @@ Friend NotInheritable Class 声航设备处理
         草稿状态.Text = "草稿已读取；仪表刷新不覆盖当前编辑。"
     End Sub
 
-    Private Shared Sub 填数(c As NumericUpDown, value As Single)
+    Private Shared Sub 填数(c As ModernNumericUpDown, value As Single)
         If Not Single.IsFinite(value) Then Return
-        c.Value = Math.Clamp(CDec(value), c.Minimum, c.Maximum)
+        c.Value = Math.Clamp(CDbl(value), c.Minimum, c.Maximum)
     End Sub
 
     Private Sub 装载处理控件()

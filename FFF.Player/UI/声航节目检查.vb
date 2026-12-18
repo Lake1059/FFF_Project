@@ -210,58 +210,79 @@ Friend NotInheritable Class 声航节目检查
     Private 任务源 As CancellationTokenSource
     Private 探测结果, 结果 As 检查报告
     Private ReadOnly 来源 As New List(Of 检查来源)()
-    Private ReadOnly 轨道 As New LakeUI.ModernComboBox With {.Width = 300, .Height = 32, .BackColor = Color.Transparent, .BackColor1 = Color.FromArgb(34, 40, 48), .ForeColor = Color.Gainsboro}
-    Private ReadOnly 清单 As New LakeUI.ModernListBox With {.Dock = DockStyle.Fill, .ItemHeight = 30, .BackColor = Color.Transparent, .BackColor1 = Color.FromArgb(20, 24, 30), .ForeColor = Color.Gainsboro, .ItemSelectedColor = Color.FromArgb(48, 220, 220, 220)}
-    Private ReadOnly 文件名 As New Label With {.AutoEllipsis = True, .Dock = DockStyle.Fill, .ForeColor = Color.LightSkyBlue}
-    Private ReadOnly 状态 As New Label With {.Dock = DockStyle.Fill, .ForeColor = Color.Gainsboro, .AutoEllipsis = True}
-    Private ReadOnly 起点 As NumericUpDown = 数字(0, 9999999, 0, 3)
-    Private ReadOnly 终点 As NumericUpDown = 数字(0, 9999999, 0, 3)
-    Private ReadOnly 真峰 As NumericUpDown = 数字(-60, 12, -1, 1)
-    Private ReadOnly 静音 As NumericUpDown = 数字(-119, 0, -60, 1)
-    Private ReadOnly 持续 As NumericUpDown = 数字(0.1D, 3600, 2, 1)
-    Private ReadOnly 瞬时 As NumericUpDown = 数字(-70, 12, -15, 1)
-    Private ReadOnly 参数区 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .AutoSize = True, .Margin = Padding.Empty}
-    Private ReadOnly 扫描 As LakeUI.ModernButton = 按钮("开始检查")
+    Private Shared ReadOnly 背景色 As Color = Color.FromArgb(24, 24, 24)
+    Private Shared ReadOnly 表面色 As Color = Color.FromArgb(32, 32, 32)
+    Private Shared ReadOnly 正文色 As Color = Color.FromArgb(220, 220, 220)
+    Private Shared ReadOnly 次字色 As Color = Color.FromArgb(160, 160, 160)
+    Private Shared ReadOnly 分组标题字体 As New Font("Microsoft YaHei UI", 9.0F, FontStyle.Bold)
+    Private ReadOnly 轨道 As New LakeUI.ModernComboBox With {.Size = New Size(300, 32), .BackColor = Color.Transparent, .BackColor1 = 表面色,
+        .ForeColor = 正文色, .Editable = False, .BorderColor = Color.FromArgb(64, 64, 64), .BorderColorFocus = Color.OliveDrab, .BorderSize = 1, .BorderRadius = 5}
+    Private ReadOnly 清单 As New LakeUI.ModernListBox With {.Dock = DockStyle.Fill, .ItemHeight = 30, .BackColor = Color.Transparent, .BackColor1 = 表面色,
+        .ForeColor = 正文色, .ItemSelectedColor = Color.FromArgb(40, 220, 220, 220)}
+    Private ReadOnly 文件名 As New Label With {.AutoEllipsis = True, .Dock = DockStyle.Fill, .Height = 26, .ForeColor = Color.YellowGreen, .TextAlign = ContentAlignment.MiddleLeft}
+    Private ReadOnly 状态 As New Label With {.Dock = DockStyle.Fill, .ForeColor = 正文色, .AutoEllipsis = True}
+    Private ReadOnly 起点 As LakeUI.ModernNumericUpDown = 数字(0, 9999999, 0, 3)
+    Private ReadOnly 终点 As LakeUI.ModernNumericUpDown = 数字(0, 9999999, 0, 3)
+    Private ReadOnly 真峰 As LakeUI.ModernNumericUpDown = 数字(-60, 12, -1, 1)
+    Private ReadOnly 静音 As LakeUI.ModernNumericUpDown = 数字(-119, 0, -60, 1)
+    Private ReadOnly 持续 As LakeUI.ModernNumericUpDown = 数字(0.1D, 3600, 2, 1)
+    Private ReadOnly 瞬时 As LakeUI.ModernNumericUpDown = 数字(-70, 12, -15, 1)
+    Private ReadOnly 参数区 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .AutoSize = True, .WrapContents = True, .BackColor = 表面色,
+        .Padding = New Padding(6), .Margin = New Padding(0, 3, 0, 3)}
+    Private ReadOnly 扫描 As LakeUI.ModernButton = 按钮("开始检查", True)
     Private ReadOnly 停止 As LakeUI.ModernButton = 按钮("取消")
     Private ReadOnly 保存 As LakeUI.ModernButton = 按钮("导出报告")
 
-    Private Shared Function 数字(下界 As Decimal, 上界 As Decimal, 初始 As Decimal, 位 As Integer) As NumericUpDown
-        Return New NumericUpDown With {.Minimum = 下界, .Maximum = 上界, .Value = 初始, .DecimalPlaces = 位,
-            .Increment = If(位 = 1, 0.1D, 1D), .Width = If(位 = 1, 75, 110), .BackColor = Color.FromArgb(30, 36, 44), .ForeColor = Color.Gainsboro}
+    Private Shared Function 数字(下界 As Decimal, 上界 As Decimal, 初始 As Decimal, 位 As Integer) As LakeUI.ModernNumericUpDown
+        Return New LakeUI.ModernNumericUpDown With {.Minimum = CDbl(下界), .Maximum = CDbl(上界), .Value = CDbl(初始), .DecimalPlaces = 位,
+            .Increment = CDbl(If(位 = 1, 0.1D, 1D)), .Size = New Size(If(位 = 3, 136, 104), 32), .BackColor = Color.Transparent,
+            .BackColor1 = 表面色, .BorderColor = Color.FromArgb(64, 64, 64), .BorderColorFocus = Color.OliveDrab,
+            .BorderSize = 1, .BorderRadius = 5, .ForeColor = 正文色}
     End Function
-    Private Shared Function 按钮(文本 As String) As LakeUI.ModernButton
-        Return New LakeUI.ModernButton With {.Text = 文本, .AutoSize = False, .Size = New Size(94, 32), .BackColor = Color.Transparent,
-            .BackColor1 = Color.FromArgb(34, 40, 48), .BorderColor = Color.FromArgb(52, 62, 74), .BorderRadius = 6,
-            .HoverBackColor1 = Color.FromArgb(30, 220, 220, 220), .ForeColor = Color.Gainsboro}
+    Private Shared Function 按钮(文本 As String, Optional accent As Boolean = False) As LakeUI.ModernButton
+        Return New LakeUI.ModernButton With {.Text = 文本, .AutoSize = False, .Size = New Size(100, 32), .BackColor = Color.Transparent,
+            .BackColor1 = If(accent, Color.OliveDrab, 表面色), .BorderColor = 表面色, .BorderSize = 0, .BorderRadius = 5,
+            .HoverBackColor1 = Color.FromArgb(40, 220, 220, 220), .PressedBackColor1 = Color.FromArgb(80, 220, 220, 220),
+            .ForeColor = 正文色, .Margin = New Padding(3, 1, 3, 1)}
     End Function
     Private Shared Function 标签(文字 As String) As Label
-        Return New Label With {.Text = 文字, .AutoSize = True, .ForeColor = Color.Silver, .Margin = New Padding(5, 6, 2, 4)}
+        Return New Label With {.Text = 文字, .AutoSize = True, .ForeColor = 次字色, .Margin = New Padding(5, 9, 2, 3)}
+    End Function
+    Private Shared Function 分组标题(文字 As String) As Label
+        Return New Label With {.Text = 文字, .Dock = DockStyle.Fill, .Height = 26, .AutoSize = False, .ForeColor = Color.YellowGreen,
+            .BackColor = 表面色, .Font = 分组标题字体,
+            .TextAlign = ContentAlignment.MiddleLeft, .Padding = New Padding(8, 0, 0, 0), .Margin = New Padding(0, 2, 0, 2)}
     End Function
 
     Friend Sub New(Optional 当前文件 As Func(Of String) = Nothing, Optional 跳转 As Action(Of Double) = Nothing)
         绑定播放(当前文件, 跳转)
-        BackColor = Color.Transparent
-        BackColor1 = Color.FromArgb(14, 17, 22)
+        BackColor = 背景色
+        BackColor1 = 背景色
         BorderSize = 0
         Dock = DockStyle.Fill
-        Dim 表 As New TableLayoutPanel With {.Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 6, .Padding = New Padding(12), .BackColor = Color.FromArgb(14, 17, 22), .AutoScroll = True}
+        Dim 表 As New TableLayoutPanel With {.Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 9, .Padding = New Padding(12), .BackColor = 背景色, .AutoScroll = True}
         表.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100))
-        For Each 高 As Integer In {0, 26, 0, 0, 48, -1}
+        For Each 高 As Integer In {30, 0, 26, 30, 0, 0, 48, 30, -1}
             表.RowStyles.Add(New RowStyle(If(高 < 0, SizeType.Percent, If(高 = 0, SizeType.AutoSize, SizeType.Absolute)), If(高 < 0, 100, 高)))
         Next
         Dim 当前 = 按钮("当前文件"), 浏览 = 按钮("选择文件")
         参数区.Controls.AddRange(New Control() {当前, 浏览, 轨道})
-        Dim 区间 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .AutoSize = True}
+        Dim 区间 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .AutoSize = True, .WrapContents = True, .BackColor = 表面色,
+            .Padding = New Padding(6), .Margin = New Padding(0, 3, 0, 3)}
         区间.Controls.AddRange(New Control() {标签("起点 s"), 起点, 标签("终点 s（0 到末尾）"), 终点, 标签("真峰 dBTP"), 真峰, 标签("瞬时 LUFS"), 瞬时})
-        Dim 操作 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .AutoSize = True}
+        Dim 操作 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .AutoSize = True, .WrapContents = True, .BackColor = 表面色,
+            .Padding = New Padding(6), .Margin = New Padding(0, 3, 0, 3)}
         操作.Controls.AddRange(New Control() {标签("静音 dBFS"), 静音, 标签("持续 s"), 持续, 扫描, 停止, 保存})
         清单.MinimumSize = New Size(0, 90)
-        表.Controls.Add(参数区, 0, 0)
-        表.Controls.Add(文件名, 0, 1)
-        表.Controls.Add(区间, 0, 2)
-        表.Controls.Add(操作, 0, 3)
-        表.Controls.Add(状态, 0, 4)
-        表.Controls.Add(清单, 0, 5)
+        表.Controls.Add(分组标题("媒体来源"), 0, 0)
+        表.Controls.Add(参数区, 0, 1)
+        表.Controls.Add(文件名, 0, 2)
+        表.Controls.Add(分组标题("检查范围与阈值"), 0, 3)
+        表.Controls.Add(区间, 0, 4)
+        表.Controls.Add(操作, 0, 5)
+        表.Controls.Add(状态, 0, 6)
+        表.Controls.Add(分组标题("报告线索 · 双击跳转至事件前 2 秒"), 0, 7)
+        表.Controls.Add(清单, 0, 8)
         Controls.Add(表)
         文件名.Text = "节目检查 · 先选择本地文件或读取当前文件"
         状态.Text = "仅检查源音轨，不占用播放设备。静音及负相关仅作线索；双击事件回到前 2 秒。"

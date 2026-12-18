@@ -1,6 +1,4 @@
-﻿Imports System.ComponentModel
-Imports System.Drawing.Drawing2D
-Imports System.Runtime.InteropServices
+Imports System.ComponentModel
 
 ''' <summary>声航二级窗口：只读舞台 + IAMF 元素增益。授权模块态只显示模块自报场景。</summary>
 Friend NotInheritable Class Form声航
@@ -10,16 +8,27 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 应用增益 As Action(Of UInteger, Single)
     Private ReadOnly 渲染 As 声航渲染接口
     Friend ReadOnly 场景页控件 As New 声航场景页()
-    Private ReadOnly 选项卡 As New LakeUI.ModernTabControl()
+    Private ReadOnly 根布局 As New TableLayoutPanel()
+    Private ReadOnly 标题区 As New LakeUI.ModernPanel()
+    Private ReadOnly 标题文案 As New Label()
+    Private ReadOnly 说明文案 As New Label()
+    Private ReadOnly 根导航控件 As New LakeUI.ModernTabListControl()
+    Private ReadOnly 固定底栏控件 As New TableLayoutPanel()
+    Friend ReadOnly Property RootNavigation As LakeUI.ModernTabListControl
+        Get
+            Return 根导航控件
+        End Get
+    End Property
+    Friend ReadOnly Property FixedFooter As TableLayoutPanel
+        Get
+            Return 固定底栏控件
+        End Get
+    End Property
     Friend ReadOnly 渲染页控件 As New 声航渲染页()
     Friend ReadOnly 设备页控件 As 声航设备处理
     Friend ReadOnly 元素列表 As New LakeUI.ModernListBox()
     Private ReadOnly 对象层标题 As New Label()
 
-    <DllImport("dwmapi.dll", PreserveSig:=True)>
-    Private Shared Function DwmSetWindowAttribute(hwnd As IntPtr, attr As Integer,
-                                                   ByRef value As Integer, size As Integer) As Integer
-    End Function
     Private ReadOnly 增益标签 As New Label()
     Friend ReadOnly 增益条 As New LakeUI.ExcellentTrackBar()
     Friend ReadOnly 独奏开关 As New LakeUI.ModernCheckBox()
@@ -107,8 +116,8 @@ Friend NotInheritable Class Form声航
             AddHandler 设备页控件.操作反馈, AddressOf 报告操作
         End If
         Text = "声航 · 专业监听"
-        BackColor = Color.FromArgb(14, 17, 22)
-        ForeColor = Color.White
+        BackColor = Color.FromArgb(24, 24, 24)
+        ForeColor = Color.FromArgb(220, 220, 220)
         StartPosition = FormStartPosition.CenterParent
         AutoScaleDimensions = New SizeF(96.0F, 96.0F)
         AutoScaleMode = AutoScaleMode.Dpi
@@ -147,7 +156,6 @@ Friend NotInheritable Class Form声航
                                         底栏区间读取.清除()
                                     End Sub
         AddHandler HandleCreated, Sub()
-                                      应用深色标题栏()
                                       If Visible AndAlso Not IsDisposed AndAlso Not Disposing Then
                                           刷新底栏()
                                           底栏计时器.Start()
@@ -177,74 +185,112 @@ Friend NotInheritable Class Form声航
                               End Sub
     End Sub
 
-    Private Sub 应用深色标题栏()
-        Try
-            Dim 开 As Integer = 1
-            DwmSetWindowAttribute(Handle, 20, 开, 4)
-            Dim 底色 As Integer = ColorTranslator.ToWin32(Color.FromArgb(10, 13, 18))
-            DwmSetWindowAttribute(Handle, 35, 底色, 4)
-            Dim 字色 As Integer = ColorTranslator.ToWin32(Color.FromArgb(235, 239, 245))
-            DwmSetWindowAttribute(Handle, 36, 字色, 4)
-        Catch
-        End Try
-    End Sub
-
     Private Sub 构建界面(当前文件 As Func(Of String), 跳转 As Action(Of Double))
-        选项卡.Dock = DockStyle.Fill
-        选项卡.Margin = New Padding(0)
-        选项卡.TabStripHeight = 36
-        选项卡.TabStripBackColor = Color.FromArgb(14, 17, 22)
-        选项卡.ContentBackColor = Color.FromArgb(14, 17, 22)
-        选项卡.ContentBorderWidth = 0
-        选项卡.TabStripPadding = New Padding(12, 4, 12, 0)
-        选项卡.TabItemMinWidth = 92
-        选项卡.TabItemSpacing = 4
-        选项卡.TabItemBorderRadius = 6
-        选项卡.TabItemForeColor = Color.FromArgb(150, 160, 172)
-        选项卡.TabItemSelectedForeColor = Color.FromArgb(235, 240, 245)
-        选项卡.TabItemSelectedBackColor = Color.FromArgb(40, 220, 220, 220)
-        选项卡.TabItemHoverBackColor = Color.FromArgb(20, 220, 220, 220)
-        选项卡.IndicatorColor = Color.FromArgb(120, 235, 240)
-        选项卡.IndicatorHeight = 2
-        选项卡.IndicatorPadding = 12
-        Controls.Add(选项卡)
+        根布局.Dock = DockStyle.Fill
+        根布局.Margin = New Padding(0)
+        根布局.Padding = New Padding(12, 10, 12, 10)
+        根布局.BackColor = Color.FromArgb(24, 24, 24)
+        根布局.ColumnCount = 1
+        根布局.RowCount = 4
+        根布局.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
+        根布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 82.0F))
+        根布局.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
+        根布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 30.0F))
+        根布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 112.0F))
+
+        标题区.Dock = DockStyle.Fill
+        标题区.Margin = New Padding(0, 0, 0, 10)
+        标题区.BackColor = Color.Transparent
+        标题区.BackColor1 = Color.FromArgb(32, 32, 32)
+        标题区.BorderSize = 0
+        标题区.Controls.Clear()
+        Dim 标题布局 As New TableLayoutPanel With {
+            .Dock = DockStyle.Fill,
+            .Margin = New Padding(0),
+            .Padding = New Padding(16, 6, 16, 4),
+            .BackColor = Color.Transparent,
+            .ColumnCount = 1,
+            .RowCount = 2
+        }
+        标题布局.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
+        标题布局.RowStyles.Add(New RowStyle(SizeType.Absolute, 32.0F))
+        标题布局.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
+        标题文案.Dock = DockStyle.Fill
+        标题文案.Margin = New Padding(0)
+        标题文案.TextAlign = ContentAlignment.MiddleLeft
+        标题文案.Font = New Font("Microsoft YaHei UI", 14.0F, FontStyle.Bold)
+        标题文案.ForeColor = Color.YellowGreen
+        标题文案.Text = "声航 · 空间音频"
+        说明文案.Dock = DockStyle.Fill
+        说明文案.Margin = New Padding(0)
+        说明文案.TextAlign = ContentAlignment.MiddleLeft
+        说明文案.ForeColor = Color.FromArgb(160, 160, 160)
+        说明文案.AutoEllipsis = True
+        说明文案.Text = "监听安全控制、空间场景、渲染参数与节目测量；操作结果和设备回执显示在下方状态栏。"
+        标题布局.Controls.Add(标题文案, 0, 0)
+        标题布局.Controls.Add(说明文案, 0, 1)
+        标题区.Controls.Add(标题布局)
+        根布局.Controls.Add(标题区, 0, 0)
 
         场景页控件.Dock = DockStyle.Fill
         场景页控件.Margin = New Padding(0)
         构建场景元素编辑器()
         AddHandler 场景页控件.舞台.元素点击, AddressOf 场景元素点击
+        渲染页控件.Dock = DockStyle.Fill
+        渲染页控件.Margin = New Padding(0)
+
+        RootNavigation.Dock = DockStyle.Fill
+        RootNavigation.Margin = New Padding(0)
+        RootNavigation.BackColor = Color.FromArgb(24, 24, 24)
+        RootNavigation.TabStripBackColor = Color.FromArgb(24, 24, 24)
+        RootNavigation.ContentBackColor = Color.FromArgb(24, 24, 24)
+        RootNavigation.TabStripWidth = 164
+        RootNavigation.TabItemHeight = 36
+        RootNavigation.TabItemHoverBackColor = Color.FromArgb(40, 220, 220, 220)
+        RootNavigation.TabItemSelectedBackColor = Color.FromArgb(80, Color.OliveDrab)
+        RootNavigation.ScrollBarTrackColor = Color.FromArgb(20, 220, 220, 220)
+        RootNavigation.ScrollBarThumbColor = Color.FromArgb(40, 220, 220, 220)
+        RootNavigation.ScrollBarThumbHoverColor = Color.FromArgb(80, 220, 220, 220)
 
         If 取播放器 IsNot Nothing Then
-            选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("监听") With {
-                .BoundControl = 监听页控件})
+            RootNavigation.Items.Add(New LakeUI.ModernTabListControl.ModernTabPage With {
+                .Text = "监听",
+                .BoundControl = 监听页控件
+            })
         End If
-        渲染页控件.Dock = DockStyle.Fill
-        选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("场景") With {
+        RootNavigation.Items.Add(New LakeUI.ModernTabListControl.ModernTabPage With {
+            .Text = "场景",
             .BoundControl = 场景页控件
         })
-        选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("渲染") With {
+        RootNavigation.Items.Add(New LakeUI.ModernTabListControl.ModernTabPage With {
+            .Text = "渲染",
             .BoundControl = 渲染页控件
         })
         If 设备页控件 IsNot Nothing Then
-            选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("设备处理") With {
+            RootNavigation.Items.Add(New LakeUI.ModernTabListControl.ModernTabPage With {
+                .Text = "设备处理",
                 .BoundControl = 设备页控件
             })
         End If
         If 取播放器 IsNot Nothing Then
-            选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("分析") With {
+            RootNavigation.Items.Add(New LakeUI.ModernTabListControl.ModernTabPage With {
+                .Text = "分析",
                 .BoundControl = New 声航分析页(取播放器) With {.Dock = DockStyle.Fill}})
-            选项卡.Items.Add(New LakeUI.ModernTabControl.ModernTab("节目检查") With {
+            RootNavigation.Items.Add(New LakeUI.ModernTabListControl.ModernTabPage With {
+                .Text = "节目检查",
                 .BoundControl = New 声航节目检查(当前文件, 跳转) With {.Dock = DockStyle.Fill}})
         End If
-        选项卡.SelectedIndex = 0
+        RootNavigation.SelectedIndex = 0
+        根布局.Controls.Add(RootNavigation, 0, 1)
 
         状态标签.Dock = DockStyle.Bottom
         状态标签.Height = 30
         状态标签.TextAlign = ContentAlignment.MiddleLeft
-        状态标签.Padding = New Padding(18, 0, 0, 0)
-        状态标签.ForeColor = Color.FromArgb(150, 160, 172)
+        状态标签.Padding = New Padding(4, 0, 0, 0)
+        状态标签.ForeColor = Color.FromArgb(160, 160, 160)
         状态标签.Text = "等待场景…"
-        Controls.Add(状态标签)
+        根布局.Controls.Add(状态标签, 0, 2)
+        Controls.Add(根布局)
     End Sub
 
     ''' <summary>IAMF 对象编辑抽屉：只有可调元素时才出现在右栏底部。</summary>
@@ -253,7 +299,7 @@ Friend NotInheritable Class Form声航
             .Dock = DockStyle.Fill,
             .Margin = New Padding(0),
             .Padding = New Padding(14, 8, 14, 10),
-            .BackColor = Color.FromArgb(17, 23, 31),
+            .BackColor = Color.FromArgb(24, 24, 24),
             .ColumnCount = 1,
             .RowCount = 8
         }
@@ -272,21 +318,21 @@ Friend NotInheritable Class Form声航
         对象层标题.Text = "对象层"
         对象层标题.TextAlign = ContentAlignment.MiddleLeft
         对象层标题.Font = New Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold)
-        对象层标题.ForeColor = Color.FromArgb(53, 224, 200)
+        对象层标题.ForeColor = Color.YellowGreen
         布局.Controls.Add(对象层标题, 0, 0)
 
         元素列表.Dock = DockStyle.Fill
         元素列表.Margin = New Padding(0)
         元素列表.BackColor = Color.Transparent
-        元素列表.BackColor1 = Color.FromArgb(21, 28, 38)
-        元素列表.BorderColor = Color.FromArgb(38, 46, 56)
+        元素列表.BackColor1 = Color.FromArgb(32, 32, 32)
+        元素列表.BorderColor = Color.FromArgb(52, 52, 52)
         元素列表.BorderSize = 0
-        元素列表.BorderRadius = 8
+        元素列表.BorderRadius = 5
         元素列表.ItemHeight = 28
         元素列表.ItemPaddingLeft = 10
-        元素列表.ItemHoverColor = Color.FromArgb(20, 220, 220, 220)
-        元素列表.ItemSelectedColor = Color.FromArgb(40, 220, 220, 220)
-        元素列表.ForeColor = Color.FromArgb(220, 228, 236)
+        元素列表.ItemHoverColor = Color.FromArgb(40, 220, 220, 220)
+        元素列表.ItemSelectedColor = Color.FromArgb(80, 220, 220, 220)
+        元素列表.ForeColor = Color.FromArgb(220, 220, 220)
         元素列表.Font = New Font("Microsoft YaHei UI", 9.0F)
         AddHandler 元素列表.SelectedIndexChanged, AddressOf 选择变化
         布局.Controls.Add(元素列表, 0, 1)
@@ -309,7 +355,7 @@ Friend NotInheritable Class Form声航
         增益标签.Margin = New Padding(0)
         增益标签.TextAlign = ContentAlignment.MiddleLeft
         增益标签.Text = "元素增益 0.0 dB"
-        增益标签.ForeColor = Color.FromArgb(200, 210, 220)
+        增益标签.ForeColor = Color.FromArgb(220, 220, 220)
         布局.Controls.Add(增益标签, 0, 3)
 
         增益条.Dock = DockStyle.Fill
@@ -324,7 +370,7 @@ Friend NotInheritable Class Form声航
         增益条.TrackFillColor = Color.Transparent
         增益条.TrackThickness = 6
         增益条.TrackRadius = 3
-        增益条.ThumbColor = Color.OliveDrab
+        增益条.ThumbColor = Color.YellowGreen
         增益条.ThumbBorderWidth = 0
         增益条.ThumbWidth = 38
         增益条.ThumbHeight = 28
@@ -340,7 +386,7 @@ Friend NotInheritable Class Form声航
         元素电平标签.Margin = New Padding(0)
         元素电平标签.TextAlign = ContentAlignment.MiddleLeft
         元素电平标签.Text = "元素电平 —"
-        元素电平标签.ForeColor = Color.FromArgb(190, 200, 212)
+        元素电平标签.ForeColor = Color.FromArgb(220, 220, 220)
         布局.Controls.Add(元素电平标签, 0, 5)
 
         元素电平条.Dock = DockStyle.Fill
@@ -349,10 +395,10 @@ Friend NotInheritable Class Form声航
         元素电平条.Maximum = 1000
         元素电平条.Value = 0
         元素电平条.BackColor = Color.Transparent
-        元素电平条.BackColor1 = Color.FromArgb(26, 30, 36)
-        元素电平条.TrackColor = Color.FromArgb(32, 38, 46)
-        元素电平条.FillColor = Color.FromArgb(53, 224, 200)
-        元素电平条.BorderColor = Color.FromArgb(44, 52, 62)
+        元素电平条.BackColor1 = Color.FromArgb(32, 32, 32)
+        元素电平条.TrackColor = Color.FromArgb(48, 48, 48)
+        元素电平条.FillColor = Color.YellowGreen
+        元素电平条.BorderColor = Color.FromArgb(52, 52, 52)
         元素电平条.BorderSize = 1
         元素电平条.BorderRadius = 5
         元素电平条.AnimationDuration = 80
@@ -362,7 +408,7 @@ Friend NotInheritable Class Form声航
         提示标签.Margin = New Padding(0)
         提示标签.Padding = New Padding(0, 8, 0, 0)
         提示标签.AutoEllipsis = True
-        提示标签.ForeColor = Color.FromArgb(138, 151, 168)
+        提示标签.ForeColor = Color.FromArgb(160, 160, 160)
         提示标签.Font = New Font("Microsoft YaHei UI", 8.0F)
         提示标签.Text = "Solo 后只有独奏元素进总线；Mute 始终优先。电平在推子后、求和前测量。"
         布局.Controls.Add(提示标签, 0, 7)
@@ -371,16 +417,19 @@ Friend NotInheritable Class Form声航
     End Sub
 
     Private Sub 构建底栏()
-        Dim 底栏 As New TableLayoutPanel With {.Dock = DockStyle.Bottom, .Height = 112,
-            .ColumnCount = 2, .RowCount = 2, .Padding = New Padding(12, 6, 12, 6),
-            .BackColor = Color.FromArgb(20, 24, 30), .Margin = New Padding(0)}
-        底栏.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
-        底栏.ColumnStyles.Add(New ColumnStyle(SizeType.Absolute, 210.0F))
-        底栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 42.0F))
-        底栏.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
+        FixedFooter.Dock = DockStyle.Fill
+        FixedFooter.Margin = New Padding(0, 6, 0, 0)
+        FixedFooter.Padding = New Padding(12, 6, 12, 6)
+        FixedFooter.ColumnCount = 2
+        FixedFooter.RowCount = 2
+        FixedFooter.BackColor = Color.FromArgb(32, 32, 32)
+        FixedFooter.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F))
+        FixedFooter.ColumnStyles.Add(New ColumnStyle(SizeType.Absolute, 230.0F))
+        FixedFooter.RowStyles.Add(New RowStyle(SizeType.Absolute, 42.0F))
+        FixedFooter.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
         Dim 操作 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .WrapContents = False,
             .Margin = New Padding(0), .FlowDirection = FlowDirection.LeftToRight}
-        底栏.Controls.Add(操作, 0, 0)
+        FixedFooter.Controls.Add(操作, 0, 0)
         配置底栏按钮(底栏DIM, "DIM", 57, 操作, Sub() 底栏操作(声航监听.切换DIM(取底栏当前())))
         配置底栏按钮(底栏CUT, "CUT", 57, 操作, Sub() 底栏操作(声航监听.切换CUT(取底栏当前())))
         配置底栏按钮(底栏Mono, "Mono", 61, 操作, Sub() 底栏操作(声航监听.切换Mono(取底栏当前())))
@@ -398,24 +447,24 @@ Friend NotInheritable Class Form声航
             标签.Dock = DockStyle.Fill
             标签.Margin = New Padding(0)
             标签.TextAlign = ContentAlignment.MiddleLeft
-            标签.ForeColor = Color.FromArgb(160, 176, 193)
+            标签.ForeColor = Color.FromArgb(160, 160, 160)
             标签.AutoEllipsis = True
             说明.Controls.Add(标签)
         Next
         参考标签.Text = "REF · 此设备尚未保存数字参考值"
         底栏旁路回执.Text = "监听旁路 · —"
-        底栏.Controls.Add(说明, 0, 1)
+        FixedFooter.Controls.Add(说明, 0, 1)
         Dim 右栏 As New TableLayoutPanel With {.Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 4, .Margin = New Padding(6, 0, 0, 0)}
         右栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 22.0F))
         右栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 28.0F))
         右栏.RowStyles.Add(New RowStyle(SizeType.Absolute, 24.0F))
         右栏.RowStyles.Add(New RowStyle(SizeType.Percent, 100.0F))
-        底栏.Controls.Add(右栏, 1, 0)
-        底栏.SetRowSpan(右栏, 2)
+        FixedFooter.Controls.Add(右栏, 1, 0)
+        FixedFooter.SetRowSpan(右栏, 2)
         主音量标签.Dock = DockStyle.Fill
         主音量标签.Margin = New Padding(0)
         主音量标签.TextAlign = ContentAlignment.MiddleLeft
-        主音量标签.ForeColor = Color.FromArgb(220, 230, 240)
+        主音量标签.ForeColor = Color.FromArgb(220, 220, 220)
         主音量标签.Text = "播放器主音量 —"
         右栏.Controls.Add(主音量标签, 0, 0)
         主音量条.Dock = DockStyle.Fill
@@ -427,9 +476,9 @@ Friend NotInheritable Class Form声航
         主音量条.Enabled = False
         主音量条.TrackThickness = 5
         主音量条.TrackRadius = 3
-        主音量条.TrackColor = Color.FromArgb(75, 90, 104)
-        主音量条.TrackFillColor = Color.FromArgb(70, 145, 145)
-        主音量条.ThumbColor = Color.FromArgb(65, 105, 112)
+        主音量条.TrackColor = Color.FromArgb(80, 80, 80)
+        主音量条.TrackFillColor = Color.OliveDrab
+        主音量条.ThumbColor = Color.YellowGreen
         主音量条.ThumbBorderWidth = 0
         主音量条.ThumbWidth = 36
         主音量条.ThumbHeight = 24
@@ -452,7 +501,7 @@ Friend NotInheritable Class Form声航
         输出峰值标签.Dock = DockStyle.Fill
         输出峰值标签.Margin = New Padding(0)
         输出峰值标签.TextAlign = ContentAlignment.MiddleLeft
-        输出峰值标签.ForeColor = Color.FromArgb(160, 176, 193)
+        输出峰值标签.ForeColor = Color.FromArgb(160, 160, 160)
         输出峰值标签.Text = "输出峰值 — dBFS"
         右栏.Controls.Add(输出峰值标签, 0, 2)
         输出峰值条.Dock = DockStyle.Fill
@@ -460,16 +509,13 @@ Friend NotInheritable Class Form声航
         输出峰值条.Minimum = 0
         输出峰值条.Maximum = 600
         输出峰值条.BackColor = Color.Transparent
-        输出峰值条.BackColor1 = Color.FromArgb(30, 36, 44)
-        输出峰值条.TrackColor = Color.FromArgb(30, 36, 44)
-        输出峰值条.FillColor = Color.FromArgb(120, 235, 220)
+        输出峰值条.BackColor1 = Color.FromArgb(32, 32, 32)
+        输出峰值条.TrackColor = Color.FromArgb(48, 48, 48)
+        输出峰值条.FillColor = Color.YellowGreen
         输出峰值条.BorderRadius = 3
         输出峰值条.AnimationDuration = 80
         右栏.Controls.Add(输出峰值条, 0, 3)
-        Controls.Add(底栏)
-        ' Dock 从后往前布置，固定底栏和状态行必须先于填满页占用空间。
-        Controls.SetChildIndex(底栏, 0)
-        Controls.SetChildIndex(选项卡, 0)
+        根布局.Controls.Add(FixedFooter, 0, 3)
         刷新底栏()
     End Sub
 
@@ -479,12 +525,12 @@ Friend NotInheritable Class Form声航
         项.Size = New Size(宽, 32)
         项.Margin = New Padding(0, 2, 4, 0)
         项.BackColor = Color.Transparent
-        项.BackColor1 = Color.FromArgb(34, 40, 48)
-        项.HoverBackColor1 = Color.FromArgb(60, 90, 100)
-        项.PressedBackColor1 = Color.FromArgb(25, 104, 100)
-        项.BorderRadius = 6
+        项.BackColor1 = Color.FromArgb(48, 48, 48)
+        项.HoverBackColor1 = Color.FromArgb(40, 220, 220, 220)
+        项.PressedBackColor1 = Color.FromArgb(80, 220, 220, 220)
+        项.BorderRadius = 5
         项.BorderSize = 0
-        项.ForeColor = Color.FromArgb(225, 232, 240)
+        项.ForeColor = Color.FromArgb(220, 220, 220)
         项.Enabled = False
         AddHandler 项.Click, Sub() 执行()
         容器.Controls.Add(项)
@@ -545,7 +591,7 @@ Friend NotInheritable Class Form声航
         Dim 有旁路 = 可监听 AndAlso 声航监听.读取旁路(player, b) AndAlso b.generation = s.generation
         底栏旁路.Enabled = 有旁路
         底栏旁路.Text = If(有旁路 AndAlso b.bypassed <> 0UI, "恢复监听", "旁路监听")
-        底栏旁路.BackColor1 = If(有旁路 AndAlso b.bypassed <> 0UI, Color.FromArgb(25, 104, 100), Color.FromArgb(34, 40, 48))
+        底栏旁路.BackColor1 = If(有旁路 AndAlso b.bypassed <> 0UI, Color.OliveDrab, Color.FromArgb(48, 48, 48))
         If 有旁路 Then
             Dim 实际 = If(b.appliedRequest = 0UI, "本段尚无提交", If(b.effectiveBypassed <> 0UI, "输出已旁路", "输出监听处理"))
             底栏旁路回执.Text = $"旁路 {(If(b.bypassed <> 0UI, "开", "关"))} · {If(b.appliedRequest <> 0UI AndAlso b.appliedRequest = b.requestId, "请求已提交", "待输出")} · {实际}"
@@ -555,9 +601,9 @@ Friend NotInheritable Class Form声航
         For Each 项 In New LakeUI.ModernButton() {底栏DIM, 底栏CUT, 底栏Mono, 底栏清独听}
             项.Enabled = 可监听
         Next
-        底栏DIM.BackColor1 = If(可监听 AndAlso s.dimDb < 0, Color.FromArgb(25, 104, 100), Color.FromArgb(34, 40, 48))
-        底栏CUT.BackColor1 = If(可监听 AndAlso s.cut <> 0UI, Color.FromArgb(170, 59, 55), Color.FromArgb(34, 40, 48))
-        底栏Mono.BackColor1 = If(可监听 AndAlso s.mode = 6UI, Color.FromArgb(25, 104, 100), Color.FromArgb(34, 40, 48))
+        底栏DIM.BackColor1 = If(可监听 AndAlso s.dimDb < 0, Color.OliveDrab, Color.FromArgb(48, 48, 48))
+        底栏CUT.BackColor1 = If(可监听 AndAlso s.cut <> 0UI, Color.FromArgb(170, 59, 55), Color.FromArgb(48, 48, 48))
+        底栏Mono.BackColor1 = If(可监听 AndAlso s.mode = 6UI, Color.OliveDrab, Color.FromArgb(48, 48, 48))
         Dim 区间 As New 声航监听快照
         Dim 标志 As 声航区间标志 = 声航区间标志.无新增
         Dim 已读区间 = 可监听 AndAlso Visible AndAlso IsHandleCreated AndAlso 底栏区间读取.读取(player, s.generation, 区间, 标志)
@@ -572,9 +618,9 @@ Friend NotInheritable Class Form声航
             If(可监听, If(声航监听.支持区间, "区间读取暂不可用", "当前内核未提供区间峰值"), ""))
         输出峰值标签.Text = If(有峰, $"输出峰值 {If(峰 <= -120, "−∞", 峰.ToString("0.0"))} dBFS", "输出峰值 — dBFS") &
             If(说明 = "", "", " · " & 说明)
-        输出峰值标签.ForeColor = If((标志 And 声航区间标志.缺口) <> 0, Color.SandyBrown, Color.FromArgb(205, 216, 229))
+        输出峰值标签.ForeColor = If((标志 And 声航区间标志.缺口) <> 0, Color.SandyBrown, Color.FromArgb(220, 220, 220))
         输出峰值条.Value = CInt(Math.Clamp(峰 + 60.0F, 0.0F, 60.0F) * 10.0F)
-        输出峰值条.FillColor = If(峰 >= 0, Color.Salmon, If(峰 >= -6, Color.SandyBrown, Color.FromArgb(120, 235, 220)))
+        输出峰值条.FillColor = If(峰 >= 0, Color.Salmon, If(峰 >= -6, Color.SandyBrown, Color.YellowGreen))
         场景页控件.更新测量(s, 有快照)
     End Sub
 
@@ -672,7 +718,7 @@ Friend NotInheritable Class Form声航
         开关.BoxSize = 20
         开关.BoxTextSpacing = 8
         开关.ClickAnywhere = True
-        开关.ForeColor = Color.FromArgb(210, 220, 230)
+        开关.ForeColor = Color.FromArgb(220, 220, 220)
         开关.Font = New Font("Microsoft YaHei UI", 9.0F)
         开关.Text = 文本
         开关.Margin = New Padding(0, 2, 18, 0)
@@ -1136,9 +1182,9 @@ Friend NotInheritable Class Form声航
             ' LakeUI 动画线程可能正阻塞在 Invoke；先泵一次消息，避免 Join 等待自己。
             If IsHandleCreated AndAlso Not IsDisposed Then Application.DoEvents()
             ' LakeUI 标签页在窗体隐藏时会重新显示绑定控件，先解绑避免碰到已释放的页。
-            If Not 选项卡.IsDisposed Then
+            If Not RootNavigation.IsDisposed Then
                 Dim 页面集合 As New List(Of Control)()
-                For Each 项 In 选项卡.Items
+                For Each 项 In RootNavigation.Items
                     If 项.BoundControl IsNot Nothing Then 页面集合.Add(项.BoundControl)
                     项.BoundControl = Nothing
                 Next

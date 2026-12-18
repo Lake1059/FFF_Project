@@ -5,9 +5,19 @@ Imports System.Drawing
 Imports System.Linq
 Imports System.Text.RegularExpressions
 Imports System.Windows.Forms
+Imports LakeUI
 
 Friend NotInheritable Class HrtfQuiz
     Inherits Form
+
+    Private Shared ReadOnly Background As Color = Color.FromArgb(24, 24, 24)
+    Private Shared ReadOnly Surface As Color = Color.FromArgb(32, 32, 32)
+    Private Shared ReadOnly Ink As Color = Color.FromArgb(220, 220, 220)
+    Private Shared ReadOnly Muted As Color = Color.FromArgb(160, 160, 160)
+    Private Shared ReadOnly Accent As Color = Color.OliveDrab
+    Private Shared ReadOnly AccentBright As Color = Color.YellowGreen
+    Private Shared ReadOnly HoverSurface As Color = Color.FromArgb(40, 220, 220, 220)
+    Private Shared ReadOnly PressedSurface As Color = Color.FromArgb(80, 220, 220, 220)
 
     Private ReadOnly sources As HrtfModel()
     Private ReadOnly playback As HrtfPlayback
@@ -15,11 +25,11 @@ Friend NotInheritable Class HrtfQuiz
     Private ReadOnly comparison As HrtfAbx
     Private ReadOnly progressLabel As New Label()
     Private ReadOnly statusLabel As New Label()
-    Private ReadOnly listenButtons As Button()
+    Private ReadOnly listenButtons As ModernButton()
     Private ReadOnly heard As Boolean()
-    Private ReadOnly answers As RadioButton()
-    Private ReadOnly ratings As RadioButton()
-    Private ReadOnly submitButton As Button = MakeButton("提交答案")
+    Private ReadOnly answers As ModernCheckBox()
+    Private ReadOnly ratings As ModernCheckBox()
+    Private ReadOnly submitButton As ModernButton = MakeButton("提交答案", primary:=True)
     Private busy As Boolean = True
     Private released As Boolean
     Private resultText As String = ""
@@ -55,14 +65,20 @@ Friend NotInheritable Class HrtfQuiz
         ShowInTaskbar = False
         AutoScaleMode = AutoScaleMode.Dpi
         AutoScaleDimensions = New SizeF(96, 96)
-        ClientSize = New Size(590, If(abx, 330, 470))
-        BackColor = Color.FromArgb(26, 29, 35)
-        ForeColor = Color.WhiteSmoke
+        ClientSize = New Size(660, If(abx, 360, 500))
+        MinimumSize = ClientSize
+        BackColor = Background
+        ForeColor = Ink
         Font = New Font("Microsoft YaHei UI", 10.0F)
-        Dim layout As New TableLayoutPanel With {.Dock = DockStyle.Fill, .ColumnCount = 1, .Padding = New Padding(20, 12, 20, 12)}
+
+        Dim layout As New TableLayoutPanel With {
+            .Dock = DockStyle.Fill, .ColumnCount = 1, .Padding = New Padding(22, 14, 22, 14),
+            .BackColor = Background}
         Controls.Add(layout)
-        AddCaption(layout, progressLabel, "", Color.FromArgb(116, 211, 255))
-        AddCaption(layout, New Label(), If(abx, "请分别试听 A、B 和 X，再判断 X 与哪一个相同。", "请戴好耳机，试听后选择听到的方向，并为声音的外部化程度评分。"), ForeColor)
+        AddCaption(layout, progressLabel, "", Accent)
+        AddCaption(layout, New Label(),
+                   If(abx, "请分别试听 A、B 和 X，再判断 X 与哪一个相同。",
+                      "请戴好耳机，试听后选择听到的方向，并为声音的外部化程度评分。"), Ink)
 
         Dim titles = If(abx, New String() {"试听 A", "试听 B", "试听 X"}, New String() {"试听当前声音"})
         listenButtons = titles.Select(Function(title) MakeButton(title)).ToArray()
@@ -73,38 +89,48 @@ Friend NotInheritable Class HrtfQuiz
             listens.Controls.Add(button)
         Next
         layout.Controls.Add(listens)
-        AddCaption(layout, statusLabel, "正在准备试听声音…", Color.LightSteelBlue)
-        answers = AddChoices(layout, If(abx, New String() {"X 与 A 相同", "X 与 B 相同"}, HrtfTrials.Directions.ToArray()), If(abx, 2, 4))
+        AddCaption(layout, statusLabel, "正在准备试听声音…", Muted)
+
+        answers = AddChoices(layout,
+                             If(abx, New String() {"X 与 A 相同", "X 与 B 相同"}, HrtfTrials.Directions.ToArray()),
+                             If(abx, 2, 4))
         If Not abx Then
-            AddCaption(layout, New Label(), "外部化评分　1 = 声音在头内，5 = 声音清晰地来自头外", ForeColor)
+            AddCaption(layout, New Label(), "外部化评分　1 = 声音在头内，5 = 声音清晰地来自头外", Muted)
             ratings = AddChoices(layout, {"1", "2", "3", "4", "5"}, 5)
         Else
-            ratings = Array.Empty(Of RadioButton)()
+            ratings = Array.Empty(Of ModernCheckBox)()
         End If
+
         Dim actions = MakeGrid(2, 1)
         Dim quit = MakeButton("退出测试")
-        quit.DialogResult = DialogResult.Cancel
-        CancelButton = quit
+        AddHandler quit.Click, Sub() DialogResult = DialogResult.Cancel
         actions.Controls.Add(quit)
-        submitButton.BackColor = Color.FromArgb(25, 102, 146)
         AddHandler submitButton.Click, AddressOf SubmitAnswer
         actions.Controls.Add(submitButton)
         layout.Controls.Add(actions)
+
         playback = New HrtfPlayback(getPlayer)
+        Dim tabIndex = 0
+        AssignTabOrder(Me, tabIndex)
         BeginRound()
     End Sub
 
     Private Shared Sub AddCaption(layout As TableLayoutPanel, caption As Label, value As String, ink As Color)
         caption.Text = value
         caption.ForeColor = ink
+        caption.BackColor = Color.Transparent
         caption.Dock = DockStyle.Top
-        caption.Height = 36
+        caption.Height = 34
+        caption.Margin = New Padding(0, 2, 0, 2)
         caption.TextAlign = ContentAlignment.MiddleLeft
         layout.Controls.Add(caption)
     End Sub
 
     Private Shared Function MakeGrid(columns As Integer, rows As Integer) As TableLayoutPanel
-        Dim grid As New TableLayoutPanel With {.Dock = DockStyle.Top, .Height = rows * 48, .ColumnCount = columns, .RowCount = rows, .Margin = Padding.Empty}
+        Dim grid As New TableLayoutPanel With {
+            .Dock = DockStyle.Top, .Height = rows * 46 + 8, .ColumnCount = columns,
+            .RowCount = rows, .Margin = Padding.Empty, .Padding = New Padding(0, 4, 0, 4),
+            .BackColor = Color.Transparent}
         For i = 1 To columns
             grid.ColumnStyles.Add(New ColumnStyle(SizeType.Percent, 100.0F / columns))
         Next
@@ -114,19 +140,29 @@ Friend NotInheritable Class HrtfQuiz
         Return grid
     End Function
 
-    Private Shared Function MakeButton(title As String) As Button
-        Return New Button With {.Text = title, .Dock = DockStyle.Fill, .FlatStyle = FlatStyle.Flat,
-            .BackColor = Color.FromArgb(49, 57, 70), .ForeColor = Color.WhiteSmoke}
+    Private Shared Function MakeButton(title As String, Optional primary As Boolean = False) As ModernButton
+        Return New ModernButton With {
+            .AutoSize = False, .BackColor = Color.Transparent,
+            .BackColor1 = If(primary, Accent, Surface), .BorderColor = Color.Transparent,
+            .BorderRadius = 5, .BorderSize = 0, .Dock = DockStyle.Fill,
+            .ForeColor = If(primary, Color.White, Ink), .HoverBackColor1 = If(primary, AccentBright, HoverSurface),
+            .PressedBackColor1 = If(primary, Accent, PressedSurface), .Margin = New Padding(3),
+            .Text = title, .TabStop = True}
     End Function
 
-    Private Function AddChoices(layout As TableLayoutPanel, titles As String(), columns As Integer) As RadioButton()
+    Private Function AddChoices(layout As TableLayoutPanel, titles As String(), columns As Integer) As ModernCheckBox()
         Dim grid = MakeGrid(columns, titles.Length \ columns)
-        Dim choices(titles.Length - 1) As RadioButton
+        Dim choices(titles.Length - 1) As ModernCheckBox
         For i = 0 To titles.Length - 1
-            Dim choice As New RadioButton With {.Appearance = Appearance.Button, .Dock = DockStyle.Fill,
-                .FlatStyle = FlatStyle.Flat, .Text = titles(i), .TextAlign = ContentAlignment.MiddleCenter,
-                .BackColor = Color.FromArgb(42, 48, 58), .ForeColor = Color.WhiteSmoke}
-            choice.FlatAppearance.CheckedBackColor = Color.FromArgb(25, 102, 146)
+            Dim choice As New ModernCheckBox With {
+                .AutoSize = False, .BackColor = Surface, .BoxBorderRadius = 5,
+                .BoxBorderSize = 0, .BoxCheckedBackColor = Accent, .BoxInnerPadding = 6,
+                .BoxSize = 22, .BoxTextSpacing = 10, .BoxUncheckedBackColor = Surface,
+                .CheckMode = ModernCheckBox.CheckModeEnum.RadioButton, .ClickAnywhere = True,
+                .Dock = DockStyle.Fill, .ForeColor = Ink, .Margin = New Padding(3),
+                .Padding = New Padding(10, 0, 10, 0), .Text = titles(i), .TabStop = True}
+            choice.HoverCheckedBackColor = AccentBright
+            choice.HoverUncheckedBackColor = HoverSurface
             AddHandler choice.CheckedChanged, Sub() UpdateButtons()
             choices(i) = choice
             grid.Controls.Add(choice)
@@ -134,6 +170,16 @@ Friend NotInheritable Class HrtfQuiz
         layout.Controls.Add(grid)
         Return choices
     End Function
+
+    Private Shared Sub AssignTabOrder(parent As Control, ByRef index As Integer)
+        For Each child As Control In parent.Controls
+            If TypeOf child Is ModernButton OrElse TypeOf child Is ModernCheckBox Then
+                child.TabIndex = index
+                index += 1
+            End If
+            If child.HasChildren Then AssignTabOrder(child, index)
+        Next
+    End Sub
 
     Private Async Sub Prepare(sender As Object, e As EventArgs) Handles Me.Shown
         Try
@@ -166,7 +212,9 @@ Friend NotInheritable Class HrtfQuiz
         Dim ready = Not busy AndAlso heard.All(Function(done) done)
         For i = 0 To listenButtons.Length - 1
             listenButtons(i).Enabled = Not busy
-            listenButtons(i).BackColor = If(heard(i), Color.FromArgb(24, 105, 90), Color.FromArgb(49, 57, 70))
+            listenButtons(i).BackColor1 = If(heard(i), Accent, Surface)
+            listenButtons(i).HoverBackColor1 = If(heard(i), AccentBright, HoverSurface)
+            listenButtons(i).PressedBackColor1 = If(heard(i), Accent, PressedSurface)
         Next
         For Each choice In answers.Concat(ratings)
             choice.Enabled = ready
@@ -177,7 +225,7 @@ Friend NotInheritable Class HrtfQuiz
 
     Private Async Sub Listen(sender As Object, e As EventArgs)
         If busy OrElse released Then Return
-        Dim index = Array.IndexOf(listenButtons, DirectCast(sender, Button))
+        Dim index = Array.IndexOf(listenButtons, DirectCast(sender, ModernButton))
         busy = True
         heard(index) = False
         UpdateButtons()
@@ -236,6 +284,16 @@ Friend NotInheritable Class HrtfQuiz
         ReleasePlayback()
         MyBase.OnFormClosed(e)
     End Sub
+
+    Protected Overrides Function ProcessDialogKey(keyData As Keys) As Boolean
+        If (keyData And Keys.KeyCode) = Keys.Escape Then
+            ReleasePlayback()
+            DialogResult = DialogResult.Cancel
+            Close()
+            Return True
+        End If
+        Return MyBase.ProcessDialogKey(keyData)
+    End Function
 
     Protected Overrides Sub Dispose(disposing As Boolean)
         If disposing Then ReleasePlayback()

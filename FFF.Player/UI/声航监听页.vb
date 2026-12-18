@@ -10,12 +10,12 @@ Friend NotInheritable Class 声航监听页
     Private ReadOnly 刷新钟 As New Global.System.Windows.Forms.Timer With {.Interval = 100}
     Private ReadOnly 区间读取 As New 声航区间读取器()
     Private ReadOnly 内容 As New FlowLayoutPanel With {.Dock = DockStyle.Fill, .FlowDirection = FlowDirection.TopDown,
-        .WrapContents = False, .AutoScroll = True, .Padding = New Padding(16, 10, 16, 16)}
+        .WrapContents = False, .AutoScroll = True, .Padding = New Padding(16, 10, 16, 16), .BackColor = Color.FromArgb(24, 24, 24)}
     Private ReadOnly 正文字体 As New Font("Microsoft YaHei UI", 9.0F)
     Private ReadOnly 标题字体 As New Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold)
-    Private Shared ReadOnly 强调 As Color = Color.FromArgb(120, 235, 220)
-    Private Shared ReadOnly 常色 As Color = Color.FromArgb(34, 40, 48)
-    Private Shared ReadOnly 选中色 As Color = Color.FromArgb(25, 104, 100)
+    Private Shared ReadOnly 强调 As Color = Color.YellowGreen
+    Private Shared ReadOnly 常色 As Color = Color.FromArgb(32, 32, 32)
+    Private Shared ReadOnly 选中色 As Color = Color.OliveDrab
     Private Shared ReadOnly 警色 As Color = Color.FromArgb(170, 59, 55)
     Private ReadOnly 路由, 回执, 旁路回执, 目标提示, 节目, 响度, 输出, 反馈 As HtmlColorLabel
     Private ReadOnly 模式(6), 目标(2), 档位(3) As ModernButton
@@ -44,7 +44,7 @@ Friend NotInheritable Class 声航监听页
     Friend Sub New(取句柄 As Func(Of IntPtr))
         ArgumentNullException.ThrowIfNull(取句柄)
         获取播放器 = 取句柄
-        BackColor = Color.FromArgb(14, 17, 22)
+        BackColor = Color.FromArgb(24, 24, 24)
         AutoScaleMode = AutoScaleMode.Dpi
         AutoScaleDimensions = New SizeF(96, 96)
         Font = 正文字体
@@ -108,24 +108,25 @@ Friend NotInheritable Class 声航监听页
 
     Private Function 新行() As FlowLayoutPanel
         Dim 行 As New FlowLayoutPanel With {.AutoSize = True, .AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            .WrapContents = False, .Margin = New Padding(0, 2, 0, 2), .BackColor = Color.FromArgb(20, 24, 30)}
+            .WrapContents = False, .Margin = New Padding(0, 3, 0, 3), .Padding = New Padding(8, 2, 8, 2),
+            .BackColor = Color.FromArgb(32, 32, 32)}
         内容.Controls.Add(行)
         Return 行
     End Function
 
     Private Function 标签(容器 As Control, 文本 As String, 宽 As Integer, Optional 标题 As Boolean = False) As HtmlColorLabel
-        Dim 项 As New HtmlColorLabel With {.AutoSize = False, .Size = New Size(宽, 30), .Margin = New Padding(4, 1, 2, 1),
-            .BackColor = Color.Transparent, .ForeColor = If(标题, 强调, Color.FromArgb(205, 216, 229)),
+        Dim 项 As New HtmlColorLabel With {.AutoSize = False, .Size = New Size(宽, 32), .Margin = New Padding(4, 1, 2, 1),
+            .BackColor = Color.Transparent, .ForeColor = If(标题, 强调, Color.FromArgb(220, 220, 220)),
             .TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft, .Font = If(标题, 标题字体, 正文字体), .Text = 文本}
         容器.Controls.Add(项)
         Return 项
     End Function
 
     Private Function 按钮(容器 As Control, 文本 As String, 宽 As Integer, 执行 As Action) As ModernButton
-        Dim 项 As New ModernButton With {.AutoSize = False, .Size = New Size(宽, 30), .BackColor = Color.Transparent,
-            .BackColor1 = 常色, .BorderColor = Color.FromArgb(52, 62, 74), .BorderRadius = 6,
-            .HoverBackColor1 = Color.FromArgb(60, 90, 100), .PressedBackColor1 = 选中色,
-            .ForeColor = Color.FromArgb(225, 232, 240), .Font = 正文字体, .Text = 文本, .Enabled = False}
+        Dim 项 As New ModernButton With {.AutoSize = False, .Size = New Size(宽, 32), .BackColor = Color.Transparent,
+            .BackColor1 = 常色, .BorderColor = Color.FromArgb(52, 52, 52), .BorderSize = 0, .BorderRadius = 5,
+            .HoverBackColor1 = Color.FromArgb(40, 220, 220, 220), .PressedBackColor1 = Color.FromArgb(80, 220, 220, 220),
+            .ForeColor = Color.FromArgb(220, 220, 220), .Font = 正文字体, .Text = 文本, .Enabled = False}
         AddHandler 项.Click, Sub() 执行()
         容器.Controls.Add(项)
         Return 项

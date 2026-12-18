@@ -103,12 +103,34 @@ Friend Module HrtfIntegrationTests
         Dim merged = HrtfProfiles.报告文本(listener)
         Check(merged = "定位报告甲" & Environment.NewLine & Environment.NewLine & "ABX 报告乙", "报告区合并两类报告")
         Check(HrtfProfiles.报告文本(New HrtfListener()) = "尚未完成测试。", "空报告提示")
+        Dim highlightedModel As HrtfModel = Nothing
         Using window As New HrtfProfiles(Function() IntPtr.Zero)
             window.Size = New Size(980, 720)
             Dim field = window.GetType().GetField("_report", BindingFlags.NonPublic Or BindingFlags.Instance)
             Check(field IsNot Nothing, "窗口报告控件")
-            Dim box = TryCast(field.GetValue(window), TextBox)
-            Check(box IsNot Nothing, "窗口报告控件类型")
+            Dim box = TryCast(field.GetValue(window), LakeUI.ModernTextBox)
+            Check(box IsNot Nothing AndAlso box.MultiLine AndAlso box.ReadOnly, "报告区应使用只读多行 LakeUI 文本框")
+            Dim checksField = window.GetType().GetField("_modelChecks", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(checksField IsNot Nothing, "模型勾选列表字段")
+            Dim checks = TryCast(checksField.GetValue(window), List(Of LakeUI.ModernCheckBox))
+            Check(checks IsNot Nothing AndAlso checks.Count > 0, "模型勾选列表应至少包含内置模型")
+            Dim sourceField = window.GetType().GetField("_source", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(sourceField IsNot Nothing, "模型来源编辑框字段")
+            Dim sourceBox = TryCast(sourceField.GetValue(window), LakeUI.ModernTextBox)
+            Check(sourceBox IsNot Nothing, "模型来源编辑框")
+            highlightedModel = TryCast(checks(0).Tag, HrtfModel)
+            Dim highlightMethod = window.GetType().GetMethod("SetHighlightedModel", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(highlightedModel IsNot Nothing AndAlso highlightMethod IsNot Nothing, "模型高亮方法与模型")
+            highlightMethod.Invoke(window, New Object() {highlightedModel, True})
+            Dim highlightedField = window.GetType().GetField("_highlightedModel", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(highlightedField IsNot Nothing AndAlso highlightedField.GetValue(window) Is highlightedModel, "模型高亮与参测勾选状态独立")
+            sourceBox.Text = "编辑中的来源"
+            Dim before = checks(0).Checked
+            checks(0).Checked = Not before
+            Check(sourceBox.Text = "编辑中的来源", "勾选参测模型不得覆盖编辑中的来源")
+            highlightMethod.Invoke(window, New Object() {highlightedModel, True})
+            Check(sourceBox.Text = "编辑中的来源", "重复选择同一高亮模型不得覆盖编辑中的来源")
+            Check(window.SelectedModel Is Nothing, "高亮模型不得提前写入草稿输出")
             box.Text = merged
             window.Show()
             Application.DoEvents()
@@ -116,7 +138,36 @@ Friend Module HrtfIntegrationTests
                 window.DrawToBitmap(bitmap, New Rectangle(0, 0, bitmap.Width, bitmap.Height))
                 bitmap.Save(Path.Combine(Path.GetTempPath(), "3FP-HrtfProfiles.png"))
             End Using
-            window.Close()
+            Dim escMethod = window.GetType().GetMethod("ProcessDialogKey", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(escMethod IsNot Nothing AndAlso CBool(escMethod.Invoke(window, New Object() {Keys.Escape})) AndAlso window.IsDisposed,
+                  "档案窗口 Esc 应关闭窗口")
+        End Using
+
+        Dim candidateModel As New HrtfModel With {
+            .FilePath = "candidate.sofa",
+            .Sha256 = New String("A"c, 64)}
+        Using quiz As New HrtfQuiz(Function() IntPtr.Zero, {highlightedModel, candidateModel}, False)
+            Dim answersField = quiz.GetType().GetField("answers", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(answersField IsNot Nothing, "盲测答案字段")
+            Dim answers = TryCast(answersField.GetValue(quiz), LakeUI.ModernCheckBox())
+            Check(answers IsNot Nothing AndAlso answers.Length > 1 AndAlso
+                  answers.All(Function(a) a.CheckMode = LakeUI.ModernCheckBox.CheckModeEnum.RadioButton),
+                  "盲测答案使用 LakeUI 单选模式")
+            Check(answers(0).Parent Is answers(1).Parent, "同一答案组共享单选父容器")
+            answers(0).Checked = True
+            answers(1).Checked = True
+            Check(Not answers(0).Checked AndAlso answers(1).Checked, "同一答案组应互斥")
+            Dim ratingsField = quiz.GetType().GetField("ratings", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(ratingsField IsNot Nothing, "盲测评分字段")
+            Dim ratings = TryCast(ratingsField.GetValue(quiz), LakeUI.ModernCheckBox())
+            Check(ratings IsNot Nothing AndAlso ratings.Length > 1, "定位测试应有独立评分组")
+            ratings(0).Checked = True
+            Check(answers(1).Checked, "评分组勾选不得清除答案组")
+            ratings(1).Checked = True
+            Check(Not ratings(0).Checked AndAlso ratings(1).Checked AndAlso answers(1).Checked, "评分组内部互斥且与答案组隔离")
+            Dim quizEsc = quiz.GetType().GetMethod("ProcessDialogKey", BindingFlags.NonPublic Or BindingFlags.Instance)
+            Check(quizEsc IsNot Nothing AndAlso CBool(quizEsc.Invoke(quiz, New Object() {Keys.Escape})) AndAlso quiz.IsDisposed,
+                  "盲测窗口 Esc 应退出并释放试听")
         End Using
     End Sub
 

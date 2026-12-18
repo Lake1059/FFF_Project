@@ -13,7 +13,8 @@ Friend Module 声航界面冒烟
     Friend Function 运行() As Integer
         Dim 失败 As Integer = 0
         ' 与播放器一致：按 PerMonitorV2 建窗，否则 150% 缩放下窗口与截图都会错位。
-        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2)
+        Dim 验证96Dpi = String.Equals(Environment.GetEnvironmentVariable("FFF_SOUNDSCAPE_TEST_DPI_MODE"), "96", StringComparison.Ordinal)
+        Application.SetHighDpiMode(If(验证96Dpi, HighDpiMode.DpiUnaware, HighDpiMode.PerMonitorV2))
         AddHandler Application.ThreadException,
             Sub(sender, e)
                 Console.WriteLine("THREAD-EX: " & e.Exception.ToString())
@@ -110,6 +111,10 @@ Friend Module 声航界面冒烟
             窗口.TopMost = True
             窗口.Size = New Size(980, 640)
             窗口.Show()
+            If 验证96Dpi AndAlso 窗口.DeviceDpi <> 96 Then
+                Console.WriteLine($"FAIL 96 DPI 场景测试实际 DPI={窗口.DeviceDpi}")
+                失败 += 1
+            End If
             For i = 1 To 40
                 Application.DoEvents()
                 If LakeUI.GlobalOptions.ActiveBackend.HasValue AndAlso
@@ -160,11 +165,7 @@ Friend Module 声航界面冒烟
                 失败 += 1
             End If
 
-            Dim 选项卡 = 窗口.Controls.OfType(Of LakeUI.ModernTabControl)().FirstOrDefault()
-            If 选项卡 Is Nothing OrElse 选项卡.Items.Count <> 2 Then
-                Console.WriteLine("FAIL 声航窗口缺少场景/渲染两页")
-                失败 += 1
-            End If
+            失败 += 验证根导航(窗口, {"场景", "渲染"})
             If 窗口.渲染页控件 Is Nothing Then
                 Console.WriteLine("FAIL 声航窗口没有渲染页控件")
                 失败 += 1
@@ -416,12 +417,16 @@ Friend Module 声航界面冒烟
                             Return True
                         End Function
         }
-        Using 监听窗口 As New Form声航(Function() 场景, Sub(标识, 增益) 失败 += 1, 假渲染)
+        Using 监听窗口 As New Form声航(Function() 场景, Sub(标识, 增益) 失败 += 1, 假渲染,
+                                       Function() IntPtr.Zero)
             监听窗口.StartPosition = FormStartPosition.Manual
             监听窗口.Location = New Point(0, 0)
             监听窗口.TopMost = True
             监听窗口.Size = New Size(980, 640)
             监听窗口.Show()
+            Application.DoEvents()
+            失败 += 验证根导航(监听窗口, {"监听", "场景", "渲染", "设备处理", "分析", "节目检查"})
+            监听窗口.RootNavigation.SelectedIndex = 1
             Application.DoEvents()
             监听窗口.刷新场景()
             监听窗口.元素列表.SelectedIndex = 0
@@ -549,8 +554,8 @@ Friend Module 声航界面冒烟
                 失败 += 1
             End If
 
-            Dim 渲染选项卡 = 渲染窗口.Controls.OfType(Of LakeUI.ModernTabControl)().First()
-            渲染选项卡.SelectedIndex = 1
+            失败 += 验证根导航(渲染窗口, {"场景", "渲染"})
+            渲染窗口.RootNavigation.SelectedIndex = 1
             For i = 1 To 20
                 Application.DoEvents()
                 Thread.Sleep(100)
@@ -606,6 +611,114 @@ Friend Module 声航界面冒烟
         End If
         Console.WriteLine($"FAIL 声航界面 {失败} 项")
         Return 1
+    End Function
+
+    ''' <summary>验证声航根导航绑定、逐页可见性与固定底栏分区。</summary>
+    Private Function 验证根导航(窗口 As Form声航, 期望标题 As String()) As Integer
+        Dim 失败 As Integer = 0
+        Dim 导航 = 窗口.RootNavigation
+        If 导航 Is Nothing Then
+            Console.WriteLine("FAIL 声航窗口没有根层 ModernTabListControl")
+            Return 1
+        End If
+        If 导航.Items.Count <> 期望标题.Length Then
+            Console.WriteLine($"FAIL 声航根导航项数={导航.Items.Count} 期望={期望标题.Length}")
+            失败 += 1
+        End If
+
+        Dim 项数 = Math.Min(导航.Items.Count, 期望标题.Length)
+        For i = 0 To 项数 - 1
+            Dim 项 = 导航.Items(i)
+            If 项.IsSeparator OrElse 项.IsDescription OrElse 项.Text <> 期望标题(i) Then
+                Console.WriteLine($"FAIL 声航导航[{i}] 标题/类型={项.Text} separator={项.IsSeparator} description={项.IsDescription} 期望={期望标题(i)}")
+                失败 += 1
+            End If
+            Dim 页面 = 项.BoundControl
+            If 页面 Is Nothing Then
+                Console.WriteLine($"FAIL 声航导航[{i}] {期望标题(i)} 没有绑定页面")
+                失败 += 1
+                Continue For
+            End If
+
+            Dim 类型正确 As Boolean
+            Select Case 期望标题(i)
+                Case "监听" : 类型正确 = TypeOf 页面 Is 声航监听页
+                Case "场景" : 类型正确 = TypeOf 页面 Is 声航场景页
+                Case "渲染" : 类型正确 = TypeOf 页面 Is 声航渲染页
+                Case "设备处理" : 类型正确 = TypeOf 页面 Is 声航设备处理
+                Case "分析" : 类型正确 = TypeOf 页面 Is 声航分析页
+                Case "节目检查" : 类型正确 = TypeOf 页面 Is 声航节目检查
+                Case Else : 类型正确 = False
+            End Select
+            If Not 类型正确 Then
+                Console.WriteLine($"FAIL 声航导航[{i}] {期望标题(i)} 绑定类型={页面.GetType().Name}")
+                失败 += 1
+            End If
+            If 期望标题(i) = "场景" AndAlso Not Object.ReferenceEquals(页面, 窗口.场景页控件) Then
+                Console.WriteLine("FAIL 场景导航没有绑定窗口持有的场景页")
+                失败 += 1
+            ElseIf 期望标题(i) = "渲染" AndAlso Not Object.ReferenceEquals(页面, 窗口.渲染页控件) Then
+                Console.WriteLine("FAIL 渲染导航没有绑定窗口持有的渲染页")
+                失败 += 1
+            End If
+
+            导航.SelectedIndex = i
+            Application.DoEvents()
+            If 导航.SelectedIndex <> i OrElse 页面.Parent Is Nothing OrElse Not 页面.Visible Then
+                Dim 页面父级 = If(页面.Parent Is Nothing, "Nothing", 页面.Parent.GetType().Name)
+                Console.WriteLine($"FAIL 选择声航页 {期望标题(i)} 后页面没有显示（SelectedIndex={导航.SelectedIndex}, Parent={页面父级}, Visible={页面.Visible}）")
+                失败 += 1
+            End If
+            If TypeOf 页面 Is 声航场景页 Then
+                Dim 页面区域 = 页面.ClientRectangle
+                Dim 卡片区域 = Rectangle.Empty
+                Dim 已检查卡片 As New List(Of Control)()
+                For Each 卡片 As Control In 页面.Controls
+                    If Not 卡片.Visible Then Continue For
+                    If Not 页面区域.Contains(卡片.Bounds) Then
+                        Console.WriteLine($"FAIL 场景卡片超出页面：{卡片.GetType().Name}={卡片.Bounds} 页面={页面区域}")
+                        失败 += 1
+                    End If
+                    For Each 前卡片 In 已检查卡片
+                        If 前卡片.Bounds.IntersectsWith(卡片.Bounds) Then
+                            Console.WriteLine($"FAIL 场景卡片互相遮挡：{前卡片.GetType().Name}={前卡片.Bounds} {卡片.GetType().Name}={卡片.Bounds}")
+                            失败 += 1
+                        End If
+                    Next
+                    已检查卡片.Add(卡片)
+                    卡片区域 = If(卡片区域.IsEmpty, 卡片.Bounds, Rectangle.Union(卡片区域, 卡片.Bounds))
+                Next
+                If 卡片区域.Width < 页面区域.Width * 0.85 OrElse 卡片区域.Height < 页面区域.Height * 0.85 Then
+                    Console.WriteLine($"FAIL 场景布局没有铺满页面：卡片={卡片区域} 页面={页面区域}")
+                    失败 += 1
+                End If
+                Console.WriteLine($"INFO 场景布局：DPI={页面.DeviceDpi} 卡片={卡片区域} 页面={页面区域}")
+            End If
+            For j = 0 To 项数 - 1
+                If j = i Then Continue For
+                Dim 其他页 = 导航.Items(j).BoundControl
+                If 其他页 IsNot Nothing AndAlso Object.ReferenceEquals(其他页.Parent, 页面.Parent) AndAlso 其他页.Visible Then
+                    Console.WriteLine($"FAIL 选择声航页 {期望标题(i)} 时其他页 {导航.Items(j).Text} 仍可见")
+                    失败 += 1
+                End If
+            Next
+        Next
+
+        Dim 底栏 = 窗口.FixedFooter
+        If 底栏 Is Nothing OrElse 导航.Parent Is Nothing OrElse
+            Not Object.ReferenceEquals(导航.Parent, 底栏.Parent) Then
+            Console.WriteLine("FAIL 声航导航与固定底栏没有可比较的同父布局")
+            失败 += 1
+        ElseIf 导航.Bounds.IntersectsWith(底栏.Bounds) Then
+            Console.WriteLine($"FAIL 声航导航与固定底栏重叠：导航={导航.Bounds} 底栏={底栏.Bounds}")
+            失败 += 1
+        End If
+
+        If 导航.Items.Count > 0 Then
+            导航.SelectedIndex = 0
+            Application.DoEvents()
+        End If
+        Return 失败
     End Function
 
     ''' <summary>验证页面在控件树内的可见布局与实际绘制内容，不依赖交互桌面或屏幕 DC。</summary>
