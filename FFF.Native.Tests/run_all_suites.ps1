@@ -102,6 +102,9 @@ $Suites = @(
     @{ Name = "PlaybackTimeMathTests";  Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "VrrPolicyTests";         Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "D3D12DirectImportPolicyTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    # CopyFrame on D3D11/D3D12: real 8/10/16-bit output, SDR/HDR, domain-2,
+    # text/bitmap overlays, buffer contracts and presentation-state restoration.
+    @{ Name = "ScreenshotReadbackTests"; Kind = "Runner"; Seek = $false; TimeoutSec = 360; LinkLib = $true; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("--ffmpeg", "{FFmpeg}"); Runner = "run_screenshot_readback_tests.py" },
     @{ Name = "RouteBudgetTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "SegmentCacheTests";      Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "PacketCacheTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\IO\PacketCache.cpp"); Args = @() },

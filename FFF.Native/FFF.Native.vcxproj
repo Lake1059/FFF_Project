@@ -209,6 +209,7 @@
     <ClInclude Include="3FP\Render\SdrShaderBytecode.h" />
     <ClInclude Include="3FP\Render\SmtcController.h" />
     <ClInclude Include="3FP\Render\VideoRenderer.h" />
+    <ClInclude Include="3FP\Render\ColorMathCpu.h" />
     <ClInclude Include="3FP\Render\VideoShaderSettings.h" />
     <ClInclude Include="3FP\Render\TimedTextStrokeStyle.h" />
     <ClInclude Include="3FP\Render\D3D12\D3D12VideoRenderer.h" />

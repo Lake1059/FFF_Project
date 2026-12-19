@@ -1223,31 +1223,31 @@ Public NotInheritable Class 播放器会话
     End Sub
 
     ''' <summary>离屏回读一帧（截图用）。内核不支持或没有画面时返回 Nothing。
-    ''' 8 位返回 Format32bppArgb 位图；16 位返回 Format64bppArgb（线性 scRGB 半浮点，
-    ''' 1.0 = 80 nits），由调用方决定如何映射/保存。
+    ''' 返回 Format32bppArgb 的 SDR 位图：Bgra8 请求在内核侧保证是 SDR 码值——
+    ''' HDR / 宽色域 scRGB 输出链也由内核按 SDR 输出口径离屏重绘，保留 BT.709 直通和外部
+    ''' 已映射 SDR 结果，HDR 源走正常色调映射。剪贴板 / PNG / 缩略图直接用。
+    ''' ⚠ 不要改回请求 16 位再塞 GDI+ Format64bppArgb：那格式是 16 位整数通道（BGRA 顺序），
+    ''' 装不了 Rgba16Float 半浮点（RGBA 顺序、线性 scRGB），剪贴板全白、PNG 发灰过暗。
     ''' ⚠ 与屏幕抓取不同：这不依赖窗口可见，被遮挡或最小化时同样正确。</summary>
     Public Function 读取原始帧() As Bitmap
         If Not 播放器原生接口.支持帧回读 Then Return Nothing
         Dim 宽 As UInteger = 0UI, 高 As UInteger = 0UI
         If Not 播放器原生接口.取帧尺寸(取得句柄(), 宽, 高) Then Return Nothing
-        ' 先按 8 位问；若交换链是 16 位（HDR/广色域 SDR），改按 16 位取，避免量化丢精度。
-        Dim 位深 As UInteger = If(当前快照.视频输出位深度 >= 16, 16UI, 8UI)
-        Dim 每像素 = If(位深 = 16UI, 8UI, 4UI)
-        Dim 字节数 = CULng(宽) * 高 * 每像素
+        Dim 字节数 = CULng(宽) * 高 * 4UL
         If 字节数 = 0UL OrElse 字节数 > 268435456UL Then Return Nothing   ' 上限 256 MB
         Dim 缓冲(CInt(字节数) - 1) As Byte
         Dim 固定 = GCHandle.Alloc(缓冲, GCHandleType.Pinned)
         Try
-            Dim 实际宽 = 宽, 实际高 = 高, 实际位深 = 位深
+            Dim 实际宽 = 宽, 实际高 = 高, 实际位深 As UInteger = 8UI
             If Not 播放器原生接口.复制帧(取得句柄(), 固定.AddrOfPinnedObject(),
                                           CUInt(缓冲.Length), 实际宽, 实际高, 实际位深) Then Return Nothing
-            Dim 像素格式 = If(实际位深 = 16UI, Imaging.PixelFormat.Format64bppArgb,
-                                                Imaging.PixelFormat.Format32bppArgb)
-            Using 临时 As New Bitmap(CInt(实际宽), CInt(实际高),
-                                     CInt(CULng(实际宽) * If(实际位深 = 16UI, 8UI, 4UI)),
-                                     像素格式, 固定.AddrOfPinnedObject())
+            ' 8 位请求仍回 16 位只可能来自不认 SDR 映射的旧内核：宁可退回屏幕抓取回落，
+            ' 也不把半浮点字节当 GDI 32bpp 显示。
+            If 实际位深 <> 8UI Then Return Nothing
+            Using 临时 As New Bitmap(CInt(实际宽), CInt(实际高), CInt(CULng(实际宽) * 4UL),
+                                     Imaging.PixelFormat.Format32bppArgb, 固定.AddrOfPinnedObject())
                 ' Clone 出来，让位图不再依赖这块会被回收的缓冲。
-                Return 临时.Clone(New Rectangle(0, 0, CInt(实际宽), CInt(实际高)), 像素格式)
+                Return 临时.Clone(New Rectangle(0, 0, CInt(实际宽), CInt(实际高)), Imaging.PixelFormat.Format32bppArgb)
             End Using
         Finally
             固定.Free()

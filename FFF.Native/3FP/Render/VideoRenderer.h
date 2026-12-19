@@ -1093,6 +1093,9 @@ private:
     // Bit depth of the most recent CopyFrame result (8 or 16), so the host can label
     // the image it just received without inferring it from the request.
     std::uint32_t finalReadbackFormat_ = 0;
+    // Device/present-lock scoped output override for CopyFrame(Bgra8). Never
+    // changes the presentation mode, swap chain or the decoded source contract.
+    bool sdrReadback_ = false;
     ID3D11VideoDevice* videoDevice_;
     ID3D11VideoContext* videoContext_;
     ID3D11VideoProcessorEnumerator* videoProcessorEnumerator_;

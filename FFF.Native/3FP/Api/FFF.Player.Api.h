@@ -2052,12 +2052,17 @@ enum class FFF3FPCopyFrameLayout : std::uint32_t {
 };
 
 enum class FFF3FPCopyFrameFormat : std::uint32_t {
-    // 32bpp BGRA, 4 bytes per pixel. SDR code values.
+    // 32bpp BGRA, 4 bytes per pixel. SDR code values -- on every output chain:
+    // HDR / wide-gamut chains are re-rendered with the SDR shader output arm,
+    // preserving ordinary BT.709 codes, external display-referred SDR tables
+    // and HDR tone mapping. No FP16/PQ bytes are exposed as bitmap channels.
     Bgra8 = 0,
-    // 16-bit half-float RGBA, 8 bytes per pixel, in the linear scRGB contract
-    // (1.0 = 80 nits) -- i.e. the same values the HDR swap chain receives. A host
-    // that writes this to a file must map it to PQ/HLG itself; writing the raw
-    // numbers as if they were sRGB will look wrong.
+    // 16-bit half-float RGBA, 8 bytes per pixel: the raw shader output of the
+    // active chain. On the scRGB chain it is linear scRGB (1.0 = 80 nits) -- the
+    // same values the HDR swap chain receives; on the HDR10 chain it is the
+    // absolute PQ code in [0,1]. A host that writes this to a file must map it
+    // to PQ/HLG or SDR itself; writing the raw numbers as if they were sRGB will
+    // look wrong.
     Rgba16Float = 1,
 };
 

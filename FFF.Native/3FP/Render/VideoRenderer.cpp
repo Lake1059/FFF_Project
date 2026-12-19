@@ -6,6 +6,7 @@
 #include "3FP/Render/CicpSupport.h"
 #include "3FP/Render/ShaderBytecode.h"
 #include "3FP/Render/SdrShaderBytecode.h"
+#include "3FP/Render/ColorMathCpu.h"
 #include <emmintrin.h>
 #include <climits>
 #include <new>
@@ -99,8 +100,10 @@ extern "C" {
 #include <mutex>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
+using namespace FFFColorMathCpu;
 
 // Kernel log sink (PlayerApi.cpp). Declared at global scope with external linkage, the
 // same way PrefetchService/PlacementPolicy reach it: a declaration inside the unnamed
@@ -422,7 +425,6 @@ static_assert(SwapChainFormatForOutputBits(OutputBitDepthForSource(16, false)) =
 static_assert(SwapChainFormatForOutputBits(OutputBitDepthForSource(16, true)) ==
     DXGI_FORMAT_R16G16B16A16_FLOAT);
 
-float Clamp01(const float value) noexcept { return std::clamp(value, 0.0f, 1.0f); }
 
 constexpr bool IsBt2020ColorSpace(const AVColorSpace colorSpace) noexcept {
     return colorSpace == AVCOL_SPC_BT2020_NCL || colorSpace == AVCOL_SPC_BT2020_CL;
@@ -519,168 +521,6 @@ DXGI_COLOR_SPACE_TYPE VideoProcessorInputColorSpace(const int colorSpace,
         DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
 }
 
-float PqToNits(float value) noexcept {
-    constexpr float m1 = 2610.0f / 16384.0f;
-    constexpr float m2 = 2523.0f / 32.0f;
-    constexpr float c1 = 3424.0f / 4096.0f;
-    constexpr float c2 = 2413.0f / 128.0f;
-    constexpr float c3 = 2392.0f / 128.0f;
-    value = std::pow(Clamp01(value), 1.0f / m2);
-    const auto numerator = std::max(value - c1, 0.0f);
-    const auto denominator = std::max(c2 - c3 * value, 1.0e-6f);
-    return 10000.0f * std::pow(numerator / denominator, 1.0f / m1);
-}
-
-float NitsToPq(float nits) noexcept {
-    constexpr float m1 = 2610.0f / 16384.0f;
-    constexpr float m2 = 2523.0f / 32.0f;
-    constexpr float c1 = 3424.0f / 4096.0f;
-    constexpr float c2 = 2413.0f / 128.0f;
-    constexpr float c3 = 2392.0f / 128.0f;
-    const auto powered = std::pow(Clamp01(nits / 10000.0f), m1);
-    return std::pow((c1 + c2 * powered) / (1.0f + c3 * powered), m2);
-}
-
-float HlgInvOetf(float value) noexcept {
-    constexpr float a = 0.17883277f;
-    constexpr float b = 0.28466892f;
-    constexpr float c = 0.55991073f;
-    // No input clamp on purpose: the shader arm does not clamp either, and the
-    // two must agree on out-of-range signals (P010 superwhites land slightly
-    // above 1.0 and the exponential branch maps them past 1000 nits, which the
-    // DWM rolloff then compresses). Clamping here would silently cap the
-    // diagnostic path a reference below the production path.
-    return value <= 0.5f ? value * value / 3.0f :
-        (std::exp((value - c) / a) + b) / 12.0f;
-}
-
-float Bt709ToLinear(float value) noexcept {
-    value = Clamp01(value);
-    return value < 0.081f ? value / 4.5f : std::pow((value + 0.099f) / 1.099f, 1.0f / 0.45f);
-}
-
-float LinearToBt709(float value) noexcept {
-    value = std::max(value, 0.0f);
-    return Clamp01(value < 0.018f ? 4.5f * value : 1.099f * std::pow(value, 0.45f) - 0.099f);
-}
-
-void Convert2020To709(float& r, float& g, float& b) noexcept {
-    const auto nr = 1.660491f * r - 0.587641f * g - 0.072850f * b;
-    const auto ng = -0.124550f * r + 1.132900f * g - 0.008349f * b;
-    const auto nb = -0.018151f * r - 0.100579f * g + 1.118730f * b;
-    r = nr; g = ng; b = nb;
-}
-
-void Convert709To2020(float& r, float& g, float& b) noexcept {
-    const auto nr = 0.627404f * r + 0.329283f * g + 0.043313f * b;
-    const auto ng = 0.069097f * r + 0.919540f * g + 0.011362f * b;
-    const auto nb = 0.016392f * r + 0.088013f * g + 0.895595f * b;
-    r = nr; g = ng; b = nb;
-}
-
-// Display P3 / DCI-P3 (D65 white point) to linear Rec.709. A pure matrix like
-// Convert2020To709: P3 red sits outside Rec.709 and produces a negative green
-// and blue, which is exactly what the FP16 scRGB swap chain can carry, so
-// nothing is clamped here.
-void ConvertP3To709(float& r, float& g, float& b) noexcept {
-    const auto nr = 1.224810f * r - 0.224970f * g - 0.000025f * b;
-    const auto ng = -0.042043f * r + 1.042084f * g + 0.000018f * b;
-    const auto nb = -0.019642f * r - 0.078649f * g + 1.098527f * b;
-    r = nr; g = ng; b = nb;
-}
-
-float Bt2390HdrToSdrPq(const float pq, const float sourcePeak,
-    const float targetPeak) noexcept {
-    const auto sourceMaximum = std::max(sourcePeak, 1.0f);
-    const auto targetMaximum = std::clamp(targetPeak, 1.0f, sourceMaximum);
-    const auto sourcePq = NitsToPq(sourceMaximum);
-    const auto targetPq = NitsToPq(targetMaximum);
-    if (sourcePq <= 1.0e-6f || targetPq >= sourcePq)
-        return std::clamp(pq, 0.0f, targetPq);
-
-    const auto normalizedTarget = targetPq / sourcePq;
-    const auto knee = std::clamp(1.5f * normalizedTarget - 0.5f, 0.0f, 1.0f);
-    const auto signal = std::clamp(pq / sourcePq, 0.0f, 1.0f);
-    auto mapped = signal;
-    if (signal > knee && knee < 1.0f) {
-        const auto t = (signal - knee) / (1.0f - knee);
-        const auto t2 = t * t;
-        const auto t3 = t2 * t;
-        const auto h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
-        const auto h10 = t3 - 2.0f * t2 + t;
-        const auto h01 = -2.0f * t3 + 3.0f * t2;
-        mapped = h00 * knee + h10 * (1.0f - knee) +
-            h01 * normalizedTarget;
-    }
-    return std::clamp(mapped * sourcePq, 0.0f, targetPq);
-}
-
-struct Float3 { float r, g, b; };
-
-// BT.2100 HLG reference OOTF folded in (gamma = 1.2, nominal peak 1000 nits):
-// Yd = alpha * Ys^(gamma-1) * Yc. The gamma is taken on the scene LUMINANCE
-// Yc = dot(E, BT.2020 weights) and the one resulting scale multiplies all
-// three channels. Pow-ing each channel on its own is only equivalent for
-// grays; on saturated pixels it effectively multiplies every channel by
-// Yc^(-0.2) -- up to 1.76x on pure blue -- which is exactly the
-// saturated-highlight over-brightening the DWM rolloff renders as blown-out
-// HDR (see docs/141).
-Float3 HlgToNits(const Float3 value) noexcept {
-    const Float3 scene{HlgInvOetf(value.r), HlgInvOetf(value.g), HlgInvOetf(value.b)};
-    const auto yc = 0.2627f * scene.r + 0.6780f * scene.g + 0.0593f * scene.b;
-    const auto scale = 1000.0f * std::pow(std::max(yc, 0.0f), 0.2f);
-    return {scale * scene.r, scale * scene.g, scale * scene.b};
-}
-
-Float3 Linear2020NitsToIpt(const Float3 value) noexcept {
-    const Float3 lms{
-        0.4120363867f * value.r + 0.5239119120f * value.g + 0.0640549816f * value.b,
-        0.1666602187f * value.r + 0.7203952135f * value.g + 0.1129461230f * value.b,
-        0.0241123586f * value.r + 0.0754749627f * value.g + 0.9004079374f * value.b};
-    const Float3 lmsPq{NitsToPq(lms.r), NitsToPq(lms.g), NitsToPq(lms.b)};
-    return {
-        0.4000f * lmsPq.r + 0.4000f * lmsPq.g + 0.2000f * lmsPq.b,
-        4.4550f * lmsPq.r - 4.8510f * lmsPq.g + 0.3960f * lmsPq.b,
-        0.8056f * lmsPq.r + 0.3572f * lmsPq.g - 1.1628f * lmsPq.b};
-}
-
-Float3 IptToLinear2020Nits(const Float3 value) noexcept {
-    const Float3 lmsPq{
-        value.r + 0.0975689f * value.g + 0.205226f * value.b,
-        value.r - 0.1138760f * value.g + 0.133217f * value.b,
-        value.r + 0.0326151f * value.g - 0.676887f * value.b};
-    const Float3 lms{PqToNits(lmsPq.r), PqToNits(lmsPq.g), PqToNits(lmsPq.b)};
-    return {
-        3.4368148291f * lms.r - 2.5067738012f * lms.g + 0.0699519280f * lms.b,
-        -0.7910582378f * lms.r + 1.9836016695f * lms.g - 0.1925448343f * lms.b,
-        -0.0257268061f * lms.r - 0.0991417663f * lms.g + 1.1248741444f * lms.b};
-}
-
-float IptChromaHull(const float intensity) noexcept {
-    return ((intensity - 6.0f) * intensity + 9.0f) * intensity;
-}
-
-Float3 MapHdrToSdr(const Float3 rec2020Nits, const float sourcePeak,
-    const float targetPeak) noexcept {
-    auto ipt = Linear2020NitsToIpt(rec2020Nits);
-    const auto originalIntensity = ipt.r;
-    const auto mappedIntensity = Bt2390HdrToSdrPq(
-        originalIntensity, sourcePeak, targetPeak);
-    ipt.r = mappedIntensity;
-    if (originalIntensity <= 1.0e-6f || mappedIntensity <= 1.0e-6f) {
-        ipt.g = ipt.b = 0.0f;
-    } else {
-        // Reducing IPT intensity must not increase P/I or T/I saturation. The
-        // destination hull can impose an even tighter chroma limit.
-        const auto chromaScale = std::clamp(std::min(
-            mappedIntensity / originalIntensity,
-            IptChromaHull(mappedIntensity) /
-                std::max(IptChromaHull(originalIntensity), 1.0e-6f)), 0.0f, 1.0f);
-        ipt.g *= chromaScale;
-        ipt.b *= chromaScale;
-    }
-    return IptToLinear2020Nits(ipt);
-}
 
 constexpr const char* VertexShaderSource = R"(
 struct Output { float4 position : SV_Position; float2 uv : TEXCOORD0; };
@@ -3993,6 +3833,7 @@ std::uint32_t PlayerVideoRenderer::PreferredOutputBitDepth(
 }
 
 std::uint32_t PlayerVideoRenderer::ShaderColorMode() const noexcept {
+    if (sdrReadback_) return 0u;
     // hdr10Output_ is the active-chain flag, not the fallback permission.
     return hdr10Output_ && actualMode_ == FFF3FPColorMode::MapToHdr
         ? 3u : static_cast<std::uint32_t>(actualMode_);
@@ -5057,7 +4898,7 @@ void PlayerVideoRenderer::BuildD3D12Picture(FFF3FPD3D12Picture& picture,
         // HDR10 defaults to decoder-surface direct sampling + three-plane shader.
         // The hdrRgb bridge arm is an explicit fallback only (FFF3FP_HDR_BRIDGE=1),
         // for A/B against the direct path; it is not requested by default.
-        request.hdrRgbRequested = HdrRgbBridgeForced() &&
+        request.hdrRgbRequested = !sdrReadback_ && HdrRgbBridgeForced() &&
             d3d12_->HdrVpSizeEligible(targetWidth, targetHeight) &&
             d3d12_->HdrVpEnabled() &&
             decodedTransfer_.load(std::memory_order_acquire) == 1 &&
@@ -5156,8 +4997,9 @@ std::size_t PlayerVideoRenderer::CollectD3D12Overlays(FFF3FPD3D12Overlay* overla
             overlay.viewport = {static_cast<float>(rect.x), static_cast<float>(rect.y),
                 static_cast<float>(rect.width), static_cast<float>(rect.height), 0, 1};
         }
-        const auto flags = (timedTextRenderedHdrHighlights_[index] ? 1u : 0u) | (swapHdr_ ? 2u : 0u);
-        overlay.constants = {static_cast<std::uint32_t>(actualMode_), 0, 0, flags, 0, 0,
+        const auto flags = (timedTextRenderedHdrHighlights_[index] ? 1u : 0u) |
+            (timedTextResourcesHdr_ ? 2u : 0u);
+        overlay.constants = {ShaderColorMode(), 0, 0, flags, 0, 0,
             std::bit_cast<std::uint32_t>(cachedVideoSettings_.paperWhite),
             std::bit_cast<std::uint32_t>(cachedVideoSettings_.targetPeak)};
     }
@@ -5585,6 +5427,51 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     height = targetHeight;
     if (pixels == nullptr)
         return FFFResult::BufferTooSmall;   // size query: caller re-calls with a buffer
+
+    // Reject short buffers before drawing or changing any temporary state.
+    if (capacity < static_cast<std::uint64_t>(targetWidth) * targetHeight * (format == 1 ? 8u : 4u))
+        return FFFResult::BufferTooSmall;
+    // Render BGRA8 with the existing SDR shader arm instead of attempting to
+    // invert an HDR output. Only that arm retains ordinary BT.709 passthrough,
+    // domain-2's already-mapped SDR codes and the ST 2094 curves. TrueHDR still
+    // supplies PQ/2020 pixels, whose per-draw re-tag selects HDR-to-SDR mapping.
+    // Both locks stay held until the original constants and caches are restored;
+    // actualMode_/swapHdr_ and the raw FP16 API never change.
+    const bool overrideSdr = format == 0 && ShaderColorMode() >= 2u;
+    if (overrideSdr && hdrInputsDirty_.exchange(false)) RefreshHdrShaderInputs();
+    const auto savedSettings = cachedVideoSettings_;
+    const auto restoreOutput = [this, overrideSdr, savedSettings](PlayerVideoRenderer*) noexcept {
+        if (!overrideSdr) return;
+        sdrReadback_ = false;
+        RefreshHdrShaderInputs();
+        cachedVideoSettings_ = savedSettings;
+        // Rebuild the presentation overlays before unlocking. SDR readback
+        // re-rasterises text AND bitmaps rather than guessing which transfer
+        // function produced a linear FP16 overlay pixel.
+        ReleaseTimedTextResources(true);
+        for (const auto slot : {TimedTextLayerSlot::Danmaku, TimedTextLayerSlot::Subtitle,
+            TimedTextLayerSlot::Lyrics, TimedTextLayerSlot::Disc, TimedTextLayerSlot::PlayerInformation}) {
+            if (DrawTimedText(slot) != FFFResult::Success) ReleaseTimedTextSlotResources(slot);
+        }
+        if (!d3d12_ && sourceCoverArt_) {
+            coverBackdropVideoGeneration_ = UINT64_MAX;
+            // A screenshot must not leave its SDR backdrop in the live HDR cache.
+            if (RenderCoverBackdropCache() != FFFResult::Success)
+                ReleaseCoverBackdropResources();
+            cachedVideoSettings_ = savedSettings;
+        }
+    };
+    std::unique_ptr<PlayerVideoRenderer, decltype(restoreOutput)> outputScope(this, restoreOutput);
+    if (overrideSdr) {
+        sdrReadback_ = true;
+        RefreshHdrShaderInputs();
+        ReleaseTimedTextResources(true);
+        if (!d3d12_ && sourceCoverArt_) {
+            coverBackdropVideoGeneration_ = UINT64_MAX;
+            const auto backdrop = RenderCoverBackdropCache();
+            if (backdrop != FFFResult::Success) return backdrop;
+        }
+    }
 
     if (d3d12_) {
         const auto result = ReadD3D12Picture(width, height, format == 1 ? DXGI_FORMAT_R16G16B16A16_FLOAT :
@@ -7774,7 +7661,7 @@ FFFResult PlayerVideoRenderer::EnsureTimedTextResources(const TimedTextLayerSlot
     const auto slotIndex = static_cast<std::size_t>(slot);
     if (slotIndex >= ARRAYSIZE(timedTextTextures_)) return FFFResult::InvalidArgument;
     if (swapWidth_ == 0 || swapHeight_ == 0) return FFFResult::Success;
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = ShaderColorMode() >= 2u;
     if (timedTextTextures_[slotIndex] != nullptr &&
         timedTextWidths_[slotIndex] == swapWidth_ && timedTextHeights_[slotIndex] == swapHeight_ &&
         timedTextResourcesHdr_ == hdrLinear)
@@ -7898,7 +7785,7 @@ FFFResult PlayerVideoRenderer::EnsureTimedTextBlend() noexcept {
 FFFResult PlayerVideoRenderer::EnsureTimedTextAtlas(const std::uint32_t requestedSize) noexcept {
     const auto size = std::clamp(requestedSize, InitialTimedTextAtlasSize,
         MaximumTimedTextAtlasSize);
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = ShaderColorMode() >= 2u;
     if (timedTextAtlasTexture_ != nullptr && timedTextAtlasSize_ >= size &&
         timedTextAtlasHdr_ == hdrLinear)
         return FFFResult::Success;
@@ -8018,7 +7905,7 @@ FFFResult PlayerVideoRenderer::DrawTimedText(const TimedTextLayerSlot slot) noex
     d2dContext_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     d2dContext_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     d2dContext_->SetTextRenderingParams(timedTextRenderingParams_);
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = ShaderColorMode() >= 2u;
     // One LRU stamp per layer draw. Every visible sprite refreshes its stamp
     // before any eviction decision for this frame can run, so on-screen text
     // is never the eviction candidate.
@@ -8580,7 +8467,7 @@ void PlayerVideoRenderer::CompositeTimedText(ID3D11RenderTargetView* target,
     auto overlaySettings = cachedVideoSettings_;
     overlaySettings.colorMode = ShaderColorMode();
     overlaySettings.reserved = (timedTextRenderedHdrHighlights_[slotIndex] ? 1u : 0u) |
-        (actualMode_ == FFF3FPColorMode::MapToHdr ? 2u : 0u);
+        (timedTextResourcesHdr_ ? 2u : 0u);
     context_->UpdateSubresource(constants_, 0, nullptr, &overlaySettings, 0, 0);
     context_->PSSetConstantBuffers(0, 1, &constants_);
     context_->PSSetShaderResources(0, ARRAYSIZE(views), views);
@@ -9141,8 +9028,7 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
     DynamicShaderSettings dynamicSettings{};
     std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> dynamicCurves{};
     const bool useDynamicCurve = (cachedVideoSettings_.transfer == 1 || cachedVideoSettings_.transfer == 2) &&
-        actualMode_ != FFF3FPColorMode::MapToHdr &&
-        actualMode_ != FFF3FPColorMode::RawHdrAsSdr &&
+        ShaderColorMode() == 0u &&
         BuildDynamicToneSettings(hdrState.dynamic, dynamicSettings, dynamicCurves);
     if (!useDynamicCurve) {
         // Guarded rather than left to short-circuit order: whatever the gate decides,
