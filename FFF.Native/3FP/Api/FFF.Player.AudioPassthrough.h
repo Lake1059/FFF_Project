@@ -7,7 +7,7 @@
 #include <cstdint>
 
 #define FFF3FP_AUDIO_PASSTHROUGH_VERSION 1u
-#define FFF3FP_AUDIO_PASSTHROUGH_BURST_CAPACITY_MIN 61440u
+#define FFF3FP_AUDIO_PASSTHROUGH_BURST_CAPACITY_MIN 65536u
 
 // Kernel-owned codec id; maps AV_CODEC_ID_* at the interception point. The
 // family numbering is owned by the module: the kernel only translates FFmpeg's
@@ -54,7 +54,7 @@ struct FFF3FPAudioPassthroughFormat {
     std::uint32_t subFormat[4];
     std::uint32_t linkSampleRate;    // link rate, not content rate
     std::uint32_t linkChannels;      // 2 or 8
-    std::uint32_t burstBytes;        // 6144 / 8192 / 24576 / 61440
+    std::uint32_t burstBytes;        // codec period; up to 65536 for DTS-HD
     std::uint32_t flags;             // FFF3FP_PT_FLAG_*
     const char* displayName;         // UTF-8, static storage
 };

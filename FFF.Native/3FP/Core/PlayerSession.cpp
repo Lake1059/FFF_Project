@@ -9873,7 +9873,7 @@ bool PlayerSession::HandlePassthroughPacket(const AVPacket* packet) noexcept {
     }
     // AI subtitles on the bitstream route: decode this same AU for the tap only.
     // Deliberately after EnqueueBitstream so the renderer's lead never waits on
-    // decoding work; the burst bank (>= 61440 bytes) absorbs a single frame.
+    // decoding work; the burst bank (>= 65536 bytes) absorbs a single frame.
     FeedAsrShadow(frameData, static_cast<std::size_t>(frameSize), position100ns);
     return true;
 }
