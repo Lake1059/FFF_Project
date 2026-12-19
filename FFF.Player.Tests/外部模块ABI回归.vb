@@ -36,7 +36,7 @@ Friend Module 外部模块ABI回归
         ' 仅用于锁住当前托管镜像，防止后续结构漂移。
         检查整数("injection.contentText offset", CInt(Marshal.OffsetOf(Of 注入状态)(NameOf(注入状态.内容文本字节))), 52)
         检查整数("injection.compositionText offset", CInt(Marshal.OffsetOf(Of 注入状态)(NameOf(注入状态.合成文本字节))), 116)
-        检查整数("auxiliary composition 32 B", Marshal.SizeOf(Of 原生辅层合成)(), 32)
+        检查整数("auxiliary composition 120 B", Marshal.SizeOf(Of 原生辅层合成)(), 120)
         检查整数("status.processedFrames offset", CInt(Marshal.OffsetOf(Of 外部处理器状态)(NameOf(外部处理器状态.已处理帧数))), 16)
         检查整数("status.lastFrameIndex offset", CInt(Marshal.OffsetOf(Of 外部处理器状态)(NameOf(外部处理器状态.末帧帧号))), 48)
         检查整数("status.lastPeakNits offset", CInt(Marshal.OffsetOf(Of 外部处理器状态)(NameOf(外部处理器状态.末帧峰值尼特))), 56)
@@ -55,7 +55,12 @@ Friend Module 外部模块ABI回归
         检查整数("audioPass.free offset", CInt(Marshal.OffsetOf(Of 音频直通能力表)(NameOf(音频直通能力表.释放))), 40)
         检查整数("aux.frame offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.帧序号))), 8)
         检查整数("aux.enabled offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.是否启用))), 16)
-        检查整数("aux.max offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.最大值))), 28)
+        检查整数("aux.nlqValid offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ有效Y))), 24)
+        检查整数("aux.nlqOffset offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ偏移Y))), 36)
+        检查整数("aux.nlqSlope offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ斜率Y))), 48)
+        检查整数("aux.nlqThreshold offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ阈值Y))), 60)
+        检查整数("aux.nlqInMax offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ输入上限Y))), 72)
+        检查整数("aux.yccToRgb offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.YccToRgb00))), 84)
 
         ' ---- 全量 Sequential 结构 ABI 矩阵（2026-11-15）----
         ' 每个结构至少 size + 关键字段 offset；值与 FFF.Player.Api.h 的 static_assert pin 一致。
