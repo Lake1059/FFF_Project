@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "3FP/Audio/WasapiRenderer.h"
+#include "3FP/Audio/AudioPipeline.h"
 #include "3FP/Core/ThreadNaming.h"
+#include "3FP/Audio/MonitorPlaybackSubmission.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -162,6 +164,12 @@ std::uint32_t ChannelMask(const WAVEFORMATEX* format) noexcept {
     return 0;
 }
 
+// KSAUDIO_SPEAKER_* has no public 5.1.4 / 7.1.4 constants in the SDK, but the
+// SPEAKER_* bit positions are the same as FFmpeg's AV_CH_* bits for the classic
+// bed/height speakers used by the kernel. Keep the two floors explicit.
+constexpr DWORD kSpeaker51Point4 = 0x0001B03Fu;  // FL FR FC LFE BL BR TFL TFR TBL TBR
+constexpr DWORD kSpeaker71Point4 = 0x0001B63Fu;  // above + SL SR
+
 std::int64_t QpcNow100ns() noexcept {
     static const std::int64_t frequency = [] {
         LARGE_INTEGER value{};
@@ -200,6 +208,7 @@ PlayerWasapiRenderer::PlayerWasapiRenderer(std::wstring endpointId, const bool e
       residentBytes_(0),
       reusableBufferTargetCount_(MaximumReusableAudioBuffers),
       reusableBufferTargetBytes_(MaximumReusableAudioBufferBytes),
+      reusableBufferCapacityLimit_(MaximumReusableAudioBuffers * MaximumReusableAudioBufferBytes),
       resampler_(nullptr),
       inputChannelLayout_{}, inputSampleRate_(0), inputSampleFormat_(-1),
       outputSampleRate_(0), outputChannels_(0), outputBlockAlign_(0), outputBitsPerSample_(0),
@@ -319,8 +328,10 @@ void PlayerWasapiRenderer::Stop() noexcept {
     FreePlugResamplers();
     bedRenderedByPlug_ = false;
     outputSampleRate_ = 0; outputChannels_ = 0; outputBlockAlign_ = 0;
+    outputChannelMask_ = 0;
     outputBitsPerSample_ = outputValidBitsPerSample_ = 0;
     if (hadResources && runtimeState_ != nullptr) {
+        runtimeState_->monitor.Detach();
         runtimeState_->ClearAll();
         // A renderer instance's seam numbers end with it; the replacement starts at
         // zero on its first frame rather than inheriting a dead instance's totals.
@@ -332,7 +343,13 @@ void PlayerWasapiRenderer::Stop() noexcept {
     // A-07: swap an empty deque to release its peak block capacity, not just
     // destroy the elements (clear() leaves the deque's buffers resident).
     std::deque<AudioChunk>{}.swap(queue_);
+    lastQueuedProcessing_.reset();
+    processing_.Stop(); // Device was joined; last-owner destruction stays on worker.
+    processingQueuedChunks_ = 0;
+    ClearMonitorProcessingRuntime();
+    if (runtimeState_) runtimeState_->monitorProcessingDrained.store(true, std::memory_order_release);
     reusableBuffers_.clear(); queuedBytes_ = 0; residentBytes_ = 0; pendingMediaFrames_ = 0;
+    UpdatePcmPressureLocked();
 }
 
 void PlayerWasapiRenderer::CloseEvents() noexcept {
@@ -366,7 +383,19 @@ FFFResult PlayerWasapiRenderer::EnsureResampler(const AVFrame* frame, const BedR
     inputSampleRate_ = frame->sample_rate;
     inputSampleFormat_ = inputFormat;
     AVChannelLayout outputLayout{};
-    av_channel_layout_default(&outputLayout, outputChannels_);
+    // Prefer the endpoint's own channel mask. FFmpeg's count-based defaults
+    // are 5.1.6 for 12ch and 5.1.4-with-side for 10ch, which do not describe
+    // the kernel's 7.1.4 / 5.1.4 bed order. A mask that agrees on channel
+    // count preserves the hardware slot order through swresample.
+    const auto channelMask = outputChannelMask_;
+    std::uint32_t maskChannels = 0;
+    for (std::uint32_t bits = channelMask; bits != 0; bits &= bits - 1) ++maskChannels;
+    if (channelMask != 0 && maskChannels == outputChannels_) {
+        if (av_channel_layout_from_mask(&outputLayout, channelMask) < 0)
+            av_channel_layout_default(&outputLayout, outputChannels_);
+    } else {
+        av_channel_layout_default(&outputLayout, outputChannels_);
+    }
     const auto outputFormat = outputFloat_ ? AV_SAMPLE_FMT_FLT :
         (outputBitsPerSample_ == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_S32);
     const auto result = swr_alloc_set_opts2(&resampler_, &outputLayout, outputFormat,
@@ -430,6 +459,7 @@ FFFResult PlayerWasapiRenderer::EnsureResampler(const AVFrame* frame, const BedR
 void PlayerWasapiRenderer::SetMonoAudio(const bool enabled) noexcept {
     if (monoAudio_ == enabled) return;
     monoAudio_ = enabled;
+    NotifyMonitorExternalGainChange();
     if (resampler_ != nullptr) swr_free(&resampler_);
     bedRenderedByPlug_ = false;
     PublishRuntimeDiagnostics();
@@ -437,6 +467,7 @@ void PlayerWasapiRenderer::SetMonoAudio(const bool enabled) noexcept {
 
 void PlayerWasapiRenderer::SetBinauralPolicy(const std::uint32_t policy) noexcept {
     if (binauralPolicy_.exchange(policy, std::memory_order_relaxed) == policy) return;
+    NotifyMonitorExternalGainChange();
     // Runs on the session worker, like SetMonoAudio. Nothing else has to move: the
     // route is re-decided per bed frame and EnsureResampler keys its cache on the
     // route, so a flip rebuilds the resampler through the same check a plug that
@@ -458,6 +489,7 @@ void PlayerWasapiRenderer::SetAudioRenderPlug(const FFF3FPAudioRenderPlug* const
     // so this swap cannot interrupt a render() call. Frames already inside the PCM
     // queue keep whatever produced them; the route changes at the next frame
     // boundary, which is the switch the contract asks for.
+    NotifyMonitorExternalGainChange();
     plug_ = {};
     plugInstalled_.store(plug != nullptr, std::memory_order_release);
     if (plug != nullptr) {
@@ -482,35 +514,15 @@ void PlayerWasapiRenderer::SetAudioRenderPlug(const FFF3FPAudioRenderPlug* const
     PublishRuntimeDiagnostics();
 }
 
-void PlayerWasapiRenderer::SetAsrTap(std::shared_ptr<AsrAudioTap> tap) noexcept {
-    // Runs on the session worker -- the same thread that calls Enqueue -- so
-    // this swap cannot race a Produce. Held by reference for exactly as long as
-    // it is installed: the session's authoritative shared_ptr can be replaced or
-    // dropped at any time, and the object survives until this copy goes away
-    // (cleared here, or with the renderer at teardown).
-    asrTap_ = std::move(tap);
-}
-
 PlayerWasapiRenderer::BedRoute PlayerWasapiRenderer::SelectBedRoute(const AVFrame* const frame) noexcept {
-    if (monoAudio_ || !plugInstalled_.load(std::memory_order_acquire)) return BedRoute::Native;
-    // The seam renders a stereo pair, so it owns the bed only against a 2-channel
-    // endpoint. A multichannel device keeps today's route, unchanged.
-    if (outputChannels_ != 2) return BedRoute::Native;
-    // Product default (2026-11-12): a 2-channel endpoint defaults to binaural and
-    // a multichannel endpoint falls back to the matrix fold-down -- regardless of
-    // the EndpointFormFactor Windows reports, which calls most USB DACs "digital
-    // audio devices" even though their mix format is stereo. The forced policies
-    // still override the default in both directions.
-    if (!BinauralWanted()) return BedRoute::Native;
+    if (frame == nullptr) return BedRoute::Native;
     const auto channels = frame->ch_layout.nb_channels;
-    if (channels <= 0) return BedRoute::Native;
-    // 2.0 already is the device target: the route could only reproduce swr's
-    // passthrough, so it is not a bed and it is never a decline.
-    if (channels == 2) return BedRoute::Native;
-    // Wider than the ABI can describe: the bed struct carries 16 positions, so the
-    // plug is never asked. Reported as a decline -- the seam had this bed and did
-    // not render it -- rather than hidden, which is what made the old field useless.
-    if (channels > static_cast<int>(FFF3FP_AUDIO_PLUG_MAX_CHANNELS)) return BedRoute::Declined;
+    const auto disposition = FFFPlayer::AudioPipeline::PlanBed({frame->nb_samples,
+        channels, av_dict_get(frame->metadata, "FFF3FP_SPATIAL_PROCESSED", nullptr, 0) != nullptr},
+        {monoAudio_, plugInstalled_.load(std::memory_order_acquire), outputChannels_,
+            BinauralWanted(), static_cast<int>(FFF3FP_AUDIO_PLUG_MAX_CHANNELS)});
+    if (disposition == FFFPlayer::AudioPipeline::BedDisposition::Native) return BedRoute::Native;
+    if (disposition == FFFPlayer::AudioPipeline::BedDisposition::Declined) return BedRoute::Declined;
     const BedIdentity identity{frame->sample_rate, channels,
         static_cast<std::int32_t>(frame->format), BedPositionsFingerprint(frame->ch_layout)};
     if (!(identity == plugBedIdentity_)) {
@@ -604,10 +616,9 @@ FFFResult PlayerWasapiRenderer::EnsureBedConverter(const AVFrame* const frame) n
 }
 
 FFFResult PlayerWasapiRenderer::EnsureFoldResampler(const AVFrame* const frame) noexcept {
-    // The frame the plug bailed on must fold exactly the way the body folded it
-    // before the seam existed: same source layout, same device target, same
-    // rematrix layer as EnsureResampler. Hence its own slot -- the plug-fed
-    // resampler_ must not be torn down for a single frame.
+    // This slot only makes the fallback's stereo planes at the source rate. The
+    // final resampler_ remains shared with plug output, preserving one output-rate
+    // phase/history when render() alternates between success and decline.
     const auto inputFormat = static_cast<std::int32_t>(frame->format);
     if (foldResampler_ != nullptr && foldSampleRate_ == frame->sample_rate &&
         foldSampleFormat_ == inputFormat &&
@@ -621,11 +632,9 @@ FFFResult PlayerWasapiRenderer::EnsureFoldResampler(const AVFrame* const frame) 
     foldSampleRate_ = frame->sample_rate;
     foldSampleFormat_ = inputFormat;
     AVChannelLayout outputLayout{};
-    av_channel_layout_default(&outputLayout, outputChannels_);
-    const auto outputFormat = outputFloat_ ? AV_SAMPLE_FMT_FLT :
-        (outputBitsPerSample_ == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_S32);
-    const auto result = swr_alloc_set_opts2(&foldResampler_, &outputLayout, outputFormat,
-        outputSampleRate_, &frame->ch_layout, static_cast<AVSampleFormat>(frame->format),
+    av_channel_layout_default(&outputLayout, 2);
+    const auto result = swr_alloc_set_opts2(&foldResampler_, &outputLayout, AV_SAMPLE_FMT_FLTP,
+        frame->sample_rate, &frame->ch_layout, static_cast<AVSampleFormat>(frame->format),
         frame->sample_rate, 0, nullptr);
     av_channel_layout_uninit(&outputLayout);
     if (result < 0 || foldResampler_ == nullptr) {
@@ -734,12 +743,9 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
     // Refuse loudly instead of interleaving bursts and PCM on one device.
     if (bitstreamActive_) return FFFResult::InvalidState;
     endOfStream_ = false;
-    // ASR tap: the raw decoded bed, ahead of any bed route, fold-down, resample
-    // or gain (FFF.Player.AudioTap.h). One pointer load while the tap is off;
-    // Produce copies and never blocks, so a stalled consumer costs itself
-    // dropped blocks and never playback. Runs on this (session worker) thread,
-    // the only thread that also swaps the tap in via SetAsrTap.
-    if (auto* tap = asrTap_.get()) tap->Produce(frame, position100ns);
+    // Source tapping occurs at the TempoAudio ingress. This sink also receives
+    // resumed tempo output, so tapping here would expose post-tempo PCM instead
+    // of the selected route's input.
     // Enqueue, reset and volume changes are serialized by PlayerSession's worker.
     // Do not take the PCM queue mutex while resampling or applying gain: the
     // WASAPI event thread must be able to take that mutex every device period.
@@ -827,13 +833,14 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
         // plug was shown one channel and said it would not place it.
         if (route == BedRoute::Declined) ++plugFramesDeclined_;
     }
-    // Which slot and which input planes this frame converts. Native and Declined
-    // hand over exactly the decoded bed at the same offset as before this seam
-    // existed; a rendered frame hands over the plug's stereo pair; a frame the plug
-    // bailed on mid-stream folds through its own slot so the plug-fed one survives.
+    // Which input planes this frame converts. Native and Declined retain the
+    // decoded-bed path; a rendered frame hands over the plug's stereo pair. A
+    // per-frame decline first folds to source-rate stereo, then shares resampler_'s
+    // final output-rate history with plug output.
     SwrContext* convert = resampler_;
     std::array<const std::uint8_t*, 64> input{};
     int convertSamples = inputSamples;
+    bool foldPlugFrame = false;
     if (route == BedRoute::Plug && plugProduced > 0) {
         const auto trim = static_cast<int>(std::min<std::int64_t>(skipSamples, plugProduced));
         convertSamples = plugProduced - trim;
@@ -845,7 +852,7 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
         if (route == BedRoute::Plug) {
             const auto folded = EnsureFoldResampler(frame);
             if (folded != FFFResult::Success) return folded;
-            convert = foldResampler_;
+            foldPlugFrame = true;
         }
         const auto inputFormat = static_cast<AVSampleFormat>(frame->format);
         const auto bytesPerSample = av_get_bytes_per_sample(inputFormat);
@@ -860,6 +867,24 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
         for (int plane = 0; plane < inputPlanes; ++plane) {
             input[plane] = frame->extended_data[plane] + byteOffset;
         }
+    }
+    if (foldPlugFrame) {
+        const auto foldCapacity = swr_get_out_samples(foldResampler_, convertSamples);
+        if (foldCapacity <= 0) return FFFResult::FfmpegFailure;
+        bedPlaneStrideFrames_ = static_cast<std::size_t>(foldCapacity);
+        bedPlaneScratch_.resize(2 * bedPlaneStrideFrames_);
+        std::array<std::uint8_t*, 2> foldedOutput{
+            reinterpret_cast<std::uint8_t*>(bedPlaneScratch_.data()),
+            reinterpret_cast<std::uint8_t*>(bedPlaneScratch_.data() + bedPlaneStrideFrames_)};
+        const auto foldedFrames = swr_convert(foldResampler_, foldedOutput.data(), foldCapacity,
+            input.data(), convertSamples);
+        if (foldedFrames < 0) {
+            SetError("FFmpeg failed to fold a declined bed to stereo.");
+            return FFFResult::FfmpegFailure;
+        }
+        convertSamples = foldedFrames;
+        input[0] = foldedOutput[0];
+        input[1] = foldedOutput[1];
     }
     if (convertSamples <= 0) {
         // Only reachable when the plug produced no more frames than the trim asked
@@ -882,34 +907,44 @@ FFFResult PlayerWasapiRenderer::Enqueue(const AVFrame* frame, const std::int64_t
     const auto frames = swr_convert(convert, output, capacity, input.data(), convertSamples);
     if (frames < 0) { SetError("FFmpeg failed to resample decoded audio."); return FFFResult::FfmpegFailure; }
     converted.resize(static_cast<std::size_t>(frames) * outputBlockAlign_);
-    ApplyGain(converted);
+    ApplyLoudness(converted);
+    const auto outputStage = CaptureOutputStage(static_cast<std::size_t>(frames));
     const auto gapBytes = static_cast<std::size_t>(gapFrames) * outputBlockAlign_;
     const auto enqueueBytes = gapBytes + converted.size();
     {
         std::lock_guard lock(mutex_);
-        // Dynamic pool: accept every decoded block. A gap larger than the old
-        // hard cap used to reject forever because the timeline never advanced;
-        // that is exactly the failure this replaces. The pool bounds resident PCM
-        // by compacting the oldest content to logical silence, preserving the
-        // timeline and letting the producer keep running. Long gaps allocate no
-        // PCM at all and therefore never consume pool budget.
+        // Accept this whole batch without altering queued PCM. Pressure is a
+        // signal to the session before its next producer batch, so a single batch
+        // may exceed the soft budget. Genuine timestamp gaps allocate no PCM.
         AudioChunk chunk;
         chunk.silenceBytes = gapBytes;
         chunk.bytes = std::move(converted);
+        chunk.processing = processing_.Capture();
+        chunk.output = outputStage;
+        if (gapFrames != 0) ++processingSegment_;
+        chunk.processingSegment = processingSegment_;
+        if (frames > 0) {
+            lastQueuedProcessing_ = chunk.processing;
+            lastQueuedOutput_ = chunk.output;
+            lastQueuedSegment_ = chunk.processingSegment;
+            chunk.processingCounted = chunk.processing && chunk.processing->enabled;
+            if (chunk.processingCounted) ++processingQueuedChunks_;
+            // The device cancels its own EOS state when it consumes this PCM.
+            if (runtimeState_) runtimeState_->monitorProcessingDrained.store(false, std::memory_order_release);
+        }
         queuedBytes_ += enqueueBytes;
         residentBytes_ += chunk.bytes.size();
         queue_.push_back(std::move(chunk));
         producedTimelineFrames_ += gapFrames + static_cast<std::uint64_t>(frames);
         if (frames > 0) hasSubmittedAudio_ = true;
-        CompactPoolLocked();
+        UpdatePcmPressureLocked();
     }
     PublishRuntimeDiagnostics();
     if (controlEvent_ != nullptr) SetEvent(controlEvent_);
     return FFFResult::Success;
 }
 
-void PlayerWasapiRenderer::ApplyGain(std::vector<std::uint8_t>& converted) noexcept {
-    const auto gain = muted_.load() ? 0.0f : volume_.load();
+void PlayerWasapiRenderer::ApplyLoudness(std::vector<std::uint8_t>& converted) noexcept {
     const auto channels = static_cast<std::size_t>(std::max<std::uint16_t>(1, outputChannels_));
     const auto bytesPerFrame = static_cast<std::size_t>(outputBlockAlign_);
     const auto totalFrames = bytesPerFrame == 0 ? 0 : converted.size() / bytesPerFrame;
@@ -933,50 +968,95 @@ void PlayerWasapiRenderer::ApplyGain(std::vector<std::uint8_t>& converted) noexc
         else if (outputBitsPerSample_ == 16) loudness_.Process(reinterpret_cast<std::int16_t*>(converted.data()), totalFrames);
         else loudness_.Process(reinterpret_cast<std::int32_t*>(converted.data()), totalFrames);
     }
-    const auto fadeFrames = std::min<std::size_t>(fadeInFramesRemaining_, totalFrames);
-    const auto fadeTotalFrames = outputSampleRate_ == 0 ? 1u :
+}
+
+MonitorOutputStage::Metadata PlayerWasapiRenderer::CaptureOutputStage(const std::size_t frames) noexcept {
+    MonitorOutputStage::Metadata stage;
+    stage.masterGain = muted_.load() ? 0.0f : volume_.load();
+    stage.fadeTotal = outputSampleRate_ == 0 ? 1u :
         std::max<std::uint32_t>(1, outputSampleRate_ * StartupFadeInMilliseconds / 1000);
-    const auto fadeStartFrame = fadeTotalFrames - fadeInFramesRemaining_;
-    const auto applySampleGain = [&](const float sampleGain) noexcept {
-        if (outputFloat_) {
-            auto* samples = reinterpret_cast<float*>(converted.data());
-            for (std::size_t frame = 0; frame < totalFrames; ++frame) {
-                const auto ramp = frame < fadeFrames
-                    ? static_cast<float>(fadeStartFrame + frame + 1) / fadeTotalFrames
-                    : 1.0f;
-                const auto effective = sampleGain * std::min(ramp, 1.0f);
-                for (std::size_t channel = 0; channel < channels; ++channel)
-                    samples[frame * channels + channel] *= effective;
-            }
-        } else if (outputBitsPerSample_ == 16) {
-            auto* samples = reinterpret_cast<std::int16_t*>(converted.data());
-            for (std::size_t frame = 0; frame < totalFrames; ++frame) {
-                const auto ramp = frame < fadeFrames
-                    ? static_cast<float>(fadeStartFrame + frame + 1) / fadeTotalFrames
-                    : 1.0f;
-                const auto effective = sampleGain * std::min(ramp, 1.0f);
-                for (std::size_t channel = 0; channel < channels; ++channel)
-                    samples[frame * channels + channel] = static_cast<std::int16_t>(
-                        std::lround(samples[frame * channels + channel] * effective));
-            }
-        } else {
-            auto* samples = reinterpret_cast<std::int32_t*>(converted.data());
-            for (std::size_t frame = 0; frame < totalFrames; ++frame) {
-                const auto ramp = frame < fadeFrames
-                    ? static_cast<float>(fadeStartFrame + frame + 1) / fadeTotalFrames
-                    : 1.0f;
-                const auto effective = sampleGain * std::min(ramp, 1.0f);
-                for (std::size_t channel = 0; channel < channels; ++channel)
-                    samples[frame * channels + channel] = static_cast<std::int32_t>(
-                        std::llround(samples[frame * channels + channel] * effective));
-            }
-        }
-    };
-    if (totalFrames == 0) return;
-    if (gain == 0.0f) {
-        std::memset(converted.data(), 0, converted.size());
-    } else if (gain != 1.0f || fadeFrames > 0) applySampleGain(gain);
-    if (fadeFrames > 0) fadeInFramesRemaining_ -= static_cast<std::uint32_t>(fadeFrames);
+    stage.fadeStart = stage.fadeTotal - fadeInFramesRemaining_;
+    stage.fadeFrames = static_cast<std::uint32_t>(std::min<std::size_t>(fadeInFramesRemaining_, frames));
+    stage.gainEpoch = processingGainEpoch_;
+    // Capture the samples' upstream treatment, not a later UI setting. This is
+    // the same admission rule used by ApplyLoudness immediately before capture.
+    stage.dynamicGain = loudness_.Enabled() && frames != 0 && outputSampleRate_ != 0 &&
+        outputChannels_ != 0 && outputChannels_ <= RealtimeLoudness::MaxChannels;
+    fadeInFramesRemaining_ -= stage.fadeFrames;
+    return stage;
+}
+
+bool PlayerWasapiRenderer::SetMonitorProcessing(std::shared_ptr<MonitorProcessor> processor) noexcept {
+    if (bitstreamActive_ && processor) return false;
+    std::uint32_t rate = 0, channels = 0, mask = 0;
+    {
+        std::lock_guard lock(mutex_);
+        rate = outputSampleRate_; channels = outputChannels_; mask = outputChannelMask_;
+    }
+    // Session worker owns Install/Capture/Collect. Allocation and retired FIR
+    // destruction cannot hold the queue lock or make the device wait for them.
+    if (!processing_.Install(std::move(processor), rate, channels, mask)) return false;
+    {
+        std::lock_guard lock(mutex_);
+        if (runtimeState_) runtimeState_->monitor.SetProcessingActive(
+            processing_.PreparedEnabled() || processing_.ActiveEnabled() || processingQueuedChunks_ != 0);
+    }
+    return true;
+}
+
+void PlayerWasapiRenderer::SetMonitorProcessingBypass(const bool bypassed) noexcept {
+    {
+        std::lock_guard lock(mutex_);
+        processingBypassRequested_ = bypassed;
+    }
+    if (controlEvent_ != nullptr) SetEvent(controlEvent_);
+}
+
+bool PlayerWasapiRenderer::ApplyMonitorProcessingCommand(const FFF3FPMonitorProcessingCommand& command) noexcept {
+    return !bitstreamActive_ && processing_.Apply(command); // Session worker owns prepared_.
+}
+
+void PlayerWasapiRenderer::CollectMonitorProcessing() noexcept {
+    processing_.Collect(); // Retired graphs are destroyed on the worker, outside mutex_.
+}
+
+void PlayerWasapiRenderer::NotifyMonitorExternalGainChange() noexcept {
+    ++processingGainEpoch_; // Session worker, captured by the next queued PCM.
+}
+
+void PlayerWasapiRenderer::ClearMonitorProcessingRuntime() noexcept {
+    if (!runtimeState_) return;
+    runtimeState_->PublishMonitorProcessingSnapshot(nullptr, 0, 0, 0, 0);
+}
+
+void PlayerWasapiRenderer::PublishMonitorProcessing() noexcept {
+    if (!runtimeState_) return;
+    const auto common = processing_.ActiveLatencyFrames();
+    FFF3FPMonitorProcessingSnapshot snapshot{};
+    const auto actual = processing_.ReadActiveSnapshot(snapshot);
+    runtimeState_->PublishMonitorProcessingSnapshot(actual ? &snapshot : nullptr,
+        processing_.ActiveId(), common, outputSampleRate_ == 0 ? 0 :
+            static_cast<std::int64_t>(common) * 10'000'000 / outputSampleRate_,
+        processing_.ActiveGainEpoch());
+    runtimeState_->monitor.SetProcessingActive(
+        processing_.PreparedEnabled() || processing_.ActiveEnabled() || processingQueuedChunks_ != 0);
+}
+
+std::uint32_t PlayerWasapiRenderer::QueuedProcessingTailFrames() const noexcept {
+    if (processingBypassRequested_) return 0;
+    for (auto chunk = queue_.rbegin(); chunk != queue_.rend(); ++chunk) {
+        if (chunk->offset < chunk->bytes.size()) return MonitorDevicePipeline::TailFrames(chunk->processing);
+        if (chunk->silenceBytes != 0) return 0; // A terminal logical gap discards prior DSP history.
+    }
+    return processing_.TailStarted() ? processing_.TailRemaining() : processing_.ActiveTailFrames();
+}
+
+void PlayerWasapiRenderer::UpdateProcessingDrained(const bool endpointEmpty) noexcept {
+    if (!runtimeState_) return;
+    const bool drained = endOfStream_.load() && endpointEmpty &&
+        (bitstreamActive_ ? bitstreamQueuedBytes_ == 0 :
+            queuedBytes_ == 0 && processing_.TailStarted() && processing_.TailRemaining() == 0);
+    runtimeState_->monitorProcessingDrained.store(drained, std::memory_order_release);
 }
 
 FFFResult PlayerWasapiRenderer::Finish() noexcept {
@@ -993,19 +1073,34 @@ FFFResult PlayerWasapiRenderer::Finish() noexcept {
             if (frames < 0) return FFFResult::FfmpegFailure;
             if (frames == 0) break;
             chunk.bytes.resize(static_cast<std::size_t>(frames) * outputBlockAlign_);
-            ApplyGain(chunk.bytes);
+            ApplyLoudness(chunk.bytes);
+            chunk.output = CaptureOutputStage(static_cast<std::size_t>(frames));
+            // Resampler latency belongs to the last genuine input, even if the
+            // worker has already prepared a replacement graph without new PCM.
+            chunk.output.masterGain = lastQueuedOutput_.masterGain;
+            chunk.output.gainEpoch = lastQueuedOutput_.gainEpoch;
+            chunk.processing = lastQueuedProcessing_;
+            chunk.processingSegment = lastQueuedSegment_;
             std::lock_guard lock(mutex_);
             queuedBytes_ += chunk.bytes.size();
             residentBytes_ += chunk.bytes.size();
+            chunk.processingCounted = chunk.processing && chunk.processing->enabled;
+            if (chunk.processingCounted) ++processingQueuedChunks_;
             queue_.push_back(std::move(chunk));
+            // The device cancels its own EOS state when it consumes this PCM.
+            if (runtimeState_) runtimeState_->monitorProcessingDrained.store(false, std::memory_order_release);
             producedTimelineFrames_ += static_cast<std::uint64_t>(frames);
-            CompactPoolLocked();
+            UpdatePcmPressureLocked();
         }
     } catch (...) {
         SetError("Could not drain the audio resampler.");
         return FFFResult::NativeFailure;
     }
-    endOfStream_ = true;
+    {
+        std::lock_guard lock(mutex_);
+        endOfStream_ = true;
+        UpdatePcmPressureLocked();
+    }
     PublishRuntimeDiagnostics();
     if (controlEvent_ != nullptr) SetEvent(controlEvent_);
     return FFFResult::Success;
@@ -1020,6 +1115,10 @@ void PlayerWasapiRenderer::SetPaused(const bool paused) noexcept {
             const auto elapsed = now - clockSampleQpc100ns_;
             clockPosition100ns_ += std::min(elapsed,
                 std::max<std::int64_t>(0, clockLimitPosition100ns_ - clockPosition100ns_));
+            const auto elapsedFrames = static_cast<std::uint64_t>(
+                static_cast<long double>(elapsed) * clockOutputRate_ / 10'000'000);
+            clockSampleFrames_ += (std::min)(elapsedFrames,
+                clockSubmittedFrames_ - (std::min)(clockSampleFrames_, clockSubmittedFrames_));
         }
         // On resume the old QPC sample includes the entire paused duration.
         // Re-anchor it without advancing media; on pause this freezes the most
@@ -1027,16 +1126,27 @@ void PlayerWasapiRenderer::SetPaused(const bool paused) noexcept {
         clockSampleQpc100ns_ = now;
     }
     paused_ = paused;
+    if (runtimeState_) runtimeState_->monitor.Pause(paused);
     if (paused && runtimeState_ != nullptr) runtimeState_->ClearValues();
     if (controlEvent_ != nullptr) SetEvent(controlEvent_);
 }
-void PlayerWasapiRenderer::Reset(const std::int64_t position100ns) noexcept {
+void PlayerWasapiRenderer::Reset(const std::int64_t position100ns, const bool preserveProgramme) noexcept {
     loudness_.Reset();
     {
         std::lock_guard lock(mutex_);
+        if (runtimeState_) runtimeState_->monitor.Discontinuity();
         // A-07: release the deque's peak block capacity on seek as well.
         std::deque<AudioChunk>{}.swap(queue_);
         queuedBytes_ = 0; residentBytes_ = 0; timelineAnchored_ = false; producedTimelineFrames_ = 0;
+        UpdatePcmPressureLocked();
+        lastQueuedProcessing_.reset();
+        ++processingSegment_; // The device handles ResetDevice on its reset wakeup.
+        processingQueuedChunks_ = 0;
+        ClearMonitorProcessingRuntime();
+        if (runtimeState_) {
+            runtimeState_->monitorProcessingDrained.store(true, std::memory_order_release);
+            runtimeState_->monitor.SetProcessingActive(processing_.PreparedEnabled());
+        }
         // A seek drops the queued bursts as well: the module's own reset (called
         // by the session on the same worker pass) re-packs from the seek target,
         // so bytes queued from before the seek belong to abandoned timeline
@@ -1047,6 +1157,25 @@ void PlayerWasapiRenderer::Reset(const std::int64_t position100ns) noexcept {
         bitstreamPtsAnchor100ns_ = 0;
         fadeInFramesRemaining_ = outputSampleRate_ == 0 ? 0 :
             std::max<std::uint32_t>(1, outputSampleRate_ * StartupFadeInMilliseconds / 1000);
+        // Queue -> clock is the sole nested lock order. Holding the queue mutex
+        // through this epoch change keeps a pre-seek packet from committing a
+        // stale snapshot or clock boundary after Reset returns.
+        pendingMediaFrames_ = 0; resetPosition100ns_ = position100ns;
+        playedMediaFrames_ = 0;
+        {
+            std::lock_guard clockLock(clockMutex_);
+            ++clockEpoch_;
+            clockPosition100ns_ = position100ns;
+            clockSampleQpc100ns_ = 0;
+            clockLimitPosition100ns_ = position100ns;
+            processingClock_.Reset();
+            clockSampleFrames_ = clockSubmittedFrames_ = clockProgrammeEndFrames_ = 0;
+            clockLastRealCommonFrames_ = 0;
+            clockAnchor100ns_ = position100ns;
+            clockProgrammeEnded_ = false;
+        }
+        resetRequested_ = true;
+        underrunCount_ = 0; hasSubmittedAudio_ = false; endOfStream_ = false;
     }
     // A seek can also follow an audio-stream switch.  Recreating on the next
     // input frame keeps the resampler's source layout/rate contract correct.
@@ -1063,48 +1192,77 @@ void PlayerWasapiRenderer::Reset(const std::int64_t position100ns) noexcept {
     plugBedIdentity_ = {};
     plugBedAccepted_ = false;
     bedRenderedByPlug_ = false;
-    if (plugInstalled_.load(std::memory_order_acquire) && plug_.reset != nullptr &&
-        plug_.context != nullptr) plug_.reset(plug_.context);
-    pendingMediaFrames_ = 0; resetPosition100ns_ = position100ns;
-    playedMediaFrames_ = 0;
-    {
-        std::lock_guard lock(clockMutex_);
-        ++clockEpoch_;
-        clockPosition100ns_ = position100ns;
-        clockSampleQpc100ns_ = 0;
-        clockLimitPosition100ns_ = position100ns;
-    }
-    resetRequested_ = true;
-    underrunCount_ = 0; hasSubmittedAudio_ = false; endOfStream_ = false;
+    if (!preserveProgramme && plugInstalled_.load(std::memory_order_acquire) &&
+        plug_.reset != nullptr && plug_.context != nullptr) plug_.reset(plug_.context);
     timestampJitterCount_ = 0; discontinuityCount_ = 0;
     insertedSilenceFrames_ = 0; droppedOverlapFrames_ = 0;
     if (runtimeState_ != nullptr) runtimeState_->ResetDiagnostics();
     if (controlEvent_ != nullptr) SetEvent(controlEvent_);
 }
 void PlayerWasapiRenderer::SetVolume(const float volume, const bool muted) noexcept {
-    volume_.store(std::clamp(volume, 0.0f, 1.0f)); muted_.store(muted);
+    const auto gain = std::clamp(volume, 0.0f, 1.0f);
+    const bool changed = volume_.exchange(gain) != gain || muted_.load() != muted;
+    muted_.store(muted);
+    if (changed) NotifyMonitorExternalGainChange();
 }
 void PlayerWasapiRenderer::SetLoudness(const bool enabled, const int targetLufs, const int rangeLu) noexcept {
+    if (loudnessEnabled_ != enabled || loudnessTargetLufs_ != targetLufs || loudnessRangeLu_ != rangeLu) {
+        loudnessEnabled_ = enabled;
+        loudnessTargetLufs_ = targetLufs;
+        loudnessRangeLu_ = rangeLu;
+        NotifyMonitorExternalGainChange();
+    }
     loudness_.SetTarget(enabled, targetLufs, rangeLu);
 }
-std::int64_t PlayerWasapiRenderer::Position100ns() const noexcept {
-    std::int64_t position = 0;
-    std::int64_t sampleQpc = 0;
-    std::int64_t limit = 0;
-    {
-        std::lock_guard lock(clockMutex_);
-        position = clockPosition100ns_;
-        sampleQpc = clockSampleQpc100ns_;
-        limit = clockLimitPosition100ns_;
+void PlayerWasapiRenderer::ReadPlaybackClock(std::int64_t& position100ns,
+    std::int64_t& commonLatency100ns, std::int64_t& linearLimit100ns,
+    std::int64_t& linearLimitLatency100ns, std::int64_t* const epochOrigin100ns) const noexcept {
+    std::lock_guard lock(clockMutex_);
+    if (epochOrigin100ns) *epochOrigin100ns = clockAnchor100ns_;
+    position100ns = linearLimit100ns = clockAnchor100ns_;
+    commonLatency100ns = linearLimitLatency100ns = 0;
+    if (clockOutputRate_ == 0) return;
+    auto frame = (std::min)(clockSampleFrames_, clockSubmittedFrames_);
+    const bool advancing = clockRunning_.load() && !paused_.load();
+    if (advancing && clockSampleQpc100ns_ > 0) {
+        const auto now = QpcNow100ns();
+        if (now > clockSampleQpc100ns_) {
+            const auto elapsedFrames = static_cast<std::uint64_t>(
+                static_cast<long double>(now - clockSampleQpc100ns_) * clockOutputRate_ / 10'000'000);
+            frame += (std::min)(elapsedFrames, clockSubmittedFrames_ - frame);
+        }
     }
-    if (!clockRunning_.load() || paused_.load() || sampleQpc <= 0) return position;
-    const auto now = QpcNow100ns();
-    if (now <= sampleQpc) return position;
-    return position + std::min(now - sampleQpc, std::max<std::int64_t>(0, limit - position));
+    const auto sample = processingClock_.Read(frame, clockSubmittedFrames_,
+        clockProgrammeEnded_, clockProgrammeEndFrames_, clockLastRealCommonFrames_);
+    const auto toTicks = [&](const std::uint64_t frames) noexcept {
+        return static_cast<std::int64_t>(frames / clockOutputRate_ * 10'000'000 +
+            frames % clockOutputRate_ * 10'000'000 / clockOutputRate_);
+    };
+    position100ns = clockAnchor100ns_ + toTicks(sample.frame);
+    commonLatency100ns = toTicks(sample.commonFrames);
+    linearLimit100ns = advancing
+        ? clockAnchor100ns_ + toTicks(sample.linearLimitFrame) : position100ns;
+    // This is the LEFT-hand latency at a seam. Session must resample there,
+    // rather than make another graph lookup after quantizing through 100 ns.
+    linearLimitLatency100ns = commonLatency100ns;
+}
+std::int64_t PlayerWasapiRenderer::Position100ns() const noexcept {
+    std::int64_t common = 0;
+    return Position100ns(common);
+}
+std::int64_t PlayerWasapiRenderer::Position100ns(std::int64_t& commonLatency100ns) const noexcept {
+    std::int64_t position = 0, limit = 0, limitCommon = 0;
+    ReadPlaybackClock(position, commonLatency100ns, limit, limitCommon);
+    return position;
 }
 std::int64_t PlayerWasapiRenderer::TimelineLimit100ns() const noexcept {
-    std::lock_guard lock(clockMutex_);
-    return clockRunning_.load() && !paused_.load() ? clockLimitPosition100ns_ : clockPosition100ns_;
+    std::int64_t common = 0;
+    return TimelineLimit100ns(common);
+}
+std::int64_t PlayerWasapiRenderer::TimelineLimit100ns(std::int64_t& commonLatency100ns) const noexcept {
+    std::int64_t position = 0, common = 0, limit = 0;
+    ReadPlaybackClock(position, common, limit, commonLatency100ns);
+    return limit;
 }
 std::int64_t PlayerWasapiRenderer::Buffered100ns() const noexcept {
     std::lock_guard lock(mutex_);
@@ -1123,7 +1281,8 @@ std::int64_t PlayerWasapiRenderer::Buffered100ns() const noexcept {
     // cursor: application PCM waiting to be submitted plus samples already
     // owned by WASAPI. It is a queue lead/buffer duration, not hardware's
     // fixed output latency.
-    const auto frames = queuedBytes_ / outputBlockAlign_ + pendingMediaFrames_.load();
+    const auto tailFrames = endOfStream_.load() ? QueuedProcessingTailFrames() : 0;
+    const auto frames = queuedBytes_ / outputBlockAlign_ + pendingMediaFrames_.load() + tailFrames;
     return static_cast<std::int64_t>(frames) * 10'000'000 / outputSampleRate_;
 }
 std::uint64_t PlayerWasapiRenderer::UnderrunCount() const noexcept { return underrunCount_.load(); }
@@ -1136,44 +1295,57 @@ std::uint64_t PlayerWasapiRenderer::DiscontinuityCount() const noexcept { return
 std::uint64_t PlayerWasapiRenderer::InsertedSilenceFrames() const noexcept { return insertedSilenceFrames_.load(); }
 std::uint64_t PlayerWasapiRenderer::DroppedOverlapFrames() const noexcept { return droppedOverlapFrames_.load(); }
 
-void PlayerWasapiRenderer::CompactPoolLocked() noexcept {
-    const auto limit = pcmPoolLimitBytes_.load(std::memory_order_relaxed);
-    if (limit == 0 || residentBytes_ <= limit) return;
-    // Hysteresis: once the ceiling is crossed, drain back to the adaptive target
-    // rather than stopping at the ceiling and compacting again on the next block.
-    const auto target = pcmTargetBytes_ == 0 ? limit
-        : (std::min)(pcmTargetBytes_, limit);
-    const auto blockAlign = std::max<std::size_t>(outputBlockAlign_, 1);
-    // Oldest first: the front is the audio about to be heard, while the newest
-    // blocks are the live edge a stalled producer just added. Silencing the oldest
-    // preserves the most recent decode and, crucially, the media timeline.
-    for (auto& chunk : queue_) {
-        if (residentBytes_ <= target) break;
-        if (chunk.offset >= chunk.bytes.size()) continue;
-        const auto remaining = chunk.bytes.size() - chunk.offset;
-        chunk.silenceBytes += remaining;   // timeline duration is preserved
-        chunk.offset = chunk.bytes.size();
-        residentBytes_ -= remaining;
-        pcmPoolCompactedFrames_.fetch_add(
-            static_cast<std::uint64_t>(remaining / blockAlign), std::memory_order_relaxed);
-        // Return the block to the reuse pool when it fits; otherwise actually
-        // release it. clear() alone leaves the peak allocation resident.
-        if (chunk.bytes.capacity() <= reusableBufferTargetBytes_ &&
-            reusableBuffers_.size() < reusableBufferTargetCount_) {
-            try { reusableBuffers_.push_back(std::move(chunk.bytes)); } catch (...) {}
-        }
-        if (!chunk.bytes.empty() || chunk.bytes.capacity() != 0)
-            std::vector<std::uint8_t>{}.swap(chunk.bytes);
-        chunk.offset = 0;   // duration now lives entirely in silenceBytes
+void PlayerWasapiRenderer::UpdatePcmPressureLocked() noexcept {
+    const auto high = pcmPoolLimitBytes_.load(std::memory_order_relaxed);
+    if (high == 0) {
+        pcmFeedBlocked_ = false;
+        return;
     }
+    // Compute floor(high * 3 / 4) without overflowing even at UINT64_MAX.
+    const auto fallbackLow = (high / 4) * 3 + (high % 4) * 3 / 4;
+    const auto low = pcmTargetBytes_ == 0 ? fallbackLow
+        : (std::min)(pcmTargetBytes_, fallbackLow);
+    if (residentBytes_ >= high) pcmFeedBlocked_ = true;
+    else if (residentBytes_ <= low) pcmFeedBlocked_ = false;
+}
+
+void PlayerWasapiRenderer::TrimReusableBuffersLocked() noexcept {
+    auto available = reusableBufferCapacityLimit_;
+    std::size_t retained = 0;
+    for (auto buffer = reusableBuffers_.begin(); buffer != reusableBuffers_.end();) {
+        const auto capacity = buffer->capacity();
+        if (capacity == 0 || capacity > reusableBufferTargetBytes_ ||
+            retained >= reusableBufferTargetCount_ || capacity > available) {
+            buffer = reusableBuffers_.erase(buffer);
+        } else {
+            available -= capacity;
+            ++retained;
+            ++buffer;
+        }
+    }
+}
+
+void PlayerWasapiRenderer::CacheReusableBufferLocked(std::vector<std::uint8_t>& bytes) noexcept {
+    const auto capacity = bytes.capacity();
+    if (capacity == 0 || capacity > reusableBufferTargetBytes_ ||
+        reusableBuffers_.size() >= reusableBufferTargetCount_) return;
+    auto available = reusableBufferCapacityLimit_;
+    for (const auto& buffer : reusableBuffers_) {
+        if (buffer.capacity() > available) return;
+        available -= buffer.capacity();
+    }
+    if (capacity > available) return;
+    bytes.clear();
+    // Recycling is optional. An idle-cache allocation failure must not terminate
+    // the noexcept device thread or interrupt consumption of already queued PCM.
+    try { reusableBuffers_.push_back(std::move(bytes)); } catch (...) {}
 }
 
 void PlayerWasapiRenderer::SetPcmBudgetBytes(const std::uint64_t poolLimitBytes,
     const std::uint64_t targetBytes) noexcept {
     std::lock_guard lock(mutex_);
-    // The target is the adaptive low-load watermark; the ceiling is the point at
-    // which the pool starts compacting. Never let a caller set a ceiling below
-    // the watermark, or every enqueue would immediately silence itself.
+    // Preserve enough admission room for the requested target/preroll. Changing
+    // this soft budget never edits queued PCM, even when it is already over high.
     pcmTargetBytes_ = targetBytes;
     const auto effectiveLimit = poolLimitBytes == 0 ? 0
         : (std::max)(poolLimitBytes, targetBytes);
@@ -1182,21 +1354,27 @@ void PlayerWasapiRenderer::SetPcmBudgetBytes(const std::uint64_t poolLimitBytes,
         // Unbounded: restore the historical 8 x 1 MiB reuse pool.
         reusableBufferTargetCount_ = MaximumReusableAudioBuffers;
         reusableBufferTargetBytes_ = MaximumReusableAudioBufferBytes;
-        return;
+        reusableBufferCapacityLimit_ = MaximumReusableAudioBuffers * MaximumReusableAudioBufferBytes;
+    } else {
+        const auto align = outputBlockAlign_ == 0
+            ? std::size_t{1} : static_cast<std::size_t>(outputBlockAlign_);
+        // Retain the adaptive cache shape, but clamp its block size and depth to
+        // the budget as well as checking actual total vector capacity on return.
+        const auto perBlock = (std::min<std::uint64_t>)(effectiveLimit,
+            std::max<std::size_t>(MaximumReusableAudioBufferBytes, align * 4096u));
+        const auto depth = effectiveLimit / (perBlock * 4u);
+        reusableBufferTargetBytes_ = static_cast<std::size_t>(perBlock);
+        reusableBufferTargetCount_ = static_cast<std::size_t>((std::min)(
+            std::clamp<std::uint64_t>(depth, 2, 16), effectiveLimit / perBlock));
+        reusableBufferCapacityLimit_ = effectiveLimit;
     }
-    // A-06: scale the reuse pool to the ceiling. Block size floors at 1 MiB and
-    // grows with the device block alignment (blockAlign * 4096); pool depth is
-    // the ceiling divided by four block sizes, clamped to [2,16]. If the device is
-    // not open yet outputBlockAlign_ is 0 and the block size falls back to 1 MiB.
-    const auto align = outputBlockAlign_ == 0
-        ? std::size_t{1} : static_cast<std::size_t>(outputBlockAlign_);
-    const auto perBlock = std::max<std::size_t>(MaximumReusableAudioBufferBytes, align * 4096u);
-    const auto depth = std::max<std::uint64_t>(effectiveLimit / (perBlock * 4u), 1ULL);
-    reusableBufferTargetBytes_ = perBlock;
-    reusableBufferTargetCount_ = static_cast<std::size_t>(std::clamp(depth, 2ULL, 16ULL));
-    // A lower ceiling takes effect immediately; a higher one simply gives the
-    // producer more room before the next compaction.
-    CompactPoolLocked();
+    TrimReusableBuffersLocked();
+    UpdatePcmPressureLocked();
+}
+
+bool PlayerWasapiRenderer::PcmFeedBlocked() const noexcept {
+    std::lock_guard lock(mutex_);
+    return pcmFeedBlocked_;
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmHardCapBytes() const noexcept {
@@ -1204,13 +1382,13 @@ std::uint64_t PlayerWasapiRenderer::PcmHardCapBytes() const noexcept {
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmCapRejectedFrames() const noexcept {
-    // Legacy name: there is no longer an enqueue rejection path. Report the
-    // frames the dynamic pool compacted so old diagnostics stay meaningful.
-    return pcmPoolCompactedFrames_.load(std::memory_order_relaxed);
+    // Compatibility only: pressure does not reject the current producer batch.
+    return 0;
 }
 
 std::uint64_t PlayerWasapiRenderer::PcmPoolCompactedFrames() const noexcept {
-    return pcmPoolCompactedFrames_.load(std::memory_order_relaxed);
+    // Compatibility only: real PCM is never converted to logical silence.
+    return 0;
 }
 
 std::size_t PlayerWasapiRenderer::ResidentPcmBytes() const noexcept {
@@ -1223,6 +1401,7 @@ std::size_t PlayerWasapiRenderer::QueuedPcmBytes() const noexcept {
 }
 std::uint32_t PlayerWasapiRenderer::OutputSampleRate() const noexcept { std::lock_guard lock(mutex_); return outputSampleRate_; }
 std::uint16_t PlayerWasapiRenderer::OutputChannels() const noexcept { std::lock_guard lock(mutex_); return outputChannels_; }
+std::uint32_t PlayerWasapiRenderer::OutputChannelMask() const noexcept { std::lock_guard lock(mutex_); return outputChannelMask_; }
 std::uint16_t PlayerWasapiRenderer::OutputBitsPerSample() const noexcept { std::lock_guard lock(mutex_); return outputBitsPerSample_; }
 std::uint16_t PlayerWasapiRenderer::OutputValidBitsPerSample() const noexcept { std::lock_guard lock(mutex_); return outputValidBitsPerSample_; }
 bool PlayerWasapiRenderer::OutputIsFloat() const noexcept { std::lock_guard lock(mutex_); return outputFloat_; }
@@ -1452,6 +1631,8 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
                     else if (format->nChannels == 2) exclusiveCandidate.dwChannelMask = KSAUDIO_SPEAKER_STEREO;
                     else if (format->nChannels == 6) exclusiveCandidate.dwChannelMask = KSAUDIO_SPEAKER_5POINT1;
                     else if (format->nChannels == 8) exclusiveCandidate.dwChannelMask = KSAUDIO_SPEAKER_7POINT1;
+                    else if (format->nChannels == 10) exclusiveCandidate.dwChannelMask = kSpeaker51Point4;
+                    else if (format->nChannels == 12) exclusiveCandidate.dwChannelMask = kSpeaker71Point4;
                 }
                 exclusiveCandidate.SubFormat = floatingPoint ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
                 return SUCCEEDED(client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -1530,9 +1711,28 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
         fail("Could not query the WASAPI device clock frequency.");
         return;
     }
+    MonitorPlaybackSubmission processingSubmission;
+    MonitorDevicePipeline::Packet processingPacket;
+    if (!processingSubmission.Prepare(bufferFrames) || !processingPacket.Prepare(bufferFrames)) {
+        fail("Could not allocate the WASAPI processing packet boundaries.");
+        return;
+    }
+    {
+        std::lock_guard lock(clockMutex_);
+        if (!processingClock_.Prepare(bufferFrames)) {
+            fail("Could not allocate the WASAPI processing clock boundaries.");
+            return;
+        }
+        clockOutputRate_ = activeFormat->nSamplesPerSec;
+        clockAnchor100ns_ = resetPosition100ns_.load();
+        clockSampleFrames_ = clockSubmittedFrames_ = clockProgrammeEndFrames_ = 0;
+        clockLastRealCommonFrames_ = 0;
+        clockProgrammeEnded_ = false;
+    }
     {
         std::lock_guard lock(mutex_);
         outputSampleRate_ = activeFormat->nSamplesPerSec; outputChannels_ = activeFormat->nChannels;
+        outputChannelMask_ = ChannelMask(activeFormat);
         outputBlockAlign_ = activeFormat->nBlockAlign; outputBitsPerSample_ = activeFormat->wBitsPerSample;
         outputValidBitsPerSample_ = activeFormat->wBitsPerSample;
         if (activeFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE && activeFormat->cbSize >= 22)
@@ -1542,13 +1742,22 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
             ? static_cast<std::int64_t>(bufferFrames) * 10'000'000 / outputSampleRate_ : 0;
         initializationResult_ = FFFResult::Success; initializationFinished_ = true;
     }
-    if (runtimeState_ != nullptr) runtimeState_->SetChannels(activeFormat->nChannels);
-    initializedCondition_.notify_all();
     std::unique_ptr<wchar_t, CoTaskMemDeleter> openedEndpointId;
     if (endpointId_.empty()) {
         wchar_t* value = nullptr;
         if (SUCCEEDED(device->GetId(&value))) openedEndpointId.reset(value);
     }
+    if (runtimeState_) {
+        runtimeState_->SetChannels(outputChannels_);
+        const wchar_t* id = endpointId_.empty() ? openedEndpointId.get() : endpointId_.c_str();
+        std::uint64_t key = id ? 14695981039346656037ULL : 0;
+        if (id) for (; *id; ++id) key = (key ^ *id) * 1099511628211ULL;
+        const bool supported = (outputBitsPerSample_ == 32 || (!outputFloat_ && outputBitsPerSample_ == 16)) &&
+            outputBlockAlign_ == outputChannels_ * (outputBitsPerSample_ / 8);
+        runtimeState_->monitor.Attach(outputChannels_, outputSampleRate_, ChannelMask(activeFormat),
+            bitstreamActive_, supported, key);
+    }
+    initializedCondition_.notify_all();
     format.reset();
     bool clientStarted = false;
     UINT64 clientStartDevicePosition = 0;
@@ -1598,6 +1807,10 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
         clockRunning_ = advancing;
         playedMediaFrames_ = playedFrames;
         pendingMediaFrames_ = deviceSubmittedFrames - playedFrames;
+        clockSampleFrames_ = playedFrames;
+        clockSubmittedFrames_ = deviceSubmittedFrames;
+        clockAnchor100ns_ = anchorMedia100ns;
+        processingClock_.ConfirmPlayed(playedFrames);
         clockPosition100ns_ = anchorMedia100ns +
             static_cast<std::int64_t>(playedFrames * 10'000'000 / outputSampleRate_);
         clockLimitPosition100ns_ = anchorMedia100ns +
@@ -1655,9 +1868,18 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
             exclusiveBufferPrimed = false;
             clockAnchorValid = false; clockAnchorDevicePosition = 0; deviceSubmittedFrames = 0;
             pendingMediaFrames_ = 0; playedMediaFrames_ = 0;
+            processingPacket.Reset();
+            processing_.ResetDevice(); // Producer history never runs under the queue lock.
             {
-                std::lock_guard lock(clockMutex_);
+                std::lock_guard queueLock(mutex_);
+                ClearMonitorProcessingRuntime();
+                std::lock_guard clockLock(clockMutex_);
                 activeClockEpoch = clockEpoch_;
+                processingClock_.Reset();
+                clockSampleFrames_ = clockSubmittedFrames_ = clockProgrammeEndFrames_ = 0;
+                clockLastRealCommonFrames_ = 0;
+                clockAnchor100ns_ = resetPosition100ns_.load();
+                clockProgrammeEnded_ = false;
             }
             starved = false;
         }
@@ -1712,12 +1934,15 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
         }
         if (!exclusive_ && clientStarted && !shouldPause && padding == 0 && endOfStream_.load()) {
             std::lock_guard queueLock(mutex_);
-            if (queuedBytes_ == 0) {
+            const bool queueEmpty = bitstreamActive_ ? bitstreamQueuedBytes_ == 0 : queuedBytes_ == 0;
+            if (queueEmpty) {
                 std::lock_guard clockLock(clockMutex_);
                 if (activeClockEpoch == clockEpoch_) {
                     playedMediaFrames_ = deviceSubmittedFrames;
                     pendingMediaFrames_ = 0;
-                    clockPosition100ns_ = resetPosition100ns_.load() +
+                    clockSampleFrames_ = clockSubmittedFrames_ = deviceSubmittedFrames;
+                    processingClock_.ConfirmPlayed(deviceSubmittedFrames);
+                    clockPosition100ns_ = clockAnchor100ns_ +
                         static_cast<std::int64_t>(deviceSubmittedFrames * 10'000'000 / outputSampleRate_);
                     clockLimitPosition100ns_ = clockPosition100ns_;
                     clockSampleQpc100ns_ = QpcNow100ns();
@@ -1725,107 +1950,155 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
             }
         }
         const auto wantedFrames = exclusive_ ? bufferFrames : bufferFrames - padding;
-        std::size_t copied = 0;
-        UINT32 renderedFrames = 0;
-        UINT32 mediaFrames = 0;
-        BYTE* destination = nullptr;
-        {
-            // Keep reset and consumption atomic with respect to the PCM bytes;
-            // otherwise Reset could clear the queue between GetBuffer and copy.
-            std::lock_guard lock(mutex_);
-            // Bitstream route meters from the burst byte queue; decoded-PCM route
-            // from queue_, exactly as before. Both count "queued endpoint frames"
-            // here: the bitstream endpoint runs at the link format, and
-            // outputBlockAlign_ speaks link units only because the probeFormat
-            // contract is nBlockAlign = 2*nChannels (s16 carrier words).
-            copied = std::min<std::size_t>(static_cast<std::size_t>(wantedFrames) * outputBlockAlign_,
-                bitstreamActive_ ? bitstreamQueuedBytes_ : queuedBytes_);
-            renderedFrames = static_cast<UINT32>(copied / outputBlockAlign_);
-            if (renderedFrames == 0 && (!exclusive_ || !clientStarted || !deviceEvent)) {
-                if (!shouldPause && clientStarted && hasSubmittedAudio_.load() && !endOfStream_.load() && padding == 0 && !starved) {
-                    ++underrunCount_;
-                    starved = true;
-                }
-                if (padding == 0 && runtimeState_ != nullptr) runtimeState_->ClearValues();
-                if (runtimeState_ != nullptr)
-                    runtimeState_->underruns.store(underrunCount_.load(), std::memory_order_relaxed);
-                continue;
-            }
-            if (renderedFrames == 0) {
-                if (hasSubmittedAudio_.load() && !endOfStream_.load() && !starved) ++underrunCount_;
-                starved = true;
-            } else {
-                starved = false;
-            }
-            copied = static_cast<std::size_t>(renderedFrames) * outputBlockAlign_;
-            mediaFrames = renderedFrames;
-            // Exclusive event-driven render clients accept exactly one complete
-            // endpoint buffer per callback. Preserve the real queued-byte count,
-            // then silence-fill the unused tail when the final packet is short.
-            if (exclusive_) renderedFrames = wantedFrames;
-            const auto bufferResult = renderer->GetBuffer(renderedFrames, &destination);
-            if (FAILED(bufferResult)) {
-                if (IsAudioDeviceLost(bufferResult))
-                    RequestRestart("The WASAPI output buffer was invalidated.");
-                continue;
-            }
-            auto remaining = copied;
-            auto* write = destination;
-            if (bitstreamActive_) {
-                // Passthrough: copy s16le burst bytes in arrival order, straight
-                // into the endpoint buffer. Everything the PCM path does around
-                // this (swr, preroll/gap synthesis, gain/fade, tempo, plug bed,
-                // peak meters) is deliberately absent here -- a burst is opaque
-                // carrier bytes and any rewrite of them is corruption. Underflow
-                // zero-fills the remainder and counts through underrunCount_ like
-                // the PCM path; emitting an IEC pause burst (type 0x03) instead is
-                // a follow-up improvement (pause bursts need the current format's
-                // burst period, which the kernel does not track).
-                while (remaining > 0 && !bitstreamQueue_.empty()) {
-                    auto& burst = bitstreamQueue_.front();
-                    if (burst.offset < burst.bytes.size()) {
-                        const auto bytes = std::min(remaining, burst.bytes.size() - burst.offset);
-                        std::memcpy(write, burst.bytes.data() + burst.offset, bytes);
-                        burst.offset += bytes; write += bytes; remaining -= bytes;
-                    }
-                    if (burst.offset >= burst.bytes.size()) {
-                        bitstreamQueue_.pop_front();
-                        ++ptBurstsRendered_;
-                    }
-                }
-                bitstreamQueuedBytes_ -= copied;
-            } else {
-                std::size_t pcmCopied = 0;
-                while (remaining > 0 && !queue_.empty()) {
-                    auto& chunk = queue_.front();
-                    const auto silence = std::min(remaining, chunk.silenceBytes);
-                    if (silence > 0) {
-                        std::memset(write, 0, silence);
-                        chunk.silenceBytes -= silence; write += silence; remaining -= silence;
-                    }
-                    if (remaining > 0 && chunk.offset < chunk.bytes.size()) {
-                        const auto bytes = std::min(remaining, chunk.bytes.size() - chunk.offset);
-                        std::memcpy(write, chunk.bytes.data() + chunk.offset, bytes);
-                        chunk.offset += bytes; write += bytes; remaining -= bytes;
-                        pcmCopied += bytes;
-                    }
-                    if (chunk.silenceBytes == 0 && chunk.offset == chunk.bytes.size()) {
-                        if (chunk.bytes.capacity() <= reusableBufferTargetBytes_ &&
-                            reusableBuffers_.size() < reusableBufferTargetCount_) {
-                            chunk.bytes.clear();
-                            reusableBuffers_.push_back(std::move(chunk.bytes));
-                        }
-                        queue_.pop_front();
-                    }
-                }
-                queuedBytes_ -= copied;
-                residentBytes_ = pcmCopied >= residentBytes_ ? 0 : residentBytes_ - pcmCopied;
-            }
-            const auto submittedBytes = static_cast<std::size_t>(renderedFrames) * outputBlockAlign_;
-            if (submittedBytes > copied) std::memset(destination + copied, 0, submittedBytes - copied);
-            pendingMediaFrames_.fetch_add(mediaFrames);
+        // Only PCM copies, graph pins and queue accounting need queue ownership.
+        // DSP and analysis use this preallocated packet after releasing the lock.
+        processingPacket.Reset();
+        processingSubmission.Reset();
+        std::unique_lock queueLock(mutex_);
+        if (resetRequested_.load()) continue;
+        const bool packetBypassed = !bitstreamActive_ && processingBypassRequested_;
+        const auto copied = std::min<std::size_t>(static_cast<std::size_t>(wantedFrames) * outputBlockAlign_,
+            bitstreamActive_ ? bitstreamQueuedBytes_ : queuedBytes_);
+        const auto queuedFrames = static_cast<UINT32>(copied / outputBlockAlign_);
+        std::size_t tailFrames = 0;
+        if (!bitstreamActive_ && endOfStream_.load() && copied == queuedBytes_) {
+            // The active graph is selected by real PCM below. Do not start its
+            // tail early while a different graph still waits in the queue.
+            const auto remainingFrames = wantedFrames - queuedFrames;
+            tailFrames = std::min<std::size_t>(remainingFrames, QueuedProcessingTailFrames());
         }
-        if (!bitstreamActive_) UpdatePeakLevels(destination, renderedFrames);
+        const auto mediaFrames = queuedFrames + static_cast<UINT32>(tailFrames);
+        UINT32 renderedFrames = mediaFrames;
+        if (renderedFrames == 0 && (!exclusive_ || !clientStarted || !deviceEvent)) {
+            if (!shouldPause && clientStarted && hasSubmittedAudio_.load() && !endOfStream_.load() && padding == 0 && !starved) {
+                ++underrunCount_;
+                starved = true;
+            }
+            if (padding == 0 && runtimeState_ != nullptr) runtimeState_->ClearValues();
+            if (runtimeState_ != nullptr)
+                runtimeState_->underruns.store(underrunCount_.load(), std::memory_order_relaxed);
+            UpdateProcessingDrained(padding == 0 && pendingMediaFrames_.load() == 0);
+            if (endOfStream_.load()) {
+                std::lock_guard clockLock(clockMutex_);
+                if (activeClockEpoch == clockEpoch_) clockProgrammeEnded_ = true;
+            }
+            continue;
+        }
+        if (renderedFrames == 0) {
+            if (hasSubmittedAudio_.load() && !endOfStream_.load() && !starved) ++underrunCount_;
+            starved = true;
+        } else {
+            starved = false;
+        }
+        // Exclusive callbacks always accept a complete endpoint buffer. Only
+        // genuine programme/DSP tail frames advance the media submission clock.
+        if (exclusive_) renderedFrames = wantedFrames;
+        BYTE* destination = nullptr;
+        const auto bufferResult = renderer->GetBuffer(renderedFrames, &destination);
+        if (FAILED(bufferResult)) {
+            if (IsAudioDeviceLost(bufferResult))
+                RequestRestart("The WASAPI output buffer was invalidated.");
+            continue;
+        }
+        auto remaining = copied;
+        auto* write = destination;
+        bool boundariesValid = true;
+        if (bitstreamActive_) {
+            // Passthrough bytes remain opaque; no PCM DSP, master gain, audition,
+            // analysis or peak stage may rewrite an IEC 61937 burst.
+            while (remaining > 0 && !bitstreamQueue_.empty()) {
+                auto& burst = bitstreamQueue_.front();
+                if (burst.offset < burst.bytes.size()) {
+                    const auto bytes = std::min(remaining, burst.bytes.size() - burst.offset);
+                    std::memcpy(write, burst.bytes.data() + burst.offset, bytes);
+                    burst.offset += bytes; write += bytes; remaining -= bytes;
+                }
+                if (burst.offset >= burst.bytes.size()) {
+                    bitstreamQueue_.pop_front();
+                    ++ptBurstsRendered_;
+                }
+            }
+            bitstreamQueuedBytes_ -= copied;
+            boundariesValid = processingSubmission.Append(queuedFrames, 0, true);
+        } else {
+            std::size_t pcmCopied = 0;
+            while (remaining > 0 && !queue_.empty()) {
+                auto& chunk = queue_.front();
+                const auto silence = std::min(remaining, chunk.silenceBytes);
+                if (silence > 0) {
+                    std::memset(write, 0, silence);
+                    boundariesValid = processingPacket.Append({}, 0, {},
+                        static_cast<std::size_t>(write - destination) / outputBlockAlign_,
+                        silence / outputBlockAlign_, 0, true) && boundariesValid;
+                    chunk.silenceBytes -= silence; write += silence; remaining -= silence;
+                }
+                if (remaining > 0 && chunk.offset < chunk.bytes.size()) {
+                    const auto bytes = std::min(remaining, chunk.bytes.size() - chunk.offset);
+                    const auto frames = bytes / outputBlockAlign_;
+                    std::memcpy(write, chunk.bytes.data() + chunk.offset, bytes);
+                    boundariesValid = processingPacket.Append(chunk.processing,
+                        chunk.processingSegment, chunk.output,
+                        static_cast<std::size_t>(write - destination) / outputBlockAlign_, frames,
+                        chunk.offset / outputBlockAlign_) && boundariesValid;
+                    chunk.offset += bytes; write += bytes; remaining -= bytes;
+                    pcmCopied += bytes;
+                }
+                if (chunk.silenceBytes == 0 && chunk.offset == chunk.bytes.size()) {
+                    if (chunk.processingCounted) --processingQueuedChunks_;
+                    CacheReusableBufferLocked(chunk.bytes);
+                    queue_.pop_front();
+                }
+            }
+            queuedBytes_ -= copied;
+            residentBytes_ = pcmCopied >= residentBytes_ ? 0 : residentBytes_ - pcmCopied;
+            UpdatePcmPressureLocked();
+        }
+        const bool packetEndsProgramme = endOfStream_.load() &&
+            (bitstreamActive_ ? bitstreamQueuedBytes_ == 0 : queuedBytes_ == 0);
+        const bool packetProcessingActive = processing_.PreparedEnabled() ||
+            processing_.ActiveEnabled() || processingQueuedChunks_ != 0 || processingPacket.Size() != 0;
+        queueLock.unlock();
+        if (!bitstreamActive_) {
+            processing_.SetBypassed(packetBypassed);
+            boundariesValid = processing_.ProcessPacket(processingPacket, processingSubmission,
+                destination, outputChannels_, outputBitsPerSample_, outputFloat_) && boundariesValid;
+            if (tailFrames != 0) {
+                const auto processedTail = processing_.ProcessTail(write, tailFrames,
+                    outputChannels_, outputBitsPerSample_, outputFloat_);
+                boundariesValid = processedTail == tailFrames &&
+                    processingSubmission.Append(processedTail, processing_.ActiveLatencyFrames(), false) && boundariesValid;
+                write += processedTail * outputBlockAlign_;
+            }
+            if (packetEndsProgramme) processing_.BeginTail();
+        }
+        const auto writtenBytes = static_cast<std::size_t>(write - destination);
+        const auto submittedBytes = static_cast<std::size_t>(renderedFrames) * outputBlockAlign_;
+        if (submittedBytes > writtenBytes)
+            std::memset(destination + writtenBytes, 0, submittedBytes - writtenBytes);
+        // Reset is allowed to abandon the copied packet while DSP is in flight.
+        // Reacquire queue ownership only for bounded audition/analysis and the
+        // successful device receipt. Reset uses the same queue -> clock order.
+        queueLock.lock();
+        bool packetCurrent = !resetRequested_.load();
+        {
+            std::lock_guard clockLock(clockMutex_);
+            packetCurrent = packetCurrent && activeClockEpoch == clockEpoch_;
+        }
+        if (!packetCurrent) {
+            renderer->ReleaseBuffer(renderedFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+            continue; // No graph, monitor, analyzer or clock receipt for old PCM.
+        }
+        if (!bitstreamActive_) {
+            if (runtimeState_) {
+                auto& monitor = runtimeState_->monitor;
+                monitor.SetProcessingActive(packetProcessingActive);
+                monitor.Prepare(destination, renderedFrames, outputBitsPerSample_, outputFloat_,
+                    muted_.load() ? 0.f : volume_.load(), packetBypassed);
+                runtimeState_->analyzer.Prepare(destination, renderedFrames, outputChannels_,
+                    outputSampleRate_, outputBitsPerSample_, outputFloat_, monitor.Segment());
+            }
+            UpdatePeakLevels(destination, renderedFrames);
+        }
         UINT64 anchorCandidate = 0;
         bool hasAnchorCandidate = false;
         if (!clockAnchorValid) {
@@ -1837,43 +2110,49 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
             }
         }
         const auto releaseResult = renderer->ReleaseBuffer(renderedFrames, 0);
-        if (SUCCEEDED(releaseResult)) {
+        const bool released = SUCCEEDED(releaseResult);
+        if (runtimeState_ && !bitstreamActive_) {
+            runtimeState_->monitor.Commit(released);
+            runtimeState_->analyzer.Commit(released);
+        }
+        if (released) {
             if (exclusive_) exclusiveBufferPrimed = true;
-            // Anchor for this round's limit line, read under mutex_ BEFORE taking
-            // clockMutex_ (updateMediaClock takes them in that order too -- never
-            // inverted). Bitstream routes the limit through the burst anchor so
-            // position and limit describe the same content timeline.
-            const std::int64_t anchorForLimit = [&] {
-                std::lock_guard queueLock(mutex_);
-                return (bitstreamActive_ && bitstreamPtsAnchored_)
-                    ? bitstreamPtsAnchor100ns_ : resetPosition100ns_.load();
-            }();
+            const auto anchorForLimit = (bitstreamActive_ && bitstreamPtsAnchored_)
+                ? bitstreamPtsAnchor100ns_ : resetPosition100ns_.load();
             {
-                std::lock_guard lock(clockMutex_);
+                std::lock_guard clockLock(clockMutex_);
                 if (activeClockEpoch == clockEpoch_) {
+                    boundariesValid = boundariesValid && processingSubmission.Commit(true, processingClock_,
+                        deviceSubmittedFrames, clockProgrammeEndFrames_, clockLastRealCommonFrames_);
                     if (!clockAnchorValid && hasAnchorCandidate) {
                         clockAnchorDevicePosition = anchorCandidate;
                         clockAnchorValid = true;
                     }
                     deviceSubmittedFrames += mediaFrames;
-                    pendingMediaFrames_ = deviceSubmittedFrames - playedMediaFrames_.load();
+                    clockSubmittedFrames_ = deviceSubmittedFrames;
+                    clockAnchor100ns_ = anchorForLimit;
+                    clockProgrammeEnded_ = endOfStream_.load() &&
+                        (bitstreamActive_ ? bitstreamQueuedBytes_ == 0 : queuedBytes_ == 0);
+                    pendingMediaFrames_ = deviceSubmittedFrames - (std::min)(deviceSubmittedFrames, playedMediaFrames_.load());
                     clockLimitPosition100ns_ = anchorForLimit +
                         static_cast<std::int64_t>(deviceSubmittedFrames * 10'000'000 / outputSampleRate_);
                 }
             }
-            if (!shouldPause && !clientStarted) {
-                const auto startResult = startClient();
-                if (SUCCEEDED(startResult)) clientStarted = true;
-                else if (IsAudioDeviceLost(startResult))
-                    RequestRestart("The WASAPI output device could not start after buffering audio.");
-            }
+            if (!bitstreamActive_) PublishMonitorProcessing();
+            UpdateProcessingDrained(mediaFrames == 0 && padding == 0 && pendingMediaFrames_.load() == 0);
+            if (!boundariesValid)
+                RequestRestart("The WASAPI processing clock exhausted its prepared boundary capacity.");
         } else {
-            {
-                std::lock_guard lock(clockMutex_);
-                if (activeClockEpoch == clockEpoch_)
-                    pendingMediaFrames_ = deviceSubmittedFrames - playedMediaFrames_.load();
-            }
+            // DSP has advanced, but none of its unaccepted state is an actual
+            // receipt. Restart abandons it; the previous runtime snapshot stays.
             RequestRestart("The WASAPI output device rejected a rendered audio buffer.");
+        }
+        queueLock.unlock();
+        if (released && !shouldPause && !clientStarted && !restartRequested_.load()) {
+            const auto startResult = startClient();
+            if (SUCCEEDED(startResult)) clientStarted = true;
+            else if (IsAudioDeviceLost(startResult))
+                RequestRestart("The WASAPI output device could not start after buffering audio.");
         }
         if (restartRequested_.load()) break;
         PublishRuntimeDiagnostics();

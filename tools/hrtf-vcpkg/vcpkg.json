@@ -1,0 +1,8 @@
+{
+  "name": "fff-player-hrtf-runtime",
+  "version-string": "1.0.0",
+  "builtin-baseline": "69ccac13b144635f9144fc2aa83767c0b9d6a056",
+  "dependencies": [
+    "libmysofa"
+  ]
+}

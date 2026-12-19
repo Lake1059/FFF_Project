@@ -1,9 +1,17 @@
-vcpkg_download_distfile(ARCHIVE
-    URLS "https://download.videolan.org/pub/videolan/libbluray/${VERSION}/libbluray-${VERSION}.tar.xz"
-    FILENAME "libbluray-${VERSION}.tar.xz"
-    SHA512 76d686260b7cceb9e9e0272e4b9c4a815511925240dc4b69107c0816131728912f5cf3d08d5eab769024e024377f6591d1bbd51a459039a521639d569473cec6
+vcpkg_from_gitlab(
+    GITLAB_URL https://code.videolan.org
+    OUT_SOURCE_PATH SOURCE_PATH
+    REPO videolan/libbluray
+    REF "${VERSION}"
+    SHA512 7600887c02411bbc78dd1094caaf957b1ad56b01cb5d39a0e27b8585bbb7a3c9ddda562c71d3de4fd306d70bf6becc10ca2908f1ede478aece2fb5dca8b3b3bb
 )
-vcpkg_extract_source_archive(SOURCE_PATH ARCHIVE "${ARCHIVE}")
+
+if(NOT VCPKG_TARGET_IS_WINDOWS)
+    list(APPEND options -Dfontconfig=enabled)
+else()
+    list(APPEND options -Dfontconfig=disabled)
+endif()
+
 vcpkg_configure_meson(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS
@@ -11,7 +19,7 @@ vcpkg_configure_meson(
         -Dbdj_jar=disabled
         -Dfreetype=enabled
         -Dlibxml2=enabled
-        -Dfontconfig=disabled
+        ${options}
 )
 vcpkg_install_meson()
 vcpkg_copy_pdbs()

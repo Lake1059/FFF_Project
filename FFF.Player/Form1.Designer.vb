@@ -60,6 +60,8 @@ Partial Class Form1
         ModernPanel1 = New LakeUI.ModernPanel()
         Panel3 = New LakeUI.ModernPanel()
         Panel4 = New LakeUI.ModernPanel()
+        MB_空间音频 = New LakeUI.ModernButton()
+        JustEmptyControl25 = New LakeUI.JustEmptyControl()
         MB_弹幕开关 = New LakeUI.ModernButton()
         JEC_弹幕开关前面的空白占位 = New LakeUI.JustEmptyControl()
         MB_当前声道数显示 = New LakeUI.ModernButton()
@@ -338,6 +340,8 @@ Partial Class Form1
         Panel3.BackColor1 = Color.Transparent
         Panel3.BorderSize = 0
         Panel3.Controls.Add(Panel4)
+        Panel3.Controls.Add(JustEmptyControl25)
+        Panel3.Controls.Add(MB_空间音频)
         Panel3.Controls.Add(JustEmptyControl19)
         Panel3.Controls.Add(MB_选择流)
         Panel3.Controls.Add(JustEmptyControl18)
@@ -392,7 +396,36 @@ Partial Class Form1
         Panel4.Padding = New Padding(10, 8, 10, 8)
         Panel4.Size = New Size(314, 40)
         Panel4.TabIndex = 51
-        ' 
+        '
+        ' MB_空间音频
+        '
+        MB_空间音频.BackColor = Color.Transparent
+        MB_空间音频.BackColor1 = Color.Transparent
+        MB_空间音频.BorderSize = 0
+        MB_空间音频.Dock = DockStyle.Right
+        MB_空间音频.HoverBackColor1 = Color.FromArgb(CByte(20), CByte(220), CByte(220), CByte(220))
+        MB_空间音频.Location = New Point(636, 0)
+        MB_空间音频.Margin = New Padding(2)
+        MB_空间音频.Name = "MB_空间音频"
+        MB_空间音频.Padding = New Padding(11)
+        MB_空间音频.PressedBackColor1 = Color.FromArgb(CByte(40), CByte(220), CByte(220), CByte(220))
+        MB_空间音频.Size = New Size(40, 40)
+        MB_空间音频.SubTextForeColor = Color.FromArgb(CByte(120), CByte(255), CByte(255), CByte(255))
+        MB_空间音频.TabIndex = 56
+        MB_空间音频.Text = ""
+        MB_空间音频.ToolTipPadding = New Padding(5)
+        MB_空间音频.ToolTipShowDelaySeconds = 1R
+        MB_空间音频.ToolTipText = "空间音频控制"
+        '
+        ' JustEmptyControl25
+        '
+        JustEmptyControl25.BackColor = Color.FromArgb(CByte(80), CByte(0), CByte(0), CByte(0))
+        JustEmptyControl25.Dock = DockStyle.Right
+        JustEmptyControl25.Location = New Point(634, 0)
+        JustEmptyControl25.Name = "JustEmptyControl25"
+        JustEmptyControl25.Size = New Size(2, 40)
+        JustEmptyControl25.TabIndex = 57
+        '
         ' MB_弹幕开关
         ' 
         MB_弹幕开关.BackColor = Color.Transparent
@@ -1473,6 +1506,8 @@ Partial Class Form1
     Friend WithEvents MB_查看当前媒体信息 As LakeUI.ModernButton
     Friend WithEvents JustEmptyControl19 As LakeUI.JustEmptyControl
     Friend WithEvents MB_选择流 As LakeUI.ModernButton
+    Friend WithEvents MB_空间音频 As LakeUI.ModernButton
+    Friend WithEvents JustEmptyControl25 As LakeUI.JustEmptyControl
     Friend WithEvents Panel1 As LakeUI.ModernPanel
     Friend WithEvents MB_标题栏菜单按钮 As LakeUI.ModernButton
     Friend WithEvents P_剪辑区间进度条容器 As LakeUI.ModernPanel

@@ -1,5 +1,6 @@
 Imports FFF.Player
 Imports System.Collections.Generic
+Imports System.Drawing
 Imports System.Linq
 Imports System.Reflection
 Imports System.Text
@@ -12,6 +13,7 @@ Friend Module 高级页冒烟
     Friend Function 运行() As Integer
         Dim 失败 As Integer = 0
         Try
+            失败 += 运行布局回归()
             Using 设置页 As New Form设置()
                 Dim 导航 = 取得导航控件(设置页)
                 If 导航 Is Nothing Then
@@ -154,14 +156,12 @@ Friend Module 高级页冒烟
         End If
         Dim 失败 As Integer = 0
         页.初始化页面()
-        Dim 字段 = GetType(Form设置_高级).GetField(
-            "列表", BindingFlags.Instance Or BindingFlags.NonPublic)
-        Dim 列表 = TryCast(字段?.GetValue(页), FlowLayoutPanel)
-        If 列表 Is Nothing Then
-            Console.WriteLine("高级页：找不到列表控件")
+        Dim 行列表 = 页.取行面板()
+        If 行列表 Is Nothing Then
+            Console.WriteLine("高级页：找不到内容行")
             Return 1
         End If
-        Console.WriteLine("高级页控件数：" & 列表.Controls.Count.ToString())
+        Console.WriteLine("高级页控件数：" & 行列表.Count.ToString())
 
         ' 期望项从页面实际装载的模块实例读取，验证页面没有写死标题/说明。
         Dim 模块字段 = GetType(Form设置_高级).GetField(
@@ -183,13 +183,13 @@ Friend Module 高级页冒烟
         Else
             Console.WriteLine("高级页：模块项=" &
                               String.Join(",", 期望项.Select(Function(项) 项.标识)))
-            If 列表.Controls.Count <> 期望项.Count Then
+            If 行列表.Count <> 期望项.Count Then
                 Console.WriteLine("高级页：期望 " & 期望项.Count.ToString() &
                                   " 行（模块注入项），实际 " &
-                                  列表.Controls.Count.ToString())
+                                  行列表.Count.ToString())
                 失败 += 1
             End If
-            Dim 全部文本 As String = 收集文本(列表)
+            Dim 全部文本 As String = 收集文本(页.内容根面板)
             For Each 项 In 期望项
                 If Not 全部文本.Contains(项.标题) Then
                     Console.WriteLine("高级页：缺少模块标题 " & 项.标题)
@@ -204,7 +204,7 @@ Friend Module 高级页冒烟
 
             Dim 未选显示器 = 期望项.Any(Function(项) 项.类型 = 1UI AndAlso 项.选择索引 < 0)
             If 未选显示器 Then
-                Dim 开关 = 收集开关(列表)
+                Dim 开关 = 收集开关(页.内容根面板)
                 Console.WriteLine("高级页：未选显示器时开关数=" & 开关.Count.ToString() &
                                   "，启用=" & String.Join(",",
                                      开关.Select(Function(项) 项.Enabled.ToString())))
@@ -216,14 +216,14 @@ Friend Module 高级页冒烟
 
             If String.Equals(Environment.GetEnvironmentVariable("FFF_TEST_SELECT_FIRST_DISPLAY"),
                              "1", StringComparison.Ordinal) Then
-                Dim 框 = 收集选择框(列表).FirstOrDefault()
+                Dim 框 = 收集选择框(页.内容根面板).FirstOrDefault()
                 If 框 Is Nothing OrElse 框.Items.Count = 0 Then
                     Console.WriteLine("高级页：没有可选择的显示器")
                     失败 += 1
                 Else
                     框.SelectedIndex = 0
                     页.初始化页面()
-                    Dim 选择后开关 = 收集开关(列表)
+                    Dim 选择后开关 = 收集开关(页.内容根面板)
                     Console.WriteLine("高级页：选择显示器后开关数=" &
                                      选择后开关.Count.ToString() & "，启用=" &
                                      String.Join(",", 选择后开关.Select(Function(项) 项.Enabled.ToString())))
@@ -279,6 +279,235 @@ Friend Module 高级页冒烟
             End If
         End If
         Return 失败
+    End Function
+
+    Private Function 运行布局回归() As Integer
+        Dim 失败 As Integer = 0
+        Dim 长说明 = New String("长"c, 600)
+        Dim 项列表 As New List(Of 外部设置项) From {
+            New 外部设置项 With {
+                .标识 = "layout.choice",
+                .标题 = "输出显示器",
+                .说明 = "先选择要绑定的显示器；选择后下面的输出开关才会可用。",
+                .类型 = 1UI,
+                .选择索引 = 0,
+                .选项 = New String() {"显示器 A（杜比视界）", "显示器 B（无杜比视界）"},
+                .启用 = True
+            },
+            New 外部设置项 With {
+                .标识 = "layout.choice2",
+                .标题 = "第二输出显示器",
+                .说明 = "用于验证同一页所有下拉框使用同一个统一高度。",
+                .类型 = 1UI,
+                .选择索引 = 0,
+                .选项 = New String() {"显示器 C", "显示器 D"},
+                .启用 = True
+            },
+            New 外部设置项 With {
+                .标识 = "layout.toggle1",
+                .标题 = "杜比视界输出（所有内容）",
+                .说明 = 长说明,
+                .类型 = 0UI,
+                .值 = False,
+                .启用 = True
+            },
+            New 外部设置项 With {
+                .标识 = "layout.toggle2",
+                .标题 = "TV-led 输出（实验性）",
+                .说明 = "实验性入口：打开会关闭普通杜比视界输出；当前版本尚未接入 tunnel 输出。",
+                .类型 = 0UI,
+                .值 = False,
+                .启用 = True
+            },
+            New 外部设置项 With {
+                .标识 = "layout.status",
+                .标题 = "当前 HDMI 输出状态",
+                .说明 = 长说明 & "。状态尾部",
+                .类型 = 2UI,
+                .启用 = True
+            }
+        }
+
+        Using 页 As New Form设置_高级()
+            页.ClientSize = New Size(608, 432)
+            页.Font = New Font("Microsoft YaHei UI", 10.0F)
+            页.StartPosition = FormStartPosition.Manual
+            页.Location = New Point(-3000, -3000)
+            页.ShowInTaskbar = False
+            页.渲染测试项(项列表)
+            页.Show()
+            Application.DoEvents()
+            反复布局(页)
+            失败 += 检查布局(页, 项列表, 长说明, "10pt")
+            页.Hide()
+        End Using
+
+        ' 放大字体近似高 DPI：如果还有固定行高/固定说明高度，这里会直接暴露。
+        Using 页 As New Form设置_高级()
+            页.ClientSize = New Size(608, 432)
+            页.Font = New Font("Microsoft YaHei UI", 15.0F)
+            页.StartPosition = FormStartPosition.Manual
+            页.Location = New Point(-3000, -3000)
+            页.ShowInTaskbar = False
+            页.渲染测试项(项列表)
+            页.Show()
+            Application.DoEvents()
+            反复布局(页)
+            失败 += 检查布局(页, 项列表, 长说明, "15pt")
+            页.Hide()
+        End Using
+
+        Console.WriteLine("高级页布局：" & If(失败 = 0, "通过", 失败.ToString() & " 项失败"))
+        Return 失败
+    End Function
+
+    Private Sub 反复布局(页 As Form设置_高级)
+        For i = 1 To 6
+            页.PerformLayout()
+            For Each 行 In 页.取行面板()
+                行.PerformLayout()
+            Next
+            Application.DoEvents()
+        Next
+    End Sub
+
+    Private Function 检查布局(页 As Form设置_高级,
+                              项列表 As IReadOnlyList(Of 外部设置项),
+                              长说明 As String,
+                              场景 As String) As Integer
+        Dim 失败 As Integer = 0
+        Dim 行列表 = 页.取行面板()
+        If 行列表.Count <> 项列表.Count Then
+            Console.WriteLine($"高级页布局[{场景}]：期望 {项列表.Count} 行，实际 {行列表.Count}")
+            失败 += 1
+        End If
+
+        Dim 根 = 页.内容根面板
+        If 根.HorizontalScrollOffset <> 0 Then
+            Console.WriteLine($"高级页布局[{场景}]：出现水平滚动 {根.HorizontalScrollOffset}")
+            失败 += 1
+        End If
+
+        Dim 上次底 As Integer = -1
+        Dim 排序行 = 行列表.OrderBy(Function(行) 行.Top).ToArray()
+        For i = 0 To 行列表.Count - 1
+            If i >= 排序行.Length OrElse 行列表(i) IsNot 排序行(i) Then
+                Console.WriteLine($"高级页布局[{场景}]：行顺序与模块顺序不一致（第 {i} 行）")
+                失败 += 1
+                Exit For
+            End If
+        Next
+        For Each 行 In 排序行
+            If Not 行.AutoSize Then
+                Console.WriteLine($"高级页布局[{场景}]：行未启用 AutoSize")
+                失败 += 1
+            End If
+            If 行.Dock <> DockStyle.Top Then
+                Console.WriteLine($"高级页布局[{场景}]：行未 Dock.Top")
+                失败 += 1
+            End If
+            If 上次底 >= 0 AndAlso 行.Top < 上次底 - 1 Then
+                Console.WriteLine($"高级页布局[{场景}]：行与上一行重叠 top={行.Top} prevBottom={上次底}")
+                失败 += 1
+            End If
+            上次底 = 行.Bottom
+
+            Dim 行需要 = 行.GetPreferredSize(New Size(行.ClientSize.Width, 0))
+            If 行.Height + 2 < 行需要.Height Then
+                Console.WriteLine($"高级页布局[{场景}]：行高被裁 height={行.Height} preferred={行需要.Height}")
+                失败 += 1
+            End If
+
+            For Each 子 As Control In 行.Controls
+                If 子.Dock = DockStyle.None Then
+                    Console.WriteLine($"高级页布局[{场景}]：{子.GetType().Name} 未 Dock")
+                    失败 += 1
+                End If
+            Next
+
+            For Each 标签 In 收集标签(行)
+                If Not 标签.AutoSize Then
+                    Console.WriteLine($"高级页布局[{场景}]：HtmlColorLabel 未启用 AutoSize")
+                    失败 += 1
+                End If
+                Dim 标签需要 = 标签.GetPreferredSize(New Size(标签.Width, 0))
+                If 标签.Height + 2 < 标签需要.Height Then
+                    Console.WriteLine($"高级页布局[{场景}]：文字被裁 width={标签.Width} " &
+                                      $"height={标签.Height} preferred={标签需要.Height} " &
+                                      $"text={标签.Text}")
+                    失败 += 1
+                End If
+                If 标签.Width < 200 Then
+                    Console.WriteLine($"高级页布局[{场景}]：文字宽度异常 {标签.Width}")
+                    失败 += 1
+                End If
+            Next
+
+            Dim 可见子 = 行.Controls.Cast(Of Control)().
+                Where(Function(子) 子.Visible).
+                OrderBy(Function(子) 子.Top).
+                ToArray()
+            For i = 1 To 可见子.Length - 1
+                If 可见子(i - 1).Bottom > 可见子(i).Top + 1 Then
+                    Console.WriteLine($"高级页布局[{场景}]：行内控件重叠 " &
+                                      $"{可见子(i - 1).GetType().Name}.Bottom={可见子(i - 1).Bottom} " &
+                                      $"{可见子(i).GetType().Name}.Top={可见子(i).Top}")
+                    失败 += 1
+                End If
+            Next
+        Next
+
+        Dim 全部文本 = 收集文本(根)
+        For Each 项 In 项列表
+            If Not 全部文本.Contains(项.标题) Then
+                Console.WriteLine($"高级页布局[{场景}]：缺少标题 {项.标题}")
+                失败 += 1
+            End If
+            If Not String.IsNullOrWhiteSpace(项.说明) AndAlso Not 全部文本.Contains(项.说明) Then
+                Console.WriteLine($"高级页布局[{场景}]：缺少说明 {项.标题}")
+                失败 += 1
+            End If
+        Next
+        If Not 全部文本.Contains(长说明) Then
+            Console.WriteLine($"高级页布局[{场景}]：超长说明没有完整进入文本")
+            失败 += 1
+        End If
+
+        Dim 框列表 = 收集选择框(根)
+        If 框列表.Count <> 2 Then
+            Console.WriteLine($"高级页布局[{场景}]：下拉框数量 {框列表.Count}，期望 2")
+            失败 += 1
+        Else
+            Dim 统一高度 = 框列表(0).Height
+            For Each 框 In 框列表
+                If 框.Height <> 统一高度 Then
+                    Console.WriteLine($"高级页布局[{场景}]：下拉框高度不一致 " &
+                                      $"{框.Height} != {统一高度}")
+                    失败 += 1
+                End If
+                If 框.Height < 框.Font.Height Then
+                    Console.WriteLine($"高级页布局[{场景}]：下拉框低于字体高度")
+                    失败 += 1
+                End If
+                If 框.Width < 200 Then
+                    Console.WriteLine($"高级页布局[{场景}]：下拉框宽度异常 {框.Width}")
+                    失败 += 1
+                End If
+            Next
+        End If
+
+        Return 失败
+    End Function
+
+    Private Function 收集标签(根 As Control) As List(Of LakeUI.HtmlColorLabel)
+        Dim 结果 As New List(Of LakeUI.HtmlColorLabel)()
+        For Each 子 As Control In 根.Controls
+            If TypeOf 子 Is LakeUI.HtmlColorLabel Then
+                结果.Add(DirectCast(子, LakeUI.HtmlColorLabel))
+            End If
+            结果.AddRange(收集标签(子))
+        Next
+        Return 结果
     End Function
 
     Private Function 收集开关(根 As Control) As List(Of LakeUI.ModernCheckBox)

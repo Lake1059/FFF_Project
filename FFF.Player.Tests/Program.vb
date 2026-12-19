@@ -2,6 +2,9 @@ Friend Module Program
     <STAThread>
     Public Function Main(参数 As String()) As Integer
         For Each 项 In 参数
+            If String.Equals(项, "--hrtf", StringComparison.OrdinalIgnoreCase) Then
+                Return HrtfLibraryTests.运行() Or HrtfTrialsTests.Run() Or HrtfIntegrationTests.Run()
+            End If
             If String.Equals(项, "--bluray-drop-regression", StringComparison.OrdinalIgnoreCase) Then
                 Return 蓝光拖放回归.运行()
             End If
@@ -33,6 +36,9 @@ Friend Module Program
             If String.Equals(项, "--bluetooth-latency-regression", StringComparison.OrdinalIgnoreCase) Then
                 Return 蓝牙延迟策略测试.运行()
             End If
+            If String.Equals(项, "--ai-pack-lifecycle-regression", StringComparison.OrdinalIgnoreCase) Then
+                Return 包生命周期回归.运行()
+            End If
             If String.Equals(项, "--playback-progress-regression", StringComparison.OrdinalIgnoreCase) Then
                 Return 播放进度回归.运行()
             End If
@@ -54,8 +60,14 @@ Friend Module Program
             If String.Equals(项, "--decoder-fallback-toggle-regression", StringComparison.OrdinalIgnoreCase) Then
                 Return 解码器回退切换回归.运行()
             End If
+            If String.Equals(项, "--soundscape-mute-regression", StringComparison.OrdinalIgnoreCase) Then
+                Return 声航静音测试.运行()
+            End If
+            If String.Equals(项, "--soundscape-ui-smoke", StringComparison.OrdinalIgnoreCase) Then
+                Return 声航界面冒烟.运行()
+            End If
         Next
-        Console.WriteLine("可用套件：--bluray-drop-regression  --security-regression  --360-identification-regression  --pr57-fixes-regression  --settings-designer-regression  --settings-page-smoke  --content-size-regression  --module-abi-regression  --raw-file-association-regression  --bluetooth-latency-regression  --playback-progress-regression  --smtc-mapping-regression  --smtc-runtime-smoke  --first-frame-event-regression  --ai-pack-resource-regression  --decode-adapter-readback-regression  --decoder-fallback-toggle-regression")
+        Console.WriteLine("可用套件：--bluray-drop-regression  --security-regression  --360-identification-regression  --pr57-fixes-regression  --settings-designer-regression  --settings-page-smoke  --content-size-regression  --module-abi-regression  --raw-file-association-regression  --bluetooth-latency-regression  --ai-pack-lifecycle-regression  --playback-progress-regression  --smtc-mapping-regression  --smtc-runtime-smoke  --first-frame-event-regression  --ai-pack-resource-regression  --decode-adapter-readback-regression  --decoder-fallback-toggle-regression  --soundscape-mute-regression  --soundscape-ui-smoke")
         Return 2
     End Function
 End Module

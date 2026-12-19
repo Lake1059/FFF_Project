@@ -1,6 +1,13 @@
 #pragma once
 
 #include "3FR/Api/FFF.Native.Api.h"
+#include "3FP/Api/FFF.Player.Spatial.h"
+#include "3FP/Api/FFF.Player.SpatialRender.h"
+#include "3FP/Api/FFF.Player.Monitor.h"
+#include "3FP/Api/FFF.Player.MonitorAnalysis.h"
+#include "3FP/Api/FFF.Player.MonitorHistory.h"
+#include "3FP/Api/FFF.Player.MonitorProcessing.h"
+#include "3FP/Api/FFF.Player.MonitorAcoustics.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -211,6 +218,18 @@ struct FFF3FPConfiguration {
     // no bound, which is the behaviour it has today.
 };
 
+// Why a licensed audio track has no active module route. The enum is the
+// contract between the kernel and the host's status text; the kernel never
+// guesses a format or a module identity, it only reports which gate stopped it.
+enum FFF3FPAudioModuleReason : std::uint32_t {
+    FFF3FP_AUDIO_MODULE_NONE = 0,
+    FFF3FP_AUDIO_MODULE_NOT_INSTALLED = 1,
+    FFF3FP_AUDIO_MODULE_NOT_AUTHORIZED = 2,
+    FFF3FP_AUDIO_MODULE_OPEN_FAILED = 3,
+    FFF3FP_AUDIO_MODULE_DECODE_FAILED = 4,
+    FFF3FP_AUDIO_MODULE_PASSTHROUGH_FAILED = 5,
+};
+
 struct FFF3FPSnapshot {
     std::uint32_t size;
     std::uint32_t version;
@@ -252,6 +271,8 @@ struct FFF3FPSnapshot {
     // by the renderer (including headless/clip-mode sessions); `swapChainPresents`
     // is the count of actual successful DXGI presents.
     std::uint64_t coalescedVideoFrames;
+    // Legacy ABI slot, always zero. PCM pressure delays production without
+    // rejecting frames or replacing queued content with silence.
     std::uint64_t audioRejectedFrames;
     std::uint64_t swapChainPresents;
     std::uint64_t presentWait100ns;
@@ -351,14 +372,12 @@ struct FFF3FPSnapshot {
     // path reported by iamfBinaural). Appended at the end for the offset
     // reason above.
     std::uint32_t audioBinaural;
-    // Audio position offset in 100ns units applied to the internal (muxed) audio
-    // track's timestamps before they are queued: positive = audio plays later than
-    // video (lip-sync correction). It is the internal-track counterpart of
-    // externalAudioOffset100ns, which covers the externally loaded track; the two are
-    // mutually exclusive because exactly one owner supplies any given audio frame, so
-    // they never add up on the same frame. Set via FFF3FP_SetAudioDelay; survives
-    // Close/Open (only Destroy+Create resets it). Appended at the end for the offset
-    // reason above.
+    // Audio output position offset in 100ns units: positive = audio plays later than
+    // video (lip-sync correction). It applies to whichever audio owner is active;
+    // externalAudioOffset100ns remains the separate source-to-main-media mapping for
+    // an externally loaded track, and is kept off the AI tap. Set via
+    // FFF3FP_SetAudioDelay; survives Close/Open (only Destroy+Create resets it).
+    // Appended at the end for the offset reason above.
     std::int64_t audioDelay100ns;
     // Upload-path cost split. videoUpload100ns covers the whole upload step,
     // which turned out to be three different costs sharing one number:
@@ -499,6 +518,17 @@ struct FFF3FPSnapshot {
     // Appended at the end for the offset reason above.
     std::uint32_t decodeSkipRung;
     std::uint32_t decodeSkipReason;
+    // Authorization-module gate for the selected audio track. The licensed module
+    // is the preferred route, not the only route: when no authorized module owns
+    // the track the kernel opens its own FFmpeg decoder (the basic path) and
+    // reports that transition through the audio route event.
+    //   audioNeedsModule - 1 only when the selected track is licensed AND both the
+    //     module route and the FFmpeg basic path failed. Open-coded tracks always
+    //     report 0.
+    //   audioModuleReason - FFF3FPAudioModuleReason explaining why the module route
+    //     was not used. 0 when audioNeedsModule is 0.
+    std::uint32_t audioNeedsModule;
+    std::uint32_t audioModuleReason;
 };
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
@@ -506,7 +536,7 @@ struct FFF3FPSnapshot {
 // shifting a host's view of the struct at runtime.
 // Values below were measured by compiling a probe against this header (cl /std:c++20,
 // offsetof/sizeof printed) -- not derived from a field table.
-static_assert(sizeof(FFF3FPSnapshot) == 616,
+static_assert(sizeof(FFF3FPSnapshot) == 624,
     "FFF3FPSnapshot size changed: hosts and probes read it by fixed offset");
 static_assert(offsetof(FFF3FPSnapshot, externalAudioOffset100ns) == 88, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, iamfActive) == 364, "offset pin");
@@ -544,6 +574,12 @@ static_assert(offsetof(FFF3FPSnapshot, audioPassthroughCodec) == 600, "offset pi
 // left after audioPassthroughCodec, so 608 -> 616 rather than 608 -> 620.
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipRung) == 604, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipReason) == 608, "offset pin");
+// Licensed-audio gate tail (2026-12-14): audioNeedsModule reuses the 4-byte
+// alignment padding after decodeSkipReason, and audioModuleReason follows it, so
+// the struct grows 616 -> 624 rather than 616 -> 628. SnapshotVersion moves to
+// 25; v24 hosts keep their 616-byte bounded read and simply cannot see this state.
+static_assert(offsetof(FFF3FPSnapshot, audioNeedsModule) == 612, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, audioModuleReason) == 616, "offset pin");
 
 
 struct FFF3FPAudioPeakLevels {
@@ -1090,11 +1126,150 @@ FFF3FP_API FFFResult FFF3FP_LoadExternalAudio(FFF3FPHandle player,
 FFF3FP_API FFFResult FFF3FP_ClearExternalAudio(FFF3FPHandle player) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetExternalAudioOffset(FFF3FPHandle player,
     std::int64_t offset100ns) noexcept;
-// Audio delay for the embedded audio track: positive = audio plays later than the
-// video (lip-sync correction). Bounded to ±10 minutes. Session-level preference
+// Audio output delay for the active audio track: positive = audio plays later than the
+// video (lip-sync correction), including an external track. Bounded to ±10 minutes.
+// Session-level preference
 // (persists across media); see PlayerSession::SetAudioDelay for the mechanics.
 FFF3FP_API FFFResult FFF3FP_SetAudioDelay(FFF3FPHandle player,
     std::int64_t delay100ns) noexcept;
+// Sets the PE used for the next authorization-gated spatial track. Empty clears
+// the override; the kernel then uses FFF3FP_LICENSED_SPATIAL_MODULE or the
+// module beside the player executable. The kernel still never decodes Dolby/DTS.
+FFF3FP_API FFFResult FFF3FP_SetLicensedSpatialModulePath(FFF3FPHandle player,
+    const char* pathUtf8) noexcept;
+// IAMF element authoring surface. Count/Info answer from the kernel's published
+// element table; SetGain queues the change to the decoder worker. These are
+// additive exports, so PlayerApiVersion is unchanged.
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementInfo(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialElementInfo* info) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialElementGain(FFF3FPHandle player,
+    std::uint32_t elementId, float gainDb) noexcept;
+// IAMF presentation facts: declared loudness metadata plus the trim that the
+// selected normalisation target produces. `info->size` must be zero or at
+// least sizeof(FFF3FPSpatialIamfInfo). Additive export.
+FFF3FP_API FFFResult FFF3FP_GetSpatialIamfInfo(FFF3FPHandle player,
+    FFF3FPSpatialIamfInfo* info) noexcept;
+// Selects metadata-based loudness normalisation. targetLkfs = 0 disables it;
+// negative values are the target integrated loudness (-23 EBU R128, -24
+// ATSC A/85, -16 streaming). Only a stream that declares LoudnessInfo can be
+// normalised; otherwise the request is remembered but no gain is applied.
+FFF3FP_API FFFResult FFF3FP_SetSpatialIamfNormalization(FFF3FPHandle player,
+    float targetLkfs) noexcept;
+// Read-only scene feed for a host's spatial UI. Fills `scene` from the IAMF
+// element table or from a licensed module's get_scene_info snapshot; it never
+// asks the kernel to place or render licensed content. `scene->size` must be
+// zero or at least sizeof(FFF3FPSpatialScene). Additive; PlayerApiVersion is
+// unchanged.
+FFF3FP_API FFFResult FFF3FP_GetSpatialScene(FFF3FPHandle player,
+    FFF3FPSpatialScene* scene) noexcept;
+// Kernel-native render tuning (bass management / limiter / parametric HRTF).
+// Additive like the scene feed: PlayerApiVersion is unchanged and an older host
+// that never resolves these entry points keeps its previous behaviour.
+// `config->size` must be zero or at least sizeof(FFF3FPSpatialRenderConfig);
+// `version` must match FFF3FP_SPATIAL_RENDER_API_VERSION. Values outside the
+// documented ranges are clamped; non-finite values are rejected. Both reads
+// reflect the tuning the session will apply on the next audio endpoint, even
+// before playback starts.
+FFF3FP_API FFFResult FFF3FP_GetSpatialRenderConfig(FFF3FPHandle player,
+    FFF3FPSpatialRenderConfig* config) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialRenderConfig(FFF3FPHandle player,
+    const FFF3FPSpatialRenderConfig* config) noexcept;
+// Per-speaker monitor calibration. The table is indexed by the render layout,
+// not by the source; entries not set stay at unity/zero delay. Set is an
+// id-keyed upsert and is queued to the audio worker.
+FFF3FP_API FFFResult FFF3FP_GetSpatialSpeakerCalibrationCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialSpeakerCalibration(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialSpeakerCalibration(FFF3FPHandle player,
+    const FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+FFF3FP_API FFFResult FFF3FP_ResetSpatialSpeakerCalibration(FFF3FPHandle player) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorSnapshot(FFF3FPHandle player, FFF3FPMonitorSnapshot* out) noexcept;
+// Per-reader interval maxima. Start both tokens at zero and retain them across
+// polls on this handle. flags: 1 = gap, 2 = latest block baseline, 4 = no new PCM.
+// A no-new interval has no valid peak; it is not a block of digital silence.
+FFF3FP_API FFFResult FFF3FP_GetMonitorSnapshotSince(FFF3FPHandle player,
+    std::uint64_t* cursor, std::uint32_t* segment, FFF3FPMonitorSnapshot* out,
+    std::uint32_t* flags) noexcept;
+FFF3FP_API FFFResult FFF3FP_ApplyMonitorCommand(FFF3FPHandle player, const FFF3FPMonitorCommand* command) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorAnalysis(FFF3FPHandle player, FFF3FPMonitorAnalysis* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetMonitorAnalysis(FFF3FPHandle player, std::uint32_t enabled) noexcept;
+// Additive monitor extensions; each block uses its independent ABI version.
+// The session validates size/version before reading or publishing caller data.
+FFF3FP_API FFFResult FFF3FP_GetMonitorBypassState(FFF3FPHandle player,
+    FFF3FPMonitorBypassState* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorProgrammeSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorProgrammeSnapshot* out) noexcept;
+// capacity=0 permits entries=nullptr and returns page metadata only; see MonitorHistory.
+FFF3FP_API FFFResult FFF3FP_ReadMonitorHistory(FFF3FPHandle player,
+    FFF3FPMonitorHistoryPage* page, FFF3FPMonitorHistoryEntry* entries) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorProcessingConfig(FFF3FPHandle player,
+    FFF3FPMonitorProcessingConfig* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetMonitorProcessingConfig(FFF3FPHandle player,
+    const FFF3FPMonitorProcessingConfig* config) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorProcessingSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorProcessingSnapshot* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_ApplyMonitorProcessingCommand(FFF3FPHandle player,
+    const FFF3FPMonitorProcessingCommand* command) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorAcousticsConfig(FFF3FPHandle player,
+    FFF3FPMonitorAcousticsConfig* out) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetMonitorAcousticsConfig(FFF3FPHandle player,
+    const FFF3FPMonitorAcousticsConfig* config) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetMonitorAcousticsSnapshot(FFF3FPHandle player,
+    FFF3FPMonitorAcousticsSnapshot* out) noexcept;
+// Physical output only. Requires explicit speaker confirmation and active PCM.
+// Stops unconditionally when enabled=false. Never persisted or queued.
+FFF3FP_API FFFResult FFF3FP_SetSpatialTestSignal(FFF3FPHandle player,
+    std::uint32_t speaker, std::uint32_t mode, float levelDb, bool enabled) noexcept;
+// Reports what the unified engine can do on the current endpoint. The reserved
+// room/loudness/head-tracking bits stay zero until their nodes exist.
+FFF3FP_API FFFResult FFF3FP_GetSpatialRenderCapabilities(FFF3FPHandle player,
+    FFF3FPSpatialRenderCapabilities* capabilities) noexcept;
+// Static layout geometry for a channel count. This is the same table the
+// engine pans against, exposed so a host does not maintain a second speaker
+// table. `channels` must resolve through LayoutForChannels (1, 2, 3, 4, 5, 6,
+// 7, 8, 9, 10, 12 or 16 in this build); `layout->size` may be zero or at least
+// sizeof(FFF3FPSpatialSpeakerLayout).
+FFF3FP_API FFFResult FFF3FP_GetSpatialSpeakerLayout(std::uint32_t channels,
+    FFF3FPSpatialSpeakerLayout* layout) noexcept;
+// Last rendered frame's meter snapshot. Updated by the session worker after each
+// spatial Process(), so it is safe to poll from the UI thread. `meter->size` must
+// be zero or at least sizeof(FFF3FPSpatialRenderMeter). Reset zeroes the snapshot
+// and the cumulative clip counter.
+FFF3FP_API FFFResult FFF3FP_GetSpatialRenderMeter(FFF3FPHandle player,
+    FFF3FPSpatialRenderMeter* meter) noexcept;
+FFF3FP_API FFFResult FFF3FP_ResetSpatialRenderMeter(FFF3FPHandle player) noexcept;
+// Per-element monitor surface. Count/Info are safe to poll from the UI thread;
+// Mute/Solo are queued to the decoder worker. Solo is additive: while any
+// element is soloed, only soloed elements reach the bus; mute always wins.
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementMeterCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementMeter(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialElementMeter* meter) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialElementMute(FFF3FPHandle player,
+    std::uint32_t elementId, std::uint32_t mute) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialElementSolo(FFF3FPHandle player,
+    std::uint32_t elementId, std::uint32_t solo) noexcept;
+FFF3FP_API FFFResult FFF3FP_ClearSpatialElementSolo(FFF3FPHandle player) noexcept;
+// BS.1770 programme loudness + true peak from the final monitor output.
+FFF3FP_API FFFResult FFF3FP_GetSpatialLoudnessMeter(FFF3FPHandle player,
+    FFF3FPSpatialLoudnessMeter* meter) noexcept;
+FFF3FP_API FFFResult FFF3FP_ResetSpatialLoudnessMeter(FFF3FPHandle player) noexcept;
+// Per-element BS.1770 read-back. `id` is the element id from the scene/meter
+// table; values are measured on that element's own rendered bus.
+FFF3FP_API FFFResult FFF3FP_GetSpatialElementLoudness(FFF3FPHandle player,
+    std::uint32_t elementId, FFF3FPSpatialElementLoudness* loudness) noexcept;
+// IAMF mix-presentation enumeration and selection. Before libiamf has consumed
+// the descriptors the count is zero; a selection request is remembered and
+// applied when the stream configures.
+FFF3FP_API FFFResult FFF3FP_GetSpatialIamfPresentationCount(FFF3FPHandle player,
+    std::uint32_t* count) noexcept;
+FFF3FP_API FFFResult FFF3FP_GetSpatialIamfPresentation(FFF3FPHandle player,
+    std::uint32_t index, FFF3FPSpatialIamfPresentation* presentation) noexcept;
+FFF3FP_API FFFResult FFF3FP_SetSpatialIamfPresentation(FFF3FPHandle player,
+    std::uint32_t presentationId) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetColorMode(FFF3FPHandle player, FFF3FPColorMode mode,
     float sdrPeakNits, float hdrPeakNits, float sdrPaperWhiteNits,
     std::uint32_t forceHdrOutput) noexcept;
@@ -2039,7 +2214,7 @@ FFF3FP_API FFFResult FFF3FP_SetViewRotation(FFF3FPHandle player,
 FFF3FP_API FFFResult FFF3FP_GetViewRotation(FFF3FPHandle player,
     std::uint32_t* quarterTurnsClockwise) noexcept;
 
-// --- Audio delay for the embedded audio track -------------------------------
+// --- Audio output delay for the active audio track ---------------------------
 //
 // The entry point is appended after the v16 surface, like the VSR and view-rotation
 // exports above: resolve it dynamically (GetProcAddress) and treat it as absent as a
@@ -2049,7 +2224,8 @@ FFF3FP_API FFFResult FFF3FP_GetViewRotation(FFF3FPHandle player,
 // sizeof(FFF3FPSnapshot). The snapshot version is independent of PlayerApiVersion
 // and changes when the snapshot grows. Older layout support is explicit.
 //
-// Positive = audio plays later than the video (lip-sync correction). Bounded to
+// Positive = audio plays later than the video (lip-sync correction), including when
+// an external track owns the audio. Bounded to
 // +/- 10 minutes; outside that bound, or called outside Ready/Playing/Paused/Ended, the
 // call is rejected and nothing changes. Session-level preference: DoClose does
 // not clear it, so it survives Close/Open. On success the kernel re-seeks the

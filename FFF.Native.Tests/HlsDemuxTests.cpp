@@ -7,6 +7,7 @@ extern "C" {
 
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace {
@@ -51,7 +52,9 @@ std::string FfmpegError(const int error) {
 } // namespace
 
 int main() {
-    const std::string url = "http://127.0.0.1:18866/hls-test/playlist.m3u8";
+    const char* origin = std::getenv("FFF_TEST_BASE_URL");
+    const std::string url = std::string(origin && *origin ? origin : "http://127.0.0.1:18866")
+        + "/hls-test/playlist.m3u8";
     std::string error;
     auto reader = HttpMediaReader::Open(url, 0, nullptr, error);
     if (reader == nullptr) {

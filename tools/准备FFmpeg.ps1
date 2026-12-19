@@ -3,30 +3,47 @@ param(
     [string]$RuntimeSource = "",
 
     [Parameter(Mandatory = $false)]
-    [string]$SourceDirectory = "$env:LOCALAPPDATA\Temp\fff-ffmpeg-source",
+    [string]$SourceDirectory = "",
 
     [Parameter(Mandatory = $false)]
-    [string]$DownloadUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip",
+    [string]$DownloadUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-15-12-47/ffmpeg-n9.1-36-g6a99270c64-win64-lgpl-shared-9.1.zip",
 
     [Parameter(Mandatory = $false)]
-    [string]$DownloadDirectory = "$env:LOCALAPPDATA\fff-ffmpeg-download",
+    [string]$DownloadDirectory = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$DependencyRoot = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$ArchiveSha256 = "4a4ab99b0c347f704b1fbe8da31b162f58c336dfd19e4b1a496f63496cad70a0",
 
     [switch]$ForceDownload
 )
 
 $ErrorActionPreference = "Stop"
 
-# 修补开发文件时优先复用本地的整套 DLL，避免更换构建变体。
-# 首次准备或 -ForceDownload 使用 LGPL shared URL；替换 DLL 可能移除 GPL 编码器。
-# 更换 FFmpeg 变体前先比较实际能力和分发许可，勿当作常规依赖更新。
+# 使用固定的 FFmpeg 9.1 release-branch 构建，与头文件提交和校验和配套。
+# 保持 LGPL shared 变体；更换编码变体前应重新核对能力与分发许可。
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "Resolve-Toolchain.ps1")
 . (Join-Path $PSScriptRoot "Resolve-NativeDependencies.ps1")
-$ThirdPartyDirectory = Join-Path $ProjectRoot "third_party\ffmpeg"
+$DependencyRoot = Get-NativeDependencyRoot -ProjectRoot $ProjectRoot -DependencyRoot $DependencyRoot
+$ThirdPartyDirectory = Join-Path $DependencyRoot "ffmpeg"
+$SourceDirectory = if ([string]::IsNullOrWhiteSpace($SourceDirectory)) {
+    Join-Path $ProjectRoot ".tmp-tests\dependency-work\ffmpeg-source"
+} elseif ([IO.Path]::IsPathRooted($SourceDirectory)) {
+    [IO.Path]::GetFullPath($SourceDirectory)
+} else { [IO.Path]::GetFullPath((Join-Path $ProjectRoot $SourceDirectory)) }
+$DownloadDirectory = if ([string]::IsNullOrWhiteSpace($DownloadDirectory)) {
+    Join-Path $ProjectRoot ".tmp-tests\dependency-work\ffmpeg-download"
+} elseif ([IO.Path]::IsPathRooted($DownloadDirectory)) {
+    [IO.Path]::GetFullPath($DownloadDirectory)
+} else { [IO.Path]::GetFullPath((Join-Path $ProjectRoot $DownloadDirectory)) }
 $IncludeDirectory = Join-Path $ThirdPartyDirectory "include"
 $LibraryDirectory = Join-Path $ThirdPartyDirectory "lib\x64"
 $RuntimeDirectory = Join-Path $ThirdPartyDirectory "bin\x64"
-$PinnedCommit = "7f6b35d6c804ed8d1bc517c33044f075d72852ba"
+$AvconfigHeader = Join-Path $IncludeDirectory "libavutil\avconfig.h"
+$PinnedCommit = "6a99270c64693cc15df80e2fc8ce6b1628a954b5"
 $Components = @(Get-FFmpegComponentNames -ProjectRoot $ProjectRoot)
 $RuntimeFiles = @($Components | ForEach-Object { "$_.dll" })
 
@@ -45,7 +62,8 @@ function Invoke-Git {
 $Git = Get-GitTool
 
 if ([string]::IsNullOrWhiteSpace($RuntimeSource) -and -not $ForceDownload -and
-    -not (Get-MissingDependencyFiles -Root $RuntimeDirectory -RelativePaths $RuntimeFiles)) {
+    -not (Get-MissingDependencyFiles -Root $RuntimeDirectory -RelativePaths $RuntimeFiles) -and
+    (Test-Path -LiteralPath $AvconfigHeader -PathType Leaf)) {
     $RuntimeSource = $RuntimeDirectory
 }
 if ([string]::IsNullOrWhiteSpace($RuntimeSource)) {
@@ -57,6 +75,10 @@ if ([string]::IsNullOrWhiteSpace($RuntimeSource)) {
 
     if ($ForceDownload -or -not (Test-Path -LiteralPath $archivePath)) {
         Invoke-WebRequest -Uri $DownloadUrl -OutFile $archivePath
+    }
+    $actualArchiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualArchiveSha256 -ne $ArchiveSha256.ToLowerInvariant()) {
+        throw "Unexpected SHA-256 for ${archiveName}: $actualArchiveSha256"
     }
     if ($ForceDownload -and (Test-Path -LiteralPath $extractDirectory)) {
         $downloadRoot = (Resolve-Path -LiteralPath $DownloadDirectory).ProviderPath
@@ -78,6 +100,18 @@ if (-not (Test-Path -LiteralPath $RuntimeSource -PathType Container)) {
     throw "FFmpeg runtime directory was not found: $RuntimeSource"
 }
 
+$sourceAvconfigHeaders = @(Get-ChildItem -LiteralPath $RuntimeSource -Filter "avconfig.h" -File -Recurse |
+    Where-Object { $_.FullName -match '[\\/]include[\\/]libavutil[\\/]avconfig\.h$' })
+if ($sourceAvconfigHeaders.Count -eq 1) {
+    $SourceAvconfigHeader = $sourceAvconfigHeaders[0].FullName
+} elseif (Test-Path -LiteralPath $AvconfigHeader -PathType Leaf) {
+    # An already-staged runtime directory is a valid source only after this
+    # generated public header has been prepared from the matching release ZIP.
+    $SourceAvconfigHeader = $AvconfigHeader
+} else {
+    throw "The pinned FFmpeg release must provide include\libavutil\avconfig.h."
+}
+
 $SourceDlls = foreach ($name in $RuntimeFiles) {
     $files = @(Get-ChildItem -LiteralPath $RuntimeSource -Filter $name -File -Recurse)
     if ($files.Count -ne 1) { throw "Expected one $name under $RuntimeSource, found $($files.Count)." }
@@ -85,6 +119,7 @@ $SourceDlls = foreach ($name in $RuntimeFiles) {
 }
 
 if (-not (Test-Path -LiteralPath $SourceDirectory)) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $SourceDirectory) | Out-Null
     Invoke-Git -Executable $Git -Arguments @("clone", "https://github.com/FFmpeg/FFmpeg.git", $SourceDirectory)
 }
 $currentCommit = (& $Git -C $SourceDirectory rev-parse HEAD).Trim()
@@ -103,6 +138,9 @@ foreach ($component in $Components) {
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $SourceDirectory $headers) -Filter "*.h" -File |
         Copy-Item -Destination $Destination -Force
+}
+if ([IO.Path]::GetFullPath($SourceAvconfigHeader) -ne [IO.Path]::GetFullPath($AvconfigHeader)) {
+    Copy-Item -LiteralPath $SourceAvconfigHeader -Destination $AvconfigHeader -Force
 }
 Copy-Item -LiteralPath (Join-Path $SourceDirectory "COPYING.LGPLv2.1") -Destination $ThirdPartyDirectory -Force
 Copy-Item -LiteralPath (Join-Path $SourceDirectory "COPYING.LGPLv3") -Destination $ThirdPartyDirectory -Force
@@ -133,5 +171,5 @@ foreach ($sourceDll in $SourceDlls) {
     }
 }
 
-Write-Host "FFmpeg headers, import libraries, and runtime DLLs are ready."
+Write-Host "FFmpeg 9.1 headers, import libraries, and runtime DLLs are ready."
 Write-Host "FFmpeg runtime: $RuntimeDirectory"

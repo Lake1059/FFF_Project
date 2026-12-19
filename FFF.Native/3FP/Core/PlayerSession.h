@@ -4,6 +4,7 @@
 #include "3FP/Api/FFF.Player.AudioRenderPlug.h"
 #include "3FP/Api/FFF.Player.AudioPassthrough.h"
 #include "3FP/Audio/WasapiRenderer.h"
+#include "3FP/Audio/AsrAudioTap.h"
 #include "3FP/Audio/AudioPassthrough.h"
 #include "3FP/Core/AvifItemProbe.h"
 #include "3FP/Core/AvifTileGridComposer.h"
@@ -23,6 +24,13 @@
 // IAMF needs the AOM reference decoder: FFmpeg splits an IAMF element into
 // dependent substreams and never mixes them (see IamfAudioDecoder.h).
 #include "3FP/Audio/IamfAudioDecoder.h"
+#include "3FP/Audio/LicensedSpatialHost.h"
+#include "3FP/Audio/SpatialInputHost.h"
+#include "3FP/Audio/SpatialAudioBridge.h"
+#include "3FP/Audio/MonitorProgrammeHistory.h"
+#include "3FP/Audio/MonitorProgrammeAcceptance.h"
+#include "3FP/Audio/MonitorProcessor.h"
+#include "3FP/Audio/MonitorAcousticsControl.h"
 #include "3FP/Render/VideoRenderer.h"
 #include "Shared/Ffmpeg/SharedFileInput.h"
 #include "3FP/Disc/DiscInput.h"
@@ -118,12 +126,84 @@ public:
         std::int64_t offset100ns) noexcept;
     FFFResult ClearExternalAudio() noexcept;
     FFFResult SetExternalAudioOffset(std::int64_t offset100ns) noexcept;
-    // Audio delay for the *embedded* audio track (the external-track counterpart is
-    // SetExternalAudioOffset). Positive = audio plays later than the video. Applied to
-    // the presentation position computed in QueueAudioFrame, so a positive value opens
-    // a gap the renderer's own silence-insertion path bridges. Session-level preference:
-    // DoClose does not clear it, so it is expected to survive Close/Open.
+    // Audio output delay. Positive = audio plays later than the video. Applied to the
+    // active track's presentation position in QueueAudioFrame; externalAudioOffset
+    // remains the separate source-to-main-media mapping for an external track. A
+    // positive value opens a gap the renderer's own silence-insertion path bridges.
+    // Session-level preference: DoClose does not clear it, so it survives Close/Open.
     FFFResult SetAudioDelay(std::int64_t delay100ns) noexcept;
+    /// Sets the licensed spatial module PE used for the next authorization-gated
+    /// track. Empty clears it and falls back to the environment/default path.
+    FFFResult SetLicensedSpatialModulePath(const char* pathUtf8) noexcept;
+    FFFResult GetSpatialElementCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialElementInfo(std::uint32_t index,
+        FFF3FPSpatialElementInfo* info) noexcept;
+    FFFResult SetSpatialElementGain(std::uint32_t elementId, float gainDb) noexcept;
+    /// Per-element monitor state and last-frame level. Index-based like the
+    /// element info table so a host can poll without marshalling arrays.
+    FFFResult GetSpatialElementMeterCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialElementMeter(std::uint32_t index,
+        FFF3FPSpatialElementMeter* meter) noexcept;
+    FFFResult SetSpatialElementMute(std::uint32_t elementId, bool mute) noexcept;
+    FFFResult SetSpatialElementSolo(std::uint32_t elementId, bool solo) noexcept;
+    FFFResult ClearSpatialElementSolo() noexcept;
+    /// BS.1770 programme loudness + true peak from the final monitor output.
+    FFFResult GetSpatialLoudnessMeter(FFF3FPSpatialLoudnessMeter* meter) noexcept;
+    FFFResult ResetSpatialLoudnessMeter() noexcept;
+    FFFResult GetSpatialElementLoudness(std::uint32_t elementId,
+        FFF3FPSpatialElementLoudness* loudness) noexcept;
+    FFFResult GetSpatialIamfPresentationCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialIamfPresentation(std::uint32_t index,
+        FFF3FPSpatialIamfPresentation* presentation) noexcept;
+    FFFResult SetSpatialIamfPresentation(std::uint32_t presentationId) noexcept;
+    FFFResult GetSpatialSpeakerCalibrationCount(std::uint32_t* count) noexcept;
+    FFFResult GetSpatialSpeakerCalibration(std::uint32_t index,
+        FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+    FFFResult SetSpatialSpeakerCalibration(
+        const FFF3FPSpatialSpeakerCalibration* calibration) noexcept;
+    FFFResult ResetSpatialSpeakerCalibration() noexcept;
+    FFFResult SetSpatialTestSignal(std::uint32_t speaker, std::uint32_t mode,
+        float levelDb, bool enabled) noexcept;
+    /// Read-only scene feed for the host's spatial UI. It never places or
+    /// renders anything: IAMF answers from the kernel element cache, a licensed
+    /// track answers from the module's own get_scene_info snapshot.
+    FFFResult GetSpatialScene(FFF3FPSpatialScene* scene) noexcept;
+    /// IAMF presentation facts (declared loudness + normalisation trim).
+    FFFResult GetSpatialIamfInfo(FFF3FPSpatialIamfInfo* info) noexcept;
+    /// Metadata-based loudness normalisation target; 0 disables it. A
+    /// session-level preference, remembered across tracks and Close/Open.
+    FFFResult SetSpatialIamfNormalization(float targetLkfs) noexcept;
+    /// Kernel-native render tuning (bass management / limiter / parametric
+    /// HRTF). Session-level preference: it survives Close/Open and is applied
+    /// to the next audio endpoint before the first spatial frame.
+    FFFResult GetMonitorSnapshot(FFF3FPMonitorSnapshot* out) noexcept;
+    int HrtfPreviewControl(std::uint32_t generation, std::uint32_t rate,
+        const float* stereo, std::uint32_t frames, std::uint32_t command) noexcept;
+    FFFResult GetMonitorSnapshotSince(std::uint64_t* cursor, std::uint32_t* segment,
+        FFF3FPMonitorSnapshot* out, std::uint32_t* flags) noexcept;
+    FFFResult GetMonitorProgrammeSnapshot(FFF3FPMonitorProgrammeSnapshot* out) noexcept;
+    FFFResult ReadMonitorHistory(FFF3FPMonitorHistoryPage* page,
+        FFF3FPMonitorHistoryEntry* entries) noexcept;
+    FFFResult GetMonitorBypassState(FFF3FPMonitorBypassState* out) noexcept;
+    FFFResult GetMonitorProcessingConfig(FFF3FPMonitorProcessingConfig* out) noexcept;
+    FFFResult SetMonitorProcessingConfig(const FFF3FPMonitorProcessingConfig* config) noexcept;
+    FFFResult GetMonitorProcessingSnapshot(FFF3FPMonitorProcessingSnapshot* out) noexcept;
+    FFFResult ApplyMonitorProcessingCommand(const FFF3FPMonitorProcessingCommand* command) noexcept;
+    FFFResult GetMonitorAcousticsConfig(FFF3FPMonitorAcousticsConfig* out) noexcept;
+    FFFResult SetMonitorAcousticsConfig(const FFF3FPMonitorAcousticsConfig* config) noexcept;
+    FFFResult GetMonitorAcousticsSnapshot(FFF3FPMonitorAcousticsSnapshot* out) noexcept;
+    FFFResult ApplyMonitorCommand(const FFF3FPMonitorCommand* command) noexcept;
+    FFFResult GetMonitorAnalysis(FFF3FPMonitorAnalysis* out) noexcept;
+    FFFResult SetMonitorAnalysis(std::uint32_t enabled) noexcept;
+    FFFResult GetSpatialRenderConfig(FFF3FPSpatialRenderConfig* config) noexcept;
+    FFFResult SetSpatialRenderConfig(const FFF3FPSpatialRenderConfig* config) noexcept;
+    FFFResult GetSpatialRenderCapabilities(
+        FFF3FPSpatialRenderCapabilities* capabilities) noexcept;
+    /// Last rendered frame's real meter snapshot. Safe from the UI thread: the
+    /// worker publishes it after each Process(), so this never touches the
+    /// bridge while it is being reconfigured.
+    FFFResult GetSpatialRenderMeter(FFF3FPSpatialRenderMeter* meter) noexcept;
+    FFFResult ResetSpatialRenderMeter() noexcept;
     FFFResult SetVideoRenderBackend(std::uint32_t backend) noexcept;
     std::uint32_t ActiveVideoRenderBackend() const noexcept { return videoRenderer_.ActiveRenderBackend(); }
     void GetVideoRenderDiagnostics(FFF3FPVideoRenderDiagnostics& status) noexcept {
@@ -204,9 +284,11 @@ public:
     // Passthrough keeps the FFmpeg audio decoder open but never feeds it. When a
     // tap is installed, this pushes each parsed access unit through that same
     // decoder and hands the PCM to the tap only, so AI subtitles work on the
-    // bitstream route. Worker thread only (HandlePassthroughPacket).
+    // bitstream route. `tapPosition100ns` stays on source media time while
+    // `position100ns` may include the renderer's audio delay. Worker thread only
+    // (HandlePassthroughPacket).
     void FeedAsrShadow(const std::uint8_t* data, std::size_t size,
-        std::int64_t position100ns) noexcept;
+        std::int64_t position100ns, std::int64_t tapPosition100ns) noexcept;
     FFFResult ReadAudioTap(void* dst, std::uint32_t capacity,
         FFF3FPAudioTapBlock* block) const noexcept;
     bool IsAudioTapReadingAhead() const noexcept;
@@ -364,6 +446,7 @@ private:
     void TryReleaseAudioAfterVideoPresentation() noexcept;
     void ReleaseAudioWithoutVideo() noexcept;
     void ApplyAudioPlaybackPause(bool playing) noexcept;
+    void ResumeInputAfterDirectRead(bool directRead, int result) noexcept;
     bool PresentAudioBoundary() noexcept;
     void DoOpen(std::string pathUtf8, bool networkInput = false,
         std::uint64_t inputGeneration = 0) noexcept;
@@ -423,6 +506,9 @@ private:
         std::int64_t offset100ns) noexcept;
     FFFResult RecreateAudioRenderer(const std::wstring& endpointId, bool exclusive,
         bool paused, std::string& error) noexcept;
+    // True when any current route can provide output even if it does not use an
+    // FFmpeg AVCodecContext (IAMF and authorized module-owned streams included).
+    bool HasAudioOutputSource() const noexcept;
     void SuspendAudioRenderer(bool releaseExclusive) noexcept;
     FFFResult ResumeAudioRenderer() noexcept;
     bool RecoverAudioDevice() noexcept;
@@ -443,6 +529,7 @@ private:
     // Frees a decoder and releases any per-context hardware-format selection
     // still referenced by FFmpeg's lazy get_format callback.
     void FreeDecoderContext(AVCodecContext** context) noexcept;
+    void FlushDecoderContext(AVCodecContext* context) noexcept;
     FFFResult OpenHardwareVideoDecoder(AVFormatContext* format, std::int32_t streamIndex,
         AVCodecContext** decoder, std::string* failureReason = nullptr) noexcept;
     // The one hardware gate: feed the stream's first packets through a decoder that
@@ -538,7 +625,8 @@ private:
     void BuildImageInfo(FFF3FPImageInfo& info) noexcept;
     FFFResult LoadCoverArt() noexcept;
     FFFResult DecodePacket(AVCodecContext* decoder, AVPacket* packet, bool video,
-        AVFormatContext* owner) noexcept;
+        AVFormatContext* owner, bool receiveOnly = false, bool* reachedEof = nullptr,
+        bool* packetAccepted = nullptr) noexcept;
     FFFResult QueueSoftwareVideoDecode(AVPacket* packet) noexcept;
     void SoftwareVideoDecodeWorker(AVCodecContext* decoder) noexcept;
     bool SoftwareVideoDecodePending() noexcept;
@@ -571,6 +659,11 @@ private:
     void ClearPendingPackets() noexcept;
     static void ClearPacketQueue(std::deque<AVPacket*>& queue, std::size_t& bytes) noexcept;
     void DecodePendingPacket(bool video) noexcept;
+    bool AudioNeedsData() const noexcept;
+    bool PumpPendingAudioOutput() noexcept;
+    bool PumpLicensedSpatialOutput() noexcept;
+    bool PumpTempoOutput() noexcept;
+    void ResolveAudioPrerollPressure() noexcept;
     void NormalizeVideoFrameTimestamp(AVFrame* frame) noexcept;
     std::int64_t VideoFramePosition(const AVFrame* frame) const noexcept;
     void PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
@@ -662,8 +755,10 @@ private:
         AVRational nominal) const noexcept;
     void QueueAudioFrame(AVFrame* frame, AVFormatContext* owner, std::int32_t streamIndex) noexcept;
     void UpdateInputAudioPeakLevels(const AVFrame* frame) noexcept;
-    bool HandleInternalAudioDecodeFailure(FFFResult result, std::string message) noexcept;
-    void DisableFailedInternalAudio(FFFResult result, std::string message) noexcept;
+    bool HandleInternalAudioDecodeFailure(FFFResult result, std::string message,
+        FFF3FPAudioModuleReason moduleReason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE) noexcept;
+    void DisableFailedInternalAudio(FFFResult result, std::string message,
+        FFF3FPAudioModuleReason moduleReason = FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE) noexcept;
     void UpdateAudioDiagnostics() noexcept;
     void TrackPacketBitRate(const AVPacket* packet, AVFormatContext* owner) noexcept;
     void UpdateBitRateForPosition(std::int64_t position100ns) noexcept;
@@ -692,6 +787,12 @@ private:
     void ResetTempo(std::int64_t position100ns) noexcept;
     FFFResult TempoAudio(AVFrame* frame, std::int64_t position100ns,
         std::int64_t timestampResolution100ns = 0) noexcept;
+    FFFResult TempoAudio(AVFrame* frame, std::int64_t position100ns,
+        std::int64_t timestampResolution100ns, std::int64_t tapPosition100ns) noexcept;
+    bool EnsureSpatialAudioBridge(std::string& error) noexcept;
+    void ReleaseSpatialAudioBridge() noexcept;
+    void PublishSpatialMeter() noexcept;
+    void ClearFallbackSpatialScene() noexcept;
     std::int64_t AudioMediaPosition(std::int64_t position100ns) const noexcept;
     static int ProbeInterrupt(void* opaque) noexcept;
     // HLS/DASH child opens are routed through the session's abortable HTTP
@@ -822,11 +923,129 @@ private:
     // from FFmpeg. Null for every other codec, which keeps the ordinary path
     // byte-for-byte unchanged.
     std::unique_ptr<IamfAudioDecoder> iamfDecoder_;
+    // Licensed spatial module host. Non-null only while an authorization-gated
+    // track is open through a module; the body never decodes that carrier.
+    std::unique_ptr<FFFPlayer::Spatial::LicensedSpatialHost> licensedSpatial_;
+    // v2 input-only module. When present, the module returns decoded elements and
+    // 3FP does every render step; licensedSpatial_ stays null.
+    std::unique_ptr<FFFPlayer::Spatial::SpatialInputHost> spatialInput_;
+    // Unified 3FP spatial renderer. It is the only native spatial path; the
+    // old "enumerate a few elements" scene feed is not the render owner.
+    std::unique_ptr<FFFPlayer::Spatial::SpatialAudioBridge> spatialAudioBridge_;
+    // A licensed track was selected before the WASAPI endpoint existed, so its
+    // module stream is opened after RecreateAudioRenderer has the real target
+    // channel count/rate. The kernel never decodes the carrier in between.
+    bool licensedSpatialPending_ = false;
+    // True while the selected licensed carrier is owned by the kernel's own
+    // FFmpeg decoder instead of a module. The module is the authorized route;
+    // this is the basic FF path used when that route is missing, refuses the
+    // codec, or fails to open. Both failing stops the track and reports an error.
+    std::atomic<bool> licensedNativeFallbackActive_{false};
+    mutable std::mutex licensedSpatialPathMutex_;
+    std::string licensedSpatialModulePath_;
+    mutable std::mutex licensedSceneMutex_;
+    FFF3FP_LSSceneInfo licensedSceneCache_{};
+    bool licensedSceneValid_ = false;
+    // Worker-owned gate state for the selected licensed track. `audioNeedsModule`
+    // and `audioModuleReason` in the snapshot mirror these; the flag keeps the
+    // live notification from firing on every failed packet.
+    bool audioModuleNoticeEmitted_ = false;
+    std::int32_t licensedModuleCodecId_ = 0;
+    mutable std::mutex spatialElementMutex_;
+    std::vector<IamfElementInfo> spatialElementsCache_;
+    // Published by the worker after each spatial Process(); polled by the UI.
+    mutable std::mutex spatialElementMeterMutex_;
+    std::vector<FFFPlayer::Spatial::SpatialElementMeter> spatialElementMetersCache_;
+    mutable std::mutex spatialLoudnessMutex_;
+    FFFPlayer::Spatial::LoudnessSnapshot spatialLoudness_{};
+    mutable std::mutex spatialElementLoudnessMutex_;
+    std::vector<FFFPlayer::Spatial::SpatialElementLoudness> spatialElementLoudnessCache_;
+    // IAMF presentation facts for the host. Guarded because the worker
+    // recomputes it after configure/pump while the UI thread polls it.
+    mutable std::mutex spatialIamfMutex_;
+    FFF3FPSpatialIamfInfo spatialIamfInfo_{};
+    float spatialIamfNormalizationTarget_ = 0.0f;
+    mutable std::mutex spatialIamfPresentationMutex_;
+    std::vector<FFF3FPSpatialIamfPresentation> spatialIamfPresentations_;
+    std::uint32_t spatialIamfDesiredPresentation_ = 0;
+    bool spatialIamfDesiredPresentationValid_ = false;
+    // Rendered IAMF tap output can lead or lag libiamf's final PCM because the
+    // tap is before the renderer/limiter delay. Keep only a bounded history of
+    // committed rendered intervals so a later final frame is not double-rendered.
+    struct IamfRenderedInterval {
+        std::int64_t begin100ns = 0;
+        std::int64_t end100ns = 0;
+        std::uint64_t generation = 0;
+    };
+    std::deque<IamfRenderedInterval> iamfRenderedIntervals_;
+    std::uint64_t iamfSpatialGeneration_ = 1;
+    // Host-tunable post-stage parameters. This is the desired state, not a
+    // mirror of the bridge: EnsureSpatialAudioBridge applies it before the first
+    // rendered frame, and SetSpatialRenderConfig applies it live when a bridge
+    // already exists. Guarded because the host reads it from the UI thread.
+    mutable std::mutex spatialRenderMutex_;
+    FFFPlayer::Spatial::SpatialRenderConfig spatialRenderTuning_{};
+    mutable std::mutex spatialSpeakerCalibrationMutex_;
+    std::vector<FFFPlayer::Spatial::SpeakerCalibration> spatialSpeakerCalibration_;
+    mutable std::mutex programmeMutex_;
+    MonitorProgrammeHistory programmeHistory_{1};
+    std::uint32_t programmeGeneration_ = 1;
+    std::uint64_t programmeSegment_ = 1;
+    std::uint64_t programmeGroupFirstSegment_ = 1;
+    std::uint64_t programmeBridgeRevision_ = 0;
+    std::uint64_t programmeBridgeEpoch_ = 0;
+    MonitorProgrammeAcceptance programmeAcceptance_;
+    bool programmeSubscribed_ = false;
+    bool programmePreserveScope_ = false;
+    std::atomic<std::uint64_t> programmeResetRevision_{0};
+    std::uint64_t programmeResetWorkerRevision_ = 0;
+    std::uint32_t monitorSegment_ = 0;
+    FFFPlayer::Spatial::ProgrammeFrameCallback programmeObserver_;
+    std::int64_t ReadProgrammeClock() const noexcept;
+    void SyncProgrammeSubscription() noexcept;
+    void BeginProgrammeGroup(bool clearHistory = false) noexcept;
+    void SplitProgrammeSegment() noexcept;
+    void AppendProgrammeReference(std::int64_t pts100ns, std::uint32_t frames,
+        std::uint32_t rate, std::uint32_t channels,
+        const FFFPlayer::Spatial::LoudnessSnapshot& value) noexcept;
+    void FinalizeProgramme(bool terminal = false) noexcept;
+    void SyncMonitorControls() noexcept;
+    void PublishMonitorControls() noexcept;
+    void RevokeMonitorControls() noexcept;
+    std::mutex monitorControlMutex_;
+    FFF3FPMonitorProcessingConfig monitorProcessingConfig_ = MonitorProcessor::DefaultConfig(1);
+    FFF3FPMonitorProcessingSnapshot monitorProcessingSnapshot_{};
+    std::uint32_t monitorProcessingPreparing_{}, monitorProcessingFailed_{};
+    std::uint32_t monitorProcessingRequested_{};
+    bool monitorAcousticsRetryAttempted_{};
+    bool monitorProcessingEnabled_{};
+    bool monitorProcessingHeadphone_{};
+    bool monitorProcessingDynamicLoudness_{};
+    bool monitorProcessingBypassed_{}; // worker's last bypass handoff to the renderer
+    std::uint32_t monitorProcessingWorkerGeneration_{}, monitorProcessingInstalledRequest_{};
+    std::shared_ptr<MonitorProcessor> monitorProcessingPrepared_;
+    FFFPlayer::Spatial::SpatialAudioBridge* monitorProcessingBridge_{};
+    std::uint64_t monitorProcessingUpstreamSignature_{};
+    bool monitorProcessingUpstreamValid_{};
+    MonitorAcousticsControl monitorAcoustics_{1};
+    FFF3FPMonitorAcousticsConfig monitorAcousticsAppliedConfig_ = MonitorAcousticsControl::DefaultConfig();
+    FFF3FPMonitorAcousticsConfig monitorAcousticsRequestedConfig_{};
+    std::uint32_t monitorAcousticsWorkerRequest_{};
+    FFFPlayer::Spatial::SpatialAudioBridge* monitorAcousticsBridge_{};
+    bool spatialRenderHeadphone_ = false;
+    bool spatialRenderEndpointReady_ = false;
+    std::uint32_t spatialRenderSampleRate_ = 0;
+    std::uint32_t spatialRenderOutputChannels_ = 0;
+    // Published by the worker after each render; never read from the bridge
+    // directly on the UI thread.
+    mutable std::mutex spatialMeterMutex_;
+    FFFPlayer::Spatial::SpatialMeter spatialMeter_{};
     // Sound system requested for IAMF output (-1 = decoder default).
     int iamfSoundSystem_ = -1;
     // True once the reference decoder has produced at least one frame, so a
     // stream that ends silently can be distinguished from one that never worked.
     bool iamfProducedAnyAudio_ = false;
+    bool iamfPcmFallback_ = false;
     // Path of the media currently open. Kept because the IAMF descriptor OBUs
     // must be re-read from the file after the demuxer has consumed them.
     std::string mediaPath_;
@@ -843,9 +1062,54 @@ private:
     FFFResult DecodeIamfPacket(AVPacket* packet) noexcept;
     /// Pulls decoded IAMF frames from the streaming decoder into the renderer.
     void PumpIamfAudio() noexcept;
+    /// Refreshes the IAMF presentation facts and the normalisation trim from
+    /// the decoder's declared loudness. Worker thread only.
+    void UpdateSpatialIamfInfo() noexcept;
+    /// Refreshes the presentation list and applies the user's pending choice.
+    /// Worker thread only, after the decoder has configured.
+    void RefreshSpatialIamfPresentations() noexcept;
+    /// Clears the IAMF facts when the decoder goes away; keeps the user's
+    /// normalisation target so it applies to the next IAMF track.
+    void ClearSpatialIamfInfo() noexcept;
     /// Abandons the IAMF decoder and re-opens the track through FFmpeg.
     void FallBackFromIamf(const std::string& reason) noexcept;
     void ReleaseIamfDecoder() noexcept;
+    /// Opens the authorized module route first, then the FFmpeg basic route.
+    /// False means both failed and the module reason has been published for the
+    /// host. True with `licensedNativeFallbackActive_` means the kernel decoder
+    /// owns the carrier; otherwise the module owns it.
+    /// `preferV1` is used by the mid-stream v2 failure path: the module already
+    /// failed on its element contract, so route the same carrier to its finished
+    /// PCM contract before using the native fallback.
+    bool TryOpenLicensedSpatialAudioDecoder(bool preferV1 = false) noexcept;
+    /// Opens FFmpeg's own decoder for the selected licensed carrier. This is the
+    /// basic path, not an authorization route: the caller reaches it only after
+    /// the module route is unavailable or failed, and the track stops when this
+    /// returns false as well.
+    bool TryOpenNativeLicensedDecode(std::string& error,
+        FFF3FPAudioModuleReason moduleReason =
+            FFF3FPAudioModuleReason::FFF3FP_AUDIO_MODULE_NONE) noexcept;
+    /// Probes and loads the module without opening a stream. Open-time module
+    /// presence/authorization is independent of the endpoint, so a missing or
+    /// unauthorized module can be reported before a renderer exists.
+    bool EnsureLicensedSpatialModule(std::int32_t codecId, bool preferV1,
+        std::string& error, FFF3FPAudioModuleReason& reason) noexcept;
+    /// Records and reports the NeedsModule gate once per track; the snapshot
+    /// fields are the host's authority, the event is the live notification.
+    void MarkAudioNeedsModule(FFF3FPAudioModuleReason reason, std::string message) noexcept;
+    void ClearAudioNeedsModule() noexcept;
+    /// v2 element decode/render failed mid-track: try the v1 finished-PCM route,
+    /// then the FFmpeg basic route; stop only when all three fail.
+    bool FallBackFromSpatialInput(const std::string& reason) noexcept;
+    /// Stops the selected licensed track and publishes NeedsModule after both
+    /// the module route and the FFmpeg basic route failed. Playback of video
+    /// (and any other open-coded track) continues.
+    void BlockLicensedAudioTrack(FFF3FPAudioModuleReason reason, std::string message) noexcept;
+    /// Feeds one access unit to the module and queues the returned PCM. True
+    /// means the packet was consumed (even if the module only buffered it).
+    bool HandleLicensedSpatialPacket(AVPacket* packet) noexcept;
+    void ReleaseLicensedSpatialDecoder() noexcept;
+    void RefreshLicensedSpatialSceneCache() noexcept;
     std::int32_t videoStream_;
     // ---- audio bitstream passthrough (3FP/Audio/AudioPassthrough.h) ---------
     // The neutral seam, IAMF-bypass-shaped (TryOpen -> intercept -> fallback).
@@ -854,15 +1118,37 @@ private:
     // Codec identity mapping for the seam: kernel AV_CODEC_ID_* -> the
     // contract's kernel-owned enum. 0 = not a passthrough candidate.
     static std::uint32_t PassthroughCodecIdFor(const AVStream* stream) noexcept;
+    // Transport policy for the selected audio stream: passthrough is a valid
+    // plan only on an exclusive endpoint, never as an auto-switch from shared.
+    bool ShouldPreferPassthroughForCurrentTrack() noexcept;
+    // Current track + current policy. Used by open, stream switch, and the
+    // exclusive-mode/enable-passthrough transitions.
+    void ArmPassthroughForCurrentTrack() noexcept;
+    // True while the lane owns the track (armed for the first frame or engaged).
+    bool PassthroughOwnsTrack() const noexcept { return ptLane_.Armed() || ptLane_.Engaged(); }
+    // Controls that need decoded PCM are refused only while the bitstream route
+    // is still the active preference. Once the host has set mode OFF, the queued
+    // fallback runs first and a later control command is legal again.
+    bool PassthroughBlocksPcmControls() const noexcept {
+        return PassthroughOwnsTrack() && ptLane_.Mode() != FFF3FP_PT_MODE_OFF;
+    }
+    // Opens the licensed v2/v1 PCM route after the real endpoint exists. The
+    // module stream is deliberately not opened before the renderer's negotiated
+    // rate/channels are known.
+    void OpenPendingLicensedSpatialAudioDecoder() noexcept;
     // Binds the just-selected track for passthrough (guards live inside the
-    // lane: table installed, mode != OFF, codec accepted). Engagement itself
-    // happens on the first complete frame, when describe() can see it.
+    // lane: exclusive transport, table installed, mode != OFF, codec accepted).
+    // Engagement itself happens on the first complete frame, when describe() can
+    // see it.
     void ArmPassthroughForTrack(const AVStream* stream) noexcept;
     // Worker: true when the packet was consumed by the seam (armed or engaged).
     // Normalizes the packet into complete frames with av_parser_parse2, runs
     // describe()/pack(), and writes bursts straight into the renderer's
     // bitstream queue. Falls back on any module or endpoint failure.
     bool HandlePassthroughPacket(const AVPacket* packet) noexcept;
+    bool DrainPassthroughParser() noexcept;
+    bool PackPassthroughAccessUnit(const std::uint8_t* data, int size,
+        std::int64_t pts, std::int64_t duration) noexcept;
     // describe() success path: recreate the renderer in exclusive non-PCM mode
     // with the module's format decision and flip the lane to engaged.
     bool EngagePassthrough(const std::uint8_t* firstFrame, std::uint32_t firstFrameSize) noexcept;
@@ -895,6 +1181,7 @@ private:
     std::vector<std::uint8_t> ptBurstBuffer_;
     AVCodecParserContext* ptParser_ = nullptr;
     AVCodecContext* ptParserCodecCtx_ = nullptr;   // parser-only scratch, never opened
+    bool ptParserDrained_ = false;
     std::uint32_t ptParserCodecId_ = 0;            // FFF3FPAudioPassthroughCodec the parser is for
     int ptParserAvCodecId_ = -1;                   // AVCodecID the parser was built for (seek rebuild)
     // Armed without engagement yet: the first complete frame feeds describe().
@@ -1005,8 +1292,7 @@ private:
     // A renderer therefore only borrows the pointer, which is what makes a device
     // restart safe: RecreateAudioRenderer installs the same context into the
     // successor instead of inheriting a renderer instance's ownership of it.
-    mutable std::mutex audioPlugMutex_;
-    FFF3FPAudioRenderPlug audioPlug_{};
+    mutable std::mutex audioPlugMutex_;    FFF3FPAudioRenderPlug audioPlug_{};
     bool audioPlugInstalled_ = false;
     std::string audioPlugName_;
     // Contexts handed over by a replaced or cleared plug, waiting for a worker pass
@@ -1018,17 +1304,17 @@ private:
     // ASR audio tap (FFF.Player.AudioTap.h). A shared_ptr rather than the plug's
     // copied struct: the host's pump thread can be inside FFF3FP_ReadAudioTap --
     // holding its own reference -- at the moment a DisableAudioTap drops the
-    // session's, and the object must outlive that call. The renderer borrows a
-    // reference installed on the worker thread (SetAsrTap), which is what makes
-    // a device switch safe without a retire list. asrTapMutex_ guards only the
-    // pointer swaps (API thread) and the copy-outs (worker / API thread); the
-    // audio path never takes it.
+    // session's, and the object must outlive that call. The worker owns its
+    // producer reference independently of replaceable output renderers, so a
+    // device switch needs no retire list. asrTapMutex_ guards only the pointer
+    // swaps (API thread) and the copy-outs (worker / API thread); the audio path
+    // never takes it.
     mutable std::mutex asrTapMutex_;
     std::shared_ptr<AsrAudioTap> asrTap_;
     std::shared_ptr<class AsrAudioReadAhead> asrAhead_;
     std::shared_ptr<class AsrAudioReadAhead> asrAheadWorker_;
-    // Worker-owned reference for shadow decode. Only the worker changes it,
-    // so Produce takes no mutex and API replacement cannot release its ring.
+    // Worker-owned reference for source PCM and shadow decode. Only the worker
+    // changes it, so Produce takes no mutex and API replacement cannot release it.
     std::shared_ptr<AsrAudioTap> asrTapWorker_;
     // Shadow-decode failure policy: TrueHD/DTS-HD opened mid-stream error on
     // every AU until the next major sync, so the threshold is deliberately wide.
@@ -1463,8 +1749,25 @@ private:
     bool draining_;
     bool demuxEnded_;
     bool audioDecoderDrained_;
+    // Decoder/source EOF and the final programme/tempo/resampler tail are
+    // separate phases. audioDecoderDrained_ remains the completed-output flag
+    // consumed by the playback clock and Ended transition.
+    bool audioSourceDrained_ = false;
+    bool audioDecoderFlushSent_ = false;
+    bool audioOutputFinalizationStarted_ = false;
+    bool moduleAudioOutputPending_ = false;
+    bool moduleAudioDrainSent_ = false;
+    // FFmpeg retains the remainder of an accepted packet while PCM is full.
+    bool audioDecoderOutputPending_ = false;
+    bool externalAudioDecoderOutputPending_ = false;
     bool externalAudioDrained_;
+    bool externalAudioInputEnded_ = false;
+    bool externalAudioSourceDrained_ = false;
+    bool externalAudioDecoderFlushSent_ = false;
     bool audioClockFinished_;
+    bool tempoOutputPending_ = false;
+    bool tempoEofSent_ = false;
+    bool tempoDrained_ = false;
     bool staticImage_;
     // A tiled still image: several tile streams that only become the picture once
     // they are placed on the grid's canvas. Set at open from the tile grid group.
