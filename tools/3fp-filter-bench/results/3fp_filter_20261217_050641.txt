@@ -1,0 +1,14 @@
+Start: 2026-12-17T05:06:41.3172681+08:00
+GPU before: NVIDIA GeForce RTX 4060 Laptop GPU, 635.05, 44.52, 1890 MHz, 17.93 W
+CUDA GPU: NVIDIA GeForce RTX 4060 Laptop GPU, compute capability 8.9
+filter=3FP Balanced SampleLanczos3 (36 taps + local-footprint clamp)
+[3fp-filter] backend=CUDA_FP32 src=1920x1080 dst=3840x2160 trials=7 repeats=3 median_batch_ms=8.349696 avg_ms=2.783232 output_Mpixel_s=2980.13 max_abs_error_sampled_32x32=4.1723251e-07
+[3fp-filter] gpu=NVIDIA GeForce RTX 4060 Laptop GPU
+[3fp-filter] backend=D3D12_PS5.0_baseline src=1920x1080 dst=3840x2160 trials=7 repeats=3 median_batch_ms=5.931008 avg_ms=1.977003 output_Mpixel_s=4195.44 max_abs_error_sampled_32x32=0.00015407801
+[3fp-filter] backend=D3D12_CS6.10_no_matrix_ops src=1920x1080 dst=3840x2160 trials=7 repeats=3 median_batch_ms=6.010880 avg_ms=2.003627 output_Mpixel_s=4139.69 max_abs_error_sampled_32x32=0.00015938282
+[3fp-filter] backend=CUDA_FP32 src=3840x2160 dst=1920x1080 trials=7 repeats=3 median_batch_ms=2.427744 avg_ms=0.809248 output_Mpixel_s=2562.38 max_abs_error_sampled_32x32=3.5762787e-07
+[3fp-filter] gpu=NVIDIA GeForce RTX 4060 Laptop GPU
+[3fp-filter] backend=D3D12_PS5.0_baseline src=3840x2160 dst=1920x1080 trials=7 repeats=3 median_batch_ms=2.331648 avg_ms=0.777216 output_Mpixel_s=2667.98 max_abs_error_sampled_32x32=0.00036633015
+[3fp-filter] backend=D3D12_CS6.10_no_matrix_ops src=3840x2160 dst=1920x1080 trials=7 repeats=3 median_batch_ms=2.178048 avg_ms=0.726016 output_Mpixel_s=2856.14 max_abs_error_sampled_32x32=0.00036627054
+GPU after: NVIDIA GeForce RTX 4060 Laptop GPU, 48.43, 2370 MHz, 37.29 W
+End: 2026-12-17T05:06:44.6214086+08:00
