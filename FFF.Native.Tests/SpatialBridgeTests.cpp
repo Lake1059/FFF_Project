@@ -502,6 +502,65 @@ void TestElementLoudnessSubscriptionForwarding() {
         "bridge reset meters cannot recreate unsubscribed detail");
 }
 
+void TestHoaBridgeGolden() {
+    using namespace FFFPlayer::Spatial;
+    SpatialAudioBridge bridge;
+    std::string error;
+    Check(bridge.Configure(48000, 12, error, false), "configure HOA bridge golden");
+    std::vector<std::vector<float>> data(9, std::vector<float>(9, 0.0f));
+    std::vector<const float*> planes;
+    for (unsigned c = 0; c < 9; ++c) {
+        data[c][c] = 1.0f;
+        planes.push_back(data[c].data());
+    }
+    SpatialFrame frame;
+    frame.sampleRate = 48000;
+    frame.frames = 9;
+    SpatialElement hoa;
+    hoa.id = 79;
+    hoa.type = ElementType::Hoa;
+    hoa.channels = 9;
+    hoa.frames = 9;
+    hoa.planar = planes.data();
+    hoa.hoaOrder = 2;
+    frame.elements.push_back(hoa);
+    // FC, LFE and TFL in 7.1.4: independent numeric SN3D goldens.
+    const unsigned slots[] = {2, 3, 8};
+    const float golden[][9] = {
+        {1, 0, 0, 1, 0, 0, -0.5f, 0, 0.8660254038f},
+        {0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {1, 0.5f, 0.7071067812f, 0.5f, 0.4330127019f,
+            0.6123724357f, 0.25f, 0.6123724357f, 0}
+    };
+    for (const auto normalization : {HoaNormalization::SN3D, HoaNormalization::N3D}) {
+        frame.elements.front().hoaNormalization = normalization;
+        auto* output = bridge.ProcessSpatialFrame(frame, error);
+        Check(output && output->format == AV_SAMPLE_FMT_FLTP &&
+            output->ch_layout.nb_channels == 12 && output->nb_samples == 9,
+            "HOA bridge preserves planar output shape");
+        if (output && output->format == AV_SAMPLE_FMT_FLTP &&
+            output->ch_layout.nb_channels == 12 && output->nb_samples == 9) {
+            for (unsigned row = 0; row < 3; ++row) {
+                const auto* samples = reinterpret_cast<const float*>(output->extended_data[slots[row]]);
+                for (unsigned c = 0; c < 9; ++c) {
+                    const float scale = normalization == HoaNormalization::SN3D ? 1.0f :
+                        c == 0 ? 1.0f : c < 4 ? 1.7320508076f : 2.2360679775f;
+                    Check(std::fabs(samples[c] - golden[row][c] * scale / 12.0f) < 2.0e-5f,
+                        "HOA bridge ACN0..8 numeric golden including silent LFE");
+                }
+            }
+        }
+        av_frame_free(&output);
+        frame.pts += 1875; // nine samples at 48 kHz, in 100 ns units
+    }
+    for (const auto unsupported : {HoaNormalization::FuMa, static_cast<HoaNormalization>(99)}) {
+        frame.elements.front().hoaNormalization = unsupported;
+        auto* output = bridge.ProcessSpatialFrame(frame, error);
+        Check(!output && !error.empty(), "bridge propagates unsupported HOA convention failure");
+        av_frame_free(&output);
+    }
+}
+
 void TestTenChannelLayoutLabels() {
     using namespace FFFPlayer::Spatial;
     SpatialAudioBridge bridge;
@@ -671,6 +730,7 @@ int main() {
     TestStandaloneSpatialReferenceAdoption();
     TestProgrammeTimingAndKindForwarding();
     TestElementLoudnessSubscriptionForwarding();
+    TestHoaBridgeGolden();
     TestTenChannelLayoutLabels();
     TestTwelveChannelTopOutput();
     TestListeningNodeForwarding();

@@ -126,11 +126,11 @@ public:
         std::int64_t offset100ns) noexcept;
     FFFResult ClearExternalAudio() noexcept;
     FFFResult SetExternalAudioOffset(std::int64_t offset100ns) noexcept;
-    // Audio delay for the *embedded* audio track (the external-track counterpart is
-    // SetExternalAudioOffset). Positive = audio plays later than the video. Applied to
-    // the presentation position computed in QueueAudioFrame, so a positive value opens
-    // a gap the renderer's own silence-insertion path bridges. Session-level preference:
-    // DoClose does not clear it, so it is expected to survive Close/Open.
+    // Audio output delay. Positive = audio plays later than the video. Applied to the
+    // active track's presentation position in QueueAudioFrame; externalAudioOffset
+    // remains the separate source-to-main-media mapping for an external track. A
+    // positive value opens a gap the renderer's own silence-insertion path bridges.
+    // Session-level preference: DoClose does not clear it, so it survives Close/Open.
     FFFResult SetAudioDelay(std::int64_t delay100ns) noexcept;
     /// Sets the licensed spatial module PE used for the next authorization-gated
     /// track. Empty clears it and falls back to the environment/default path.

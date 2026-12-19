@@ -84,6 +84,11 @@ enum class PreSpatializedMode : std::uint32_t {
     Binaural,
 };
 
+// HOA PCM uses ACN channel ordering (0..8 supported). In listener coordinates
+// x=right/y=up/z=forward, first-order SN3D basis is [1, -x, y, z].
+// N3D scales each degree l basis by sqrt(2*l+1). FuMa is a legacy marker only:
+// producers must explicitly convert its ordering/normalization to ACN first;
+// the renderer rejects FuMa rather than silently interpreting it as SN3D.
 enum class HoaNormalization : std::uint32_t {
     SN3D = 0,
     N3D,

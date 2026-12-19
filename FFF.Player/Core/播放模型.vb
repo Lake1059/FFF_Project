@@ -316,7 +316,8 @@ Public NotInheritable Class 播放器快照
     Public ReadOnly Property 是HDR源 As Boolean
     Public ReadOnly Property 正在使用外部音轨 As Boolean
     Public ReadOnly Property 外部音轨偏移 As TimeSpan
-    ''' <summary>内嵌音轨的音频延迟（唇音同步）：正值 = 声音落后于画面。
+    ''' <summary>当前活动音轨的音频输出延迟（唇音同步）：正值 = 声音落后于画面。
+    ''' 外挂音轨的媒体对齐偏移仍由 外部音轨偏移 单独表示。
     ''' 会话级偏好；经 设置音频延迟 修改。</summary>
     Public ReadOnly Property 音频延迟 As TimeSpan
     Public ReadOnly Property 已解码视频帧数 As ULong

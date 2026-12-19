@@ -59,6 +59,7 @@ Friend Module 外部模块ABI回归
         检查整数("aux.frame offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.帧序号))), 8)
         检查整数("aux.enabled offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.是否启用))), 16)
         检查整数("aux.max offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.最大值))), 28)
+        检查文本("IAMF 7.1.6 布局名", 原生IAMF声场系统.布局名(七点一点五点四), "7.1.6")
 
         ' ---- 全量 Sequential 结构 ABI 矩阵（2026-11-15）----
         ' 每个结构至少 size + 关键字段 offset；值与 FFF.Player.Api.h 的 static_assert pin 一致。

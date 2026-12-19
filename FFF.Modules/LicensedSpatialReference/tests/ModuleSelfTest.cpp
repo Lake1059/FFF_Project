@@ -98,7 +98,8 @@ void AppendPacket(EncodedAc3& output, const AVPacket* packet) {
     output.packets.emplace_back(packet->data, packet->data + packet->size);
 }
 
-bool EncodeAc3(EncodedAc3& output, std::string& error) {
+bool EncodeAc3(EncodedAc3& output, std::string& error,
+    const AVChannelLayout* requestedLayout = nullptr) {
     const auto* codec = avcodec_find_encoder(AV_CODEC_ID_AC3);
     if (codec == nullptr) {
         error = "FFmpeg 没有 AC-3 编码器，无法生成模块自测素材。";
@@ -113,7 +114,15 @@ bool EncodeAc3(EncodedAc3& output, std::string& error) {
     context->bit_rate = 384000;
     context->sample_fmt = AV_SAMPLE_FMT_FLTP;
     context->time_base = AVRational{1, 48000};
-    av_channel_layout_default(&context->ch_layout, 6);
+    if (requestedLayout != nullptr) {
+        if (av_channel_layout_copy(&context->ch_layout, requestedLayout) < 0) {
+            avcodec_free_context(&context);
+            error = "无法复制 AC-3 测试声道布局。";
+            return false;
+        }
+    } else {
+        av_channel_layout_default(&context->ch_layout, 6);
+    }
     if (avcodec_open2(context, codec, nullptr) < 0) {
         avcodec_free_context(&context);
         error = "AC-3 编码器打开失败。";
@@ -191,17 +200,19 @@ bool EncodeAc3(EncodedAc3& output, std::string& error) {
     return true;
 }
 
-void FillOpenV2(FFF3FP_SIOpenDesc& desc, const EncodedAc3& input) {
+void FillOpenV2(FFF3FP_SIOpenDesc& desc, const EncodedAc3& input,
+    const std::uint32_t channels = 6,
+    const std::uint32_t layout = FFF3FP_SI_LAYOUT_5_1) {
     desc = {};
     desc.size = sizeof(desc);
     desc.version = FFF3FP_SI_API_VERSION;
     desc.codecId = AV_CODEC_ID_AC3;
     desc.sourceSampleRate = 48000;
-    desc.sourceChannels = 6;
-    desc.sourceLayout = FFF3FP_SI_LAYOUT_5_1;
+    desc.sourceChannels = channels;
+    desc.sourceLayout = layout;
     desc.outputSampleRate = 48000;
-    desc.outputChannels = 6;
-    desc.outputLayout = FFF3FP_SI_LAYOUT_5_1;
+    desc.outputChannels = channels;
+    desc.outputLayout = layout;
     desc.extradata = input.extradata.empty() ? nullptr : input.extradata.data();
     desc.extradataSize = static_cast<std::uint32_t>(input.extradata.size());
 }
@@ -285,6 +296,66 @@ bool TestV2(const FFF3FP_SpatialInputApi* api, const EncodedAc3& input) {
     return totalFrames > 0;
 }
 
+bool TestV2ThreeChannelLayout(const FFF3FP_SpatialInputApi* api,
+    const std::uint32_t layoutId, const std::uint64_t channelMask,
+    const std::uint32_t expectedThirdSpeaker, const char* label) {
+    AVChannelLayout requestedLayout{};
+    if (av_channel_layout_from_mask(&requestedLayout, channelMask) < 0) {
+        Check(false, label);
+        return false;
+    }
+    EncodedAc3 input;
+    std::string error;
+    const bool encoded = EncodeAc3(input, error, &requestedLayout);
+    av_channel_layout_uninit(&requestedLayout);
+    if (!encoded) {
+        std::printf("FAIL %s fixture: %s\n", label, error.c_str());
+        Check(false, label);
+        return false;
+    }
+
+    FFF3FP_SIOpenDesc desc{};
+    FillOpenV2(desc, input, 3, layoutId);
+    void* stream = nullptr;
+    if (api->open_stream(api->context, &desc, &stream) != FFF3FP_SI_OK || stream == nullptr) {
+        Check(false, label);
+        return false;
+    }
+
+    FFF3FP_SIScene scene{};
+    scene.size = sizeof(scene);
+    scene.version = FFF3FP_SI_API_VERSION;
+    const bool sceneOk = api->get_scene(stream, &scene) == FFF3FP_SI_OK &&
+        scene.elementCount == 1 && scene.elements[0].channels == 3 &&
+        scene.elements[0].layout == layoutId;
+    Check(sceneOk, label);
+
+    bool frameOk = false;
+    for (const auto& packet : input.packets) {
+        if (api->push_packet(stream, packet.data(),
+                static_cast<std::uint32_t>(packet.size()), 0, 0) != FFF3FP_SI_OK)
+            break;
+        FFF3FP_SIFrame frame{};
+        frame.size = sizeof(frame);
+        frame.version = FFF3FP_SI_API_VERSION;
+        const auto read = api->read_frame(stream, &frame);
+        if (read == FFF3FP_SI_NEED_MORE_INPUT || read == FFF3FP_SI_END_OF_STREAM)
+            continue;
+        if (read != FFF3FP_SI_OK || frame.frames == 0 || frame.elementCount != 1)
+            break;
+        const auto& element = frame.elements[0];
+        frameOk = element.channels == 3 && element.layout == layoutId &&
+            element.channelMapCount == 3 &&
+            element.channelMap[0] == FFF3FP_SI_SPEAKER_FRONT_LEFT &&
+            element.channelMap[1] == FFF3FP_SI_SPEAKER_FRONT_RIGHT &&
+            element.channelMap[2] == expectedThirdSpeaker;
+        break;
+    }
+    Check(frameOk, label);
+    api->close_stream(stream);
+    return sceneOk && frameOk;
+}
+
 bool TestV1(const FFF3FP_LicensedSpatialApi* api, const EncodedAc3& input) {
     FFF3FP_LSStreamDesc desc{};
     FillOpenV1(desc, input);
@@ -360,6 +431,35 @@ bool TestV1Resample(const FFF3FP_LicensedSpatialApi* api, const EncodedAc3& inpu
     api->close_stream(stream);
     return blocksOk && secondPosition >= expectedSecond - 2 &&
         secondPosition <= expectedSecond + 2 && tail && repeated == FFF3FP_LS_OK && block.frames == 0;
+}
+
+bool TestV1FlushReset(const FFF3FP_LicensedSpatialApi* api, const EncodedAc3& input) {
+    FFF3FP_LSStreamDesc desc{};
+    FillOpenV1(desc, input);
+    void* stream = nullptr;
+    if (api->open_stream(api->context, &desc, &stream) != FFF3FP_LS_OK || stream == nullptr) {
+        Check(false, "v1 flush reset open");
+        return false;
+    }
+    FFF3FP_LSPcmBlock block{};
+    block.size = sizeof(block);
+    block.version = FFF3FP_LS_API_VERSION;
+    const auto& packet = input.packets.front();
+    const auto first = api->decode_render(stream, packet.data(),
+        static_cast<std::uint32_t>(packet.size()), 0, &block);
+    const bool firstOk = first == FFF3FP_LS_OK && block.frames > 0;
+    Check(firstOk, "v1 flush reset initial decode");
+    const auto flushed = api->flush(stream);
+    Check(flushed == FFF3FP_LS_OK, "v1 flush resets decoder and resampler");
+    const std::int64_t seekPosition = 50'000'000;
+    const auto second = api->decode_render(stream, packet.data(),
+        static_cast<std::uint32_t>(packet.size()), seekPosition, &block);
+    const bool secondOk = second == FFF3FP_LS_OK && block.frames > 0 &&
+        block.position100ns >= seekPosition - 2 &&
+        block.position100ns <= seekPosition + 2;
+    Check(secondOk, "v1 flush resets output timeline");
+    api->close_stream(stream);
+    return firstOk && flushed == FFF3FP_LS_OK && secondOk;
 }
 
 } // namespace
@@ -440,8 +540,17 @@ int main(int argc, char** argv) {
     Check(v2->is_authorized(v2->context, AV_CODEC_ID_AC3) != 0,
         "V2 status 2 authorizes AC-3");
     TestV2(v2, input);
+    TestV2ThreeChannelLayout(v2, FFF3FP_SI_LAYOUT_3_0,
+        AV_CH_FRONT_LEFT | AV_CH_FRONT_RIGHT | AV_CH_FRONT_CENTER,
+        FFF3FP_SI_SPEAKER_FRONT_CENTER,
+        "v2 preserves explicit 3.0 FL/FR/FC layout");
+    TestV2ThreeChannelLayout(v2, FFF3FP_SI_LAYOUT_2_1,
+        AV_CH_FRONT_LEFT | AV_CH_FRONT_RIGHT | AV_CH_LOW_FREQUENCY,
+        FFF3FP_SI_SPEAKER_LOW_FREQUENCY,
+        "v2 preserves explicit 2.1 FL/FR/LFE layout");
     TestV1(v1, input);
     TestV1Resample(v1, input);
+    TestV1FlushReset(v1, input);
 
     // The deny hook stays useful as a gate test even when the entitlement
     // module says yes.
@@ -505,7 +614,17 @@ int main(int argc, char** argv) {
                 "module decision follows the real V2 entitlement");
             if (authorized) {
                 TestV2(v2, input);
+                TestV2ThreeChannelLayout(v2, FFF3FP_SI_LAYOUT_3_0,
+                    AV_CH_FRONT_LEFT | AV_CH_FRONT_RIGHT | AV_CH_FRONT_CENTER,
+                    FFF3FP_SI_SPEAKER_FRONT_CENTER,
+                    "v2 preserves explicit 3.0 FL/FR/FC layout");
+                TestV2ThreeChannelLayout(v2, FFF3FP_SI_LAYOUT_2_1,
+                    AV_CH_FRONT_LEFT | AV_CH_FRONT_RIGHT | AV_CH_LOW_FREQUENCY,
+                    FFF3FP_SI_SPEAKER_LOW_FREQUENCY,
+                    "v2 preserves explicit 2.1 FL/FR/LFE layout");
                 TestV1(v1, input);
+                TestV1Resample(v1, input);
+                TestV1FlushReset(v1, input);
             }
             FreeLibrary(real);
         }

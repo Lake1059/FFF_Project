@@ -296,7 +296,8 @@ int MarkerLevel(const std::vector<std::uint8_t>& payload,
 }
 
 bool VerifyTapMarker(const std::vector<std::uint8_t>& payload,
-    const FFF3FPAudioTapBlock& block, const char* const label, int& markerSecond) {
+    const FFF3FPAudioTapBlock& block, const char* const label, int& markerSecond,
+    const std::int64_t expectedOffset100ns = 0) {
     const auto level = MarkerLevel(payload, block);
     if (level == -1) return true;
     if (level == -2) {
@@ -308,9 +309,10 @@ bool VerifyTapMarker(const std::vector<std::uint8_t>& payload,
     const double start = static_cast<double>(block.position100ns) / 1.0e7;
     const double end = start + static_cast<double>(block.frames) / block.sampleRate;
     const double radius = static_cast<double>(kMarkerRadiusSamples) / kSampleRate;
+    const double offset = static_cast<double>(expectedOffset100ns) / 1.0e7;
     for (int second = 1; second < static_cast<int>(kDurationSeconds); ++second) {
         if (second % 5 != level) continue;
-        if (start <= second + radius && end >= second - radius) {
+        if (start <= second + offset + radius && end >= second + offset - radius) {
             markerSecond = second;
             return true;
         }
@@ -322,7 +324,7 @@ bool VerifyTapMarker(const std::vector<std::uint8_t>& payload,
 }
 
 bool ScanTapUntilSourceMarker(FFF3FPHandle player, const std::uint64_t expectedGeneration,
-    const char* const label, const int timeoutMs) {
+    const char* const label, const int timeoutMs, const std::int64_t expectedOffset100ns = 0) {
     std::vector<std::uint8_t> payload(kTapReadCapacityBytes);
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
     while (Clock::now() < deadline) {
@@ -330,7 +332,7 @@ bool ScanTapUntilSourceMarker(FFF3FPHandle player, const std::uint64_t expectedG
         if (TryReadTapBlock(player, payload, block, label) &&
             block.generation == expectedGeneration) {
             int second = -1;
-            if (!VerifyTapMarker(payload, block, label, second)) return false;
+            if (!VerifyTapMarker(payload, block, label, second, expectedOffset100ns)) return false;
             if (second >= 0) {
                 std::printf("source-marker %s second=%d position=%lld frames=%u bytes=%u\n",
                     label, second, static_cast<long long>(block.position100ns),
@@ -613,6 +615,8 @@ bool ChangeExternalAudioWhilePlayingAndVerify(FFF3FPHandle player, Action action
         std::fprintf(stderr, "%s: position did not continue advancing\n", label);
         return false;
     }
+    if (!ScanTapUntilSourceMarker(player, progressed.timelineGeneration, label, 7000,
+        externalAudio ? externalOffset100ns : 0)) return false;
     std::printf("%s position=%lld->%lld generation=%llu->%llu external=%u offset=%lld\n",
         label, static_cast<long long>(before.position100ns),
         static_cast<long long>(progressed.position100ns),
@@ -724,6 +728,16 @@ int main() {
         return 1;
     }
 
+    // Keep the real tap enabled for the external-track phase. Its timestamps must
+    // include only the explicit external media mapping, never the session output
+    // delay that is being exercised while this track is active.
+    result = FFF3FP_EnableAudioTap(player.Get(), &tapConfig);
+    if (result != FFFResult::Success) {
+        std::fprintf(stderr, "FFF3FP_EnableAudioTap for external track failed: %d\n",
+            static_cast<int>(result));
+        return 1;
+    }
+
     constexpr std::int64_t firstExternalOffset = 120 * kTicksPerMillisecond;
     constexpr std::int64_t replacementExternalOffset = -80 * kTicksPerMillisecond;
     constexpr std::int64_t firstChangedOffset = -30 * kTicksPerMillisecond;
@@ -808,6 +822,8 @@ int main() {
             static_cast<long long>(resumed.audioDelay100ns));
         return 1;
     }
+    if (!ScanTapUntilSourceMarker(handle, resumed.timelineGeneration,
+        "external-audio-delay-keeps-tap-on-media-axis", 7000, pausedExternalOffset)) return 1;
 
     if (!ChangeExternalAudioWhilePlayingAndVerify(handle,
         [handle] { return FFF3FP_ClearExternalAudio(handle); },

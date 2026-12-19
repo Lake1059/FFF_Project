@@ -33,18 +33,22 @@ bool SpatialInputHost::Open(const std::string& modulePathUtf8, std::string& erro
             Close();
             return false;
         }
-        api_ = entry(FFF3FP_SI_API_VERSION);
-        if (api_ == nullptr) {
+        const auto* const candidate = entry(FFF3FP_SI_API_VERSION);
+        if (candidate == nullptr) {
             error = "The spatial input module refused the host API version.";
             Close();
             return false;
         }
-        if (api_->size < sizeof(FFF3FP_SpatialInputApi) ||
-            api_->version != FFF3FP_SI_API_VERSION) {
+        if (candidate->size < sizeof(FFF3FP_SpatialInputApi) ||
+            candidate->version != FFF3FP_SI_API_VERSION) {
             error = "The spatial input module reported an incompatible ABI.";
             Close();
             return false;
         }
+        // Do not publish an unvalidated table: Close() interprets callbacks from
+        // api_, and a truncated or foreign-version table cannot safely provide
+        // its destroy pointer.
+        api_ = candidate;
         if (api_->is_authorized == nullptr || api_->open_stream == nullptr ||
             api_->push_packet == nullptr || api_->read_frame == nullptr ||
             api_->close_stream == nullptr) {

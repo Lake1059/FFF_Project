@@ -32,18 +32,22 @@ bool LicensedSpatialHost::Open(const std::string& modulePathUtf8, std::string& e
             Close();
             return false;
         }
-        api_ = entry(FFF3FP_LS_API_VERSION);
-        if (api_ == nullptr) {
+        const auto* const candidate = entry(FFF3FP_LS_API_VERSION);
+        if (candidate == nullptr) {
             error = "The licensed spatial module refused the host API version.";
             Close();
             return false;
         }
-        if (api_->size < sizeof(FFF3FP_LicensedSpatialApi) ||
-            api_->version != FFF3FP_LS_API_VERSION) {
+        if (candidate->size < sizeof(FFF3FP_LicensedSpatialApi) ||
+            candidate->version != FFF3FP_LS_API_VERSION) {
             error = "The licensed spatial module reported an incompatible ABI.";
             Close();
             return false;
         }
+        // Do not publish an unvalidated table: Close() interprets callbacks from
+        // api_, and a truncated or foreign-version table cannot safely provide
+        // its destroy pointer.
+        api_ = candidate;
         if (api_->is_authorized == nullptr || api_->open_stream == nullptr ||
             api_->decode_render == nullptr || api_->close_stream == nullptr) {
             error = "The licensed spatial module is missing a required entry point.";

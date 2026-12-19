@@ -372,14 +372,12 @@ struct FFF3FPSnapshot {
     // path reported by iamfBinaural). Appended at the end for the offset
     // reason above.
     std::uint32_t audioBinaural;
-    // Audio position offset in 100ns units applied to the internal (muxed) audio
-    // track's timestamps before they are queued: positive = audio plays later than
-    // video (lip-sync correction). It is the internal-track counterpart of
-    // externalAudioOffset100ns, which covers the externally loaded track; the two are
-    // mutually exclusive because exactly one owner supplies any given audio frame, so
-    // they never add up on the same frame. Set via FFF3FP_SetAudioDelay; survives
-    // Close/Open (only Destroy+Create resets it). Appended at the end for the offset
-    // reason above.
+    // Audio output position offset in 100ns units: positive = audio plays later than
+    // video (lip-sync correction). It applies to whichever audio owner is active;
+    // externalAudioOffset100ns remains the separate source-to-main-media mapping for
+    // an externally loaded track, and is kept off the AI tap. Set via
+    // FFF3FP_SetAudioDelay; survives Close/Open (only Destroy+Create resets it).
+    // Appended at the end for the offset reason above.
     std::int64_t audioDelay100ns;
     // Upload-path cost split. videoUpload100ns covers the whole upload step,
     // which turned out to be three different costs sharing one number:
@@ -1128,8 +1126,9 @@ FFF3FP_API FFFResult FFF3FP_LoadExternalAudio(FFF3FPHandle player,
 FFF3FP_API FFFResult FFF3FP_ClearExternalAudio(FFF3FPHandle player) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetExternalAudioOffset(FFF3FPHandle player,
     std::int64_t offset100ns) noexcept;
-// Audio delay for the embedded audio track: positive = audio plays later than the
-// video (lip-sync correction). Bounded to ±10 minutes. Session-level preference
+// Audio output delay for the active audio track: positive = audio plays later than the
+// video (lip-sync correction), including an external track. Bounded to ±10 minutes.
+// Session-level preference
 // (persists across media); see PlayerSession::SetAudioDelay for the mechanics.
 FFF3FP_API FFFResult FFF3FP_SetAudioDelay(FFF3FPHandle player,
     std::int64_t delay100ns) noexcept;
@@ -2215,7 +2214,7 @@ FFF3FP_API FFFResult FFF3FP_SetViewRotation(FFF3FPHandle player,
 FFF3FP_API FFFResult FFF3FP_GetViewRotation(FFF3FPHandle player,
     std::uint32_t* quarterTurnsClockwise) noexcept;
 
-// --- Audio delay for the embedded audio track -------------------------------
+// --- Audio output delay for the active audio track ---------------------------
 //
 // The entry point is appended after the v16 surface, like the VSR and view-rotation
 // exports above: resolve it dynamically (GetProcAddress) and treat it as absent as a
@@ -2225,7 +2224,8 @@ FFF3FP_API FFFResult FFF3FP_GetViewRotation(FFF3FPHandle player,
 // sizeof(FFF3FPSnapshot). The snapshot version is independent of PlayerApiVersion
 // and changes when the snapshot grows. Older layout support is explicit.
 //
-// Positive = audio plays later than the video (lip-sync correction). Bounded to
+// Positive = audio plays later than the video (lip-sync correction), including when
+// an external track owns the audio. Bounded to
 // +/- 10 minutes; outside that bound, or called outside Ready/Playing/Paused/Ended, the
 // call is rejected and nothing changes. Session-level preference: DoClose does
 // not clear it, so it survives Close/Open. On success the kernel re-seeks the

@@ -14469,9 +14469,11 @@ void PlayerSession::QueueAudioFrame(AVFrame* frame, AVFormatContext* owner, cons
         tapPosition = sourcePosition;
         if (owner == externalFormat_) {
             // External-track offset is part of that track's media mapping and
-            // therefore remains visible to both playback and the AI tap.
+            // therefore remains visible to the AI tap. The session audio delay
+            // is output compensation, so it belongs only to the renderer axis.
             position += externalAudioOffset100ns_;
             tapPosition += externalAudioOffset100ns_;
+            position = SaturatingAddInt64(position, audioDelay100ns_);
         }
         // The internal track -- plain decode and the IAMF-rendered frames, which are
         // both queued with owner == format_ -- gets the session delay instead. Chosen
@@ -15956,7 +15958,16 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     else
         PublishSnapshot();
     if (externalFormat_ && externalAudioStream_ >= 0) {
-        auto externalPosition = std::max<std::int64_t>(0, position - externalAudioOffset100ns_);
+        // externalAudioOffset maps the external media onto the main timeline;
+        // audioDelay is an independent output compensation. Both are already
+        // present in external QueueAudioFrame presentation positions, so undo
+        // both when converting the current presentation position back to the
+        // external source timestamp. The tap keeps only the media mapping and
+        // therefore never sees audioDelay.
+        const auto externalPresentationOffset = SaturatingAddInt64(
+            externalAudioOffset100ns_, audioDelay100ns_);
+        auto externalPosition = std::max<std::int64_t>(0,
+            SaturatingSubInt64(position, externalPresentationOffset));
         auto* stream = externalFormat_->streams[externalAudioStream_];
         auto externalTimestamp = av_rescale_q(externalPosition + TimelineOrigin100ns(externalFormat_),
             AVRational{1, static_cast<int>(TicksPerSecond)}, stream->time_base);

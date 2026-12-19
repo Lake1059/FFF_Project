@@ -298,6 +298,19 @@ void DownmixSpeaker(SpatialRenderBuffer& output, const LayoutDefinition& target,
             else
                 AddToSpeaker(output, target, SpeakerId::FrontRight, source, frames, gain * 0.70710678f);
             return;
+        case SpeakerId::BackCenter:
+            // 6.1 carries a single back-center channel, while 7.1 and the
+            // immersive layouts expose a back-left/back-right pair. Preserve
+            // the source instead of dropping it on the Auto/Upmix path.
+            if (FindSpeaker(target, SpeakerId::BackLeft) >= 0 ||
+                FindSpeaker(target, SpeakerId::BackRight) >= 0) {
+                AddPairs(output, target, SpeakerId::BackLeft, SpeakerId::BackRight,
+                    source, frames, gain);
+            } else {
+                AddPairs(output, target, SpeakerId::FrontLeft, SpeakerId::FrontRight,
+                    source, frames, gain * 0.5f);
+            }
+            return;
         default:
             break;
     }
@@ -1466,7 +1479,8 @@ bool SpatialEngine::RenderBed(const SpatialElement& element, SpatialRenderBuffer
         const auto targetIndex = FindSpeaker(target, speaker);
         if (targetIndex >= 0) {
             AddChannel(output, static_cast<std::uint32_t>(targetIndex), source, output.Frames(), gain);
-        } else if (policy == BedPolicy::Downmix || policy == BedPolicy::Auto) {
+        } else if (policy == BedPolicy::Downmix || policy == BedPolicy::Auto ||
+            (policy == BedPolicy::Upmix && speaker == SpeakerId::BackCenter)) {
             DownmixSpeaker(output, target, speaker, source, output.Frames(), gain);
         } else if (policy == BedPolicy::Direct) {
             const auto nearest = FindNearest(target, speaker);
@@ -1531,7 +1545,12 @@ bool SpatialEngine::RenderHoa(const SpatialElement& element, SpatialRenderBuffer
         return false;
     }
     if (element.hoaNormalization == HoaNormalization::FuMa) {
-        error = "SpatialEngine: FuMa HOA normalization is not implemented";
+        error = "SpatialEngine: FuMa HOA requires explicit conversion to ACN/SN3D or ACN/N3D";
+        return false;
+    }
+    if (element.hoaNormalization != HoaNormalization::SN3D &&
+        element.hoaNormalization != HoaNormalization::N3D) {
+        error = "SpatialEngine: unknown HOA normalization";
         return false;
     }
 

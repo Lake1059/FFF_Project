@@ -303,6 +303,65 @@ void TestHoaBasisRegression() {
         "FuMa HOA is rejected explicitly");
 }
 
+void TestHoaGoldenDirections() {
+    // Independent numeric oracle, not another copy of HoaBasis. The mono FC
+    // probe plus listener pose evaluates the six axes and opposite cube corners
+    // through Process -> RenderHoa, including the production rotation path.
+    struct Golden {
+        float yaw, pitch;
+        std::array<float, 9> sn3d;
+    };
+    constexpr float a = 0.5773502692f; // 1/sqrt(3)
+    constexpr float b = 0.8660254038f; // sqrt(3)/2
+    const Golden cases[] = {
+        {0, 0, {1, 0, 0, 1, 0, 0, -0.5f, 0, b}},       // front
+        {180, 0, {1, 0, 0, -1, 0, 0, -0.5f, 0, b}},    // back
+        {90, 0, {1, -1, 0, 0, 0, 0, -0.5f, 0, -b}},   // right
+        {-90, 0, {1, 1, 0, 0, 0, 0, -0.5f, 0, -b}},   // left
+        {0, 90, {1, 0, 1, 0, 0, 0, 1, 0, 0}},         // up
+        {0, -90, {1, 0, -1, 0, 0, 0, 1, 0, 0}},       // down
+        {45, 35.26438968f, {1, -a, a, a, -a, -a, 0, a, 0}},
+        {-135, -35.26438968f, {1, a, -a, -a, -a, -a, 0, a, 0}},
+    };
+    for (const auto normalization : {HoaNormalization::SN3D, HoaNormalization::N3D}) {
+        SpatialEngine engine;
+        std::string error;
+        Check(engine.Configure(Config(LayoutId::Mono, 1), error), "configure HOA golden probe");
+        // Each sample excites a different ACN component, so all 0..8 traverse
+        // the real renderer without coupling the expected values to its helper.
+        std::vector<std::vector<float>> impulse(9, std::vector<float>(9, 0.0f));
+        for (unsigned c = 0; c < 9; ++c) impulse[c][c] = 1.0f;
+        BedFixture fixture(LayoutId::Unknown, impulse, 9);
+        auto& hoa = fixture.frame.elements.front();
+        hoa.type = ElementType::Hoa;
+        hoa.hoaOrder = 2;
+        hoa.hoaNormalization = normalization;
+        for (const auto& golden : cases) {
+            Check(engine.SetMonitorRotation(golden.yaw, golden.pitch, 0, error),
+                "set HOA golden direction");
+            SpatialRenderBuffer output;
+            const bool rendered = engine.Process(fixture.frame, output, error, false);
+            Check(rendered, "render HOA golden direction");
+            if (!rendered || output.Channels() != 1 || output.Frames() != 9) continue;
+            for (unsigned c = 0; c < 9; ++c) {
+                const float scale = normalization == HoaNormalization::SN3D ? 1.0f :
+                    c == 0 ? 1.0f : c < 4 ? 1.7320508076f : 2.2360679775f;
+                Check(Near(output.Plane(0)[c], golden.sn3d[c] * scale, 2.0e-5f),
+                    "HOA axis/diagonal/antipodal numeric golden ACN0..8");
+            }
+        }
+        for (const auto unsupported : {HoaNormalization::FuMa,
+            static_cast<HoaNormalization>(99)}) {
+            hoa.hoaNormalization = unsupported;
+            SpatialRenderBuffer output;
+            Check(!engine.Process(fixture.frame, output, error, false) && !error.empty(),
+                "unsupported HOA convention rejected by monitor entry");
+            Check(!SpatialEngine::RenderProgrammeReference(fixture.frame, output, error),
+                "unsupported HOA convention rejected by programme entry");
+        }
+    }
+}
+
 void TestBinauralHeadphone() {
     SpatialEngine engine;
     std::string error;
@@ -1431,6 +1490,42 @@ void TestBedPolicyOverride() {
     Check(output.Plane(1)[0] < 0.1f, "direct center does not fold to the right");
 }
 
+void TestBackCenterAutoUpmixMarker() {
+    std::printf("[spatial-engine-test] MARKER backcenter-auto-upmix-6_1\n");
+    const LayoutId targets[] = {LayoutId::Layout7_1, LayoutId::Layout7_1_4};
+    for (const auto layout : targets) {
+        SpatialEngine engine;
+        std::string error;
+        const auto channels = GetLayout(layout).channels;
+        Check(engine.Configure(Config(layout, channels), error),
+            "marker configure BackCenter Auto upmix");
+
+        // Layout6_1 order: FL, FR, FC, LFE, BC, SL, SR. Isolate BC so a
+        // silent result proves the missing upmix mapping.
+        BedFixture fixture(LayoutId::Layout6_1,
+            {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}, 8);
+        SpatialRenderBuffer output;
+        Check(engine.Process(fixture.frame, output, error),
+            "marker process BackCenter Auto upmix");
+
+        int backLeft = -1;
+        int backRight = -1;
+        const auto& target = GetLayout(layout);
+        for (std::uint32_t channel = 0; channel < target.channels; ++channel) {
+            if (target.speakers[channel] == SpeakerId::BackLeft) backLeft = static_cast<int>(channel);
+            if (target.speakers[channel] == SpeakerId::BackRight) backRight = static_cast<int>(channel);
+        }
+        Check(backLeft >= 0 && backRight >= 0,
+            "marker target exposes BackLeft and BackRight");
+        if (backLeft >= 0 && backRight >= 0) {
+            Check(Near(output.Plane(static_cast<std::uint32_t>(backLeft))[0], 0.70710678f),
+                "marker BackCenter reaches BackLeft");
+            Check(Near(output.Plane(static_cast<std::uint32_t>(backRight))[0], 0.70710678f),
+                "marker BackCenter reaches BackRight");
+        }
+    }
+}
+
 void TestMonoMonitor() {
     SpatialEngine engine;
     std::string error;
@@ -1682,6 +1777,8 @@ int main() {
     TestObjectPanning();
     TestPreSpatializedBed();
     TestHoaDecode();
+    TestHoaBasisRegression();
+    TestHoaGoldenDirections();
     TestBinauralHeadphone();
     TestParametricDirectionCues();
     TestSpatialSceneFallback();
@@ -1706,6 +1803,7 @@ int main() {
     TestPhysicalProcessingOwnership();
     TestLimiter();
     TestBedPolicyOverride();
+    TestBackCenterAutoUpmixMarker();
     TestMonoMonitor();
     TestObjectWidthScale();
     TestSixtyFourElements();

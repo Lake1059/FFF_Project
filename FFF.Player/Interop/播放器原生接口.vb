@@ -325,7 +325,7 @@ Friend Module 原生IAMF声场系统
             Case 三点一点二 : Return "3.1.2"
             Case 单声道 : Return "1.0"
             Case 九点一点六可替 : Return "9.1.6"
-            Case 七点一点五点四 : Return "7.1.5.4"
+            Case 七点一点五点四 : Return "7.1.6"
             Case Else : Return String.Empty
         End Select
     End Function

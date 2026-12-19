@@ -5,12 +5,63 @@
 #include "3FP/Api/FFF.Player.LicensedSpatial.h"
 #include "3FP/Api/FFF.Player.SpatialInput.h"
 
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <new>
 
 namespace {
+struct ShortApiHeader {
+    std::uint32_t size;
+    std::uint32_t version;
+};
+
+void* gShortApiAllocation = nullptr;
+std::uint32_t gWrongVersionDestroyCalls = 0;
+int gWrongVersionContext = 0;
+
+bool MockModeIs(const char* const expected) noexcept {
+    char mode[64]{};
+    const auto length = GetEnvironmentVariableA("FFF3FP_SPATIAL_MOCK_ABI_MODE",
+        mode, static_cast<DWORD>(sizeof(mode)));
+    return length > 0 && length < sizeof(mode) && std::strcmp(mode, expected) == 0;
+}
+
+const ShortApiHeader* ShortApi(const std::uint32_t version) noexcept {
+    if (gShortApiAllocation == nullptr) {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const auto pageSize = static_cast<std::size_t>(info.dwPageSize);
+        auto* allocation = static_cast<std::uint8_t*>(VirtualAlloc(nullptr,
+            pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (allocation == nullptr) return nullptr;
+        DWORD oldProtection = 0;
+        if (!VirtualProtect(allocation + pageSize, pageSize, PAGE_NOACCESS,
+                &oldProtection)) {
+            VirtualFree(allocation, 0, MEM_RELEASE);
+            return nullptr;
+        }
+        gShortApiAllocation = allocation;
+    }
+
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto pageSize = static_cast<std::size_t>(info.dwPageSize);
+    auto* const header = reinterpret_cast<ShortApiHeader*>(
+        static_cast<std::uint8_t*>(gShortApiAllocation) + pageSize - sizeof(ShortApiHeader));
+    header->size = sizeof(ShortApiHeader);
+    header->version = version;
+    return header;
+}
+
+void WrongVersionDestroy(void*) noexcept {
+    ++gWrongVersionDestroyCalls;
+}
+
 struct MockStream {
     FFF3FP_LSStreamDesc desc{};
     float left[480]{};
@@ -93,6 +144,14 @@ const FFF3FP_LicensedSpatialApi kApi{
     CloseStream,
     Destroy,
 };
+
+FFF3FP_LicensedSpatialApi kWrongVersionLicensedApi = [] {
+    auto api = kApi;
+    api.version = FFF3FP_LS_API_VERSION + 1;
+    api.context = &gWrongVersionContext;
+    api.destroy = WrongVersionDestroy;
+    return api;
+}();
 
 // ---- v2 input-only mock ------------------------------------------------
 struct MockInputStream {
@@ -225,16 +284,43 @@ const FFF3FP_SpatialInputApi kInputApi{
     SI_CloseStream,
     SI_Destroy,
 };
+
+FFF3FP_SpatialInputApi kWrongVersionInputApi = [] {
+    auto api = kInputApi;
+    api.version = FFF3FP_SI_API_VERSION + 1;
+    api.context = &gWrongVersionContext;
+    api.destroy = WrongVersionDestroy;
+    return api;
+}();
 } // namespace
 
 extern "C" __declspec(dllexport) const FFF3FP_LicensedSpatialApi*
 FFF3FP_GetLicensedSpatialApi(const std::uint32_t hostVersion) {
     if (hostVersion != FFF3FP_LS_API_VERSION) return nullptr;
+    if (MockModeIs("licensed-short"))
+        return reinterpret_cast<const FFF3FP_LicensedSpatialApi*>(ShortApi(FFF3FP_LS_API_VERSION));
+    if (MockModeIs("licensed-version")) return &kWrongVersionLicensedApi;
     return &kApi;
 }
 
 extern "C" __declspec(dllexport) const FFF3FP_SpatialInputApi*
 FFF3FP_GetSpatialInputApi(const std::uint32_t hostVersion) {
     if (hostVersion != FFF3FP_SI_API_VERSION) return nullptr;
+    if (MockModeIs("spatial-input-short"))
+        return reinterpret_cast<const FFF3FP_SpatialInputApi*>(ShortApi(FFF3FP_SI_API_VERSION));
+    if (MockModeIs("spatial-input-version")) return &kWrongVersionInputApi;
     return &kInputApi;
+}
+
+extern "C" __declspec(dllexport) std::uint32_t
+FFF3FP_MockWrongVersionDestroyCalls() {
+    return gWrongVersionDestroyCalls;
+}
+
+BOOL WINAPI DllMain(HINSTANCE, const DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_DETACH && gShortApiAllocation != nullptr) {
+        VirtualFree(gShortApiAllocation, 0, MEM_RELEASE);
+        gShortApiAllocation = nullptr;
+    }
+    return TRUE;
 }
