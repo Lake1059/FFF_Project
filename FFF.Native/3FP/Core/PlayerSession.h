@@ -284,9 +284,11 @@ public:
     // Passthrough keeps the FFmpeg audio decoder open but never feeds it. When a
     // tap is installed, this pushes each parsed access unit through that same
     // decoder and hands the PCM to the tap only, so AI subtitles work on the
-    // bitstream route. Worker thread only (HandlePassthroughPacket).
+    // bitstream route. `tapPosition100ns` stays on source media time while
+    // `position100ns` may include the renderer's audio delay. Worker thread only
+    // (HandlePassthroughPacket).
     void FeedAsrShadow(const std::uint8_t* data, std::size_t size,
-        std::int64_t position100ns) noexcept;
+        std::int64_t position100ns, std::int64_t tapPosition100ns) noexcept;
     FFFResult ReadAudioTap(void* dst, std::uint32_t capacity,
         FFF3FPAudioTapBlock* block) const noexcept;
     bool IsAudioTapReadingAhead() const noexcept;
@@ -785,6 +787,8 @@ private:
     void ResetTempo(std::int64_t position100ns) noexcept;
     FFFResult TempoAudio(AVFrame* frame, std::int64_t position100ns,
         std::int64_t timestampResolution100ns = 0) noexcept;
+    FFFResult TempoAudio(AVFrame* frame, std::int64_t position100ns,
+        std::int64_t timestampResolution100ns, std::int64_t tapPosition100ns) noexcept;
     bool EnsureSpatialAudioBridge(std::string& error) noexcept;
     void ReleaseSpatialAudioBridge() noexcept;
     void PublishSpatialMeter() noexcept;

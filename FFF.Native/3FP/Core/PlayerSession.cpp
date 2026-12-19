@@ -2847,7 +2847,7 @@ void PlayerSession::DrainInternalAudio() noexcept {
         FinalizeProgramme(true);
         audioOutputFinalizationStarted_ = true;
         if (audioRenderer_ != nullptr && tempoGraph_ != nullptr) {
-            const auto result = TempoAudio(nullptr, 0);
+            const auto result = TempoAudio(nullptr, 0, 0, 0);
             if (result != FFFResult::Success) {
                 Fail(result, "Could not signal end of tempo audio.", "audio-drain");
                 return;
@@ -5745,6 +5745,11 @@ void PlayerSession::PublishSpatialMeter() noexcept {
 
 FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
     const std::int64_t timestampResolution) noexcept {
+    return TempoAudio(frame, position, timestampResolution, position);
+}
+
+FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
+    const std::int64_t timestampResolution, const std::int64_t tapPosition) noexcept {
     if (tempoOutputPending_ && frame != nullptr) {
         // A caller must resume sink output before feeding another source frame;
         // otherwise a long atempo burst would migrate into the filter graph.
@@ -5758,8 +5763,8 @@ FFFResult PlayerSession::TempoAudio(AVFrame* frame, const std::int64_t position,
     // bed routing. Stereo sources and pre-spatialized module frames stay on the
     // legacy path; a stereo endpoint is the automatic binaural target.
     const auto handoff = FFFPlayer::AudioPipeline::PreparePcm(frame,
-        [this, position](const AVFrame* source) noexcept {
-            if (asrTapWorker_) asrTapWorker_->Produce(source, position);
+        [this, tapPosition](const AVFrame* source) noexcept {
+            if (asrTapWorker_) asrTapWorker_->Produce(source, tapPosition);
         },
         [this, position](AVFrame* source) noexcept -> AVFrame* {
             std::string spatialError;
@@ -6063,7 +6068,7 @@ void PlayerSession::DisableAudioTap() noexcept {
 }
 
 void PlayerSession::FeedAsrShadow(const std::uint8_t* const data, const std::size_t size,
-    const std::int64_t position100ns) noexcept {
+    const std::int64_t position100ns, const std::int64_t tapPosition100ns) noexcept {
     // Passthrough has no normal PCM handoff through TempoAudio.
     // While a tap is installed and the bitstream lane is engaged, run the SAME
     // parsed access unit through the playback decoder and hand the frames to the
@@ -6076,12 +6081,14 @@ void PlayerSession::FeedAsrShadow(const std::uint8_t* const data, const std::siz
     packet.data = const_cast<std::uint8_t*>(data);
     packet.size = static_cast<int>(size);
     // The decoder wants the stream time base (the normal decode path feeds it
-    // that way). position100ns is exactly what the parser produced, converted
-    // back, so a later fallback drain sees continuous timestamps.
+    // that way). Use the source axis for the shadow decoder, keeping renderer
+    // delay out of the timestamps that the AI tap observes.
+    const auto sourcePosition100ns = tapPosition100ns != AV_NOPTS_VALUE
+        ? tapPosition100ns : position100ns;
     auto packetPts = AV_NOPTS_VALUE;
-    if (position100ns != AV_NOPTS_VALUE && format_ != nullptr && audioStream_ >= 0 &&
+    if (sourcePosition100ns != AV_NOPTS_VALUE && format_ != nullptr && audioStream_ >= 0 &&
         audioStream_ < static_cast<std::int32_t>(format_->nb_streams)) {
-        packetPts = av_rescale_q(position100ns,
+        packetPts = av_rescale_q(sourcePosition100ns,
             AVRational{1, static_cast<int>(TicksPerSecond)},
             format_->streams[audioStream_]->time_base);
     }
@@ -6104,6 +6111,7 @@ void PlayerSession::FeedAsrShadow(const std::uint8_t* const data, const std::siz
             return;
         }
     }
+    auto nextPosition100ns = sourcePosition100ns;
     while (true) {
         const auto received = avcodec_receive_frame(audioDecoder_, audioDecodeFrame_);
         if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) break;
@@ -6112,9 +6120,24 @@ void PlayerSession::FeedAsrShadow(const std::uint8_t* const data, const std::siz
             break;
         }
         asrShadowErrors_ = 0;
+        auto framePosition100ns = nextPosition100ns;
+        if (audioDecodeFrame_->best_effort_timestamp != AV_NOPTS_VALUE) {
+            const auto decodedPosition = StreamTimestampPosition100ns(format_, audioStream_,
+                audioDecodeFrame_->best_effort_timestamp);
+            if (decodedPosition != AV_NOPTS_VALUE) framePosition100ns = decodedPosition;
+        }
+        if (framePosition100ns == AV_NOPTS_VALUE) framePosition100ns = position100ns;
         // Same call the PCM route makes: raw decoded bed, before any bed route /
-        // fold-down / resample, with the session-computed media position.
-        asrTapWorker_->Produce(audioDecodeFrame_, position100ns);
+        // fold-down / resample, on source media time. Decoders may emit several
+        // frames for one access unit or emit it after look-ahead; advance by the
+        // decoded frame's own timestamp/sample count instead of reusing packet PTS.
+        asrTapWorker_->Produce(audioDecodeFrame_, framePosition100ns);
+        if (framePosition100ns != AV_NOPTS_VALUE && audioDecodeFrame_->sample_rate > 0) {
+            nextPosition100ns = SaturatingAddInt64(framePosition100ns,
+                av_rescale_q(audioDecodeFrame_->nb_samples,
+                    AVRational{1, audioDecodeFrame_->sample_rate},
+                    AVRational{1, static_cast<int>(TicksPerSecond)}));
+        }
     }
 }
 
@@ -12453,11 +12476,15 @@ bool PlayerSession::PackPassthroughAccessUnit(const std::uint8_t* frameData,
     const int frameSize, const std::int64_t parserPts,
     const std::int64_t packetDuration) noexcept {
     if (frameData == nullptr || frameSize <= 0) return true;
-    auto position100ns = AV_NOPTS_VALUE;
+    auto sourcePosition100ns = AV_NOPTS_VALUE;
     if (parserPts != AV_NOPTS_VALUE) {
-        position100ns = StreamTimestampPosition100ns(format_, audioStream_, parserPts);
-        if (position100ns != AV_NOPTS_VALUE) position100ns += audioDelay100ns_;
+        sourcePosition100ns = StreamTimestampPosition100ns(format_, audioStream_, parserPts);
     }
+    // The bitstream renderer follows the delayed playback timeline, while the
+    // shadow decoder/tap remains on the source media timeline. Keep these axes
+    // separate so changing audioDelay cannot move AI timestamps.
+    auto position100ns = sourcePosition100ns;
+    if (position100ns != AV_NOPTS_VALUE) position100ns += audioDelay100ns_;
     if (ptLane_.Armed()) {
         if (!EngagePassthrough(frameData, static_cast<std::uint32_t>(frameSize))) {
             AVPacket decoded{};
@@ -12505,7 +12532,8 @@ bool PlayerSession::PackPassthroughAccessUnit(const std::uint8_t* frameData,
         (void)audioRenderer_->EnqueueBitstream(ptBurstBuffer_.data(), burstSize,
             burstPts, burstDuration);
     }
-    FeedAsrShadow(frameData, static_cast<std::size_t>(frameSize), position100ns);
+    FeedAsrShadow(frameData, static_cast<std::size_t>(frameSize), position100ns,
+        sourcePosition100ns);
     return true;
 }
 
@@ -14432,10 +14460,19 @@ void PlayerSession::QueueAudioFrame(AVFrame* frame, AVFormatContext* owner, cons
     // while preroll is preparing its first picture.
     auto* stream = owner->streams[streamIndex];
     const auto pts = frame->best_effort_timestamp == AV_NOPTS_VALUE ? frame->pts : frame->best_effort_timestamp;
+    auto sourcePosition = AV_NOPTS_VALUE;
     auto position = AV_NOPTS_VALUE;
+    auto tapPosition = AV_NOPTS_VALUE;
     if (pts != AV_NOPTS_VALUE) {
-        position = StreamTimestampPosition100ns(owner, streamIndex, pts);
-        if (owner == externalFormat_) position += externalAudioOffset100ns_;
+        sourcePosition = StreamTimestampPosition100ns(owner, streamIndex, pts);
+        position = sourcePosition;
+        tapPosition = sourcePosition;
+        if (owner == externalFormat_) {
+            // External-track offset is part of that track's media mapping and
+            // therefore remains visible to both playback and the AI tap.
+            position += externalAudioOffset100ns_;
+            tapPosition += externalAudioOffset100ns_;
+        }
         // The internal track -- plain decode and the IAMF-rendered frames, which are
         // both queued with owner == format_ -- gets the session delay instead. Chosen
         // by owner, so a frame is never shifted by both knobs. Applied before the
@@ -14449,7 +14486,7 @@ void PlayerSession::QueueAudioFrame(AVFrame* frame, AVFormatContext* owner, cons
     }
     ++snapshot_.decodedAudioFrames;
     const auto timestampResolution = av_rescale_q(1, stream->time_base, AVRational{1, TicksPerSecond});
-    const auto result = TempoAudio(frame, position, timestampResolution);
+    const auto result = TempoAudio(frame, position, timestampResolution, tapPosition);
     if (result == FFFResult::Success && owner == format_) internalAudioDecodeErrorCount_ = 0;
     if (result != FFFResult::Success) {
         if (owner == format_) {
@@ -14751,7 +14788,7 @@ void PlayerSession::PumpExternalAudio() noexcept {
         FinalizeProgramme(true);
         audioOutputFinalizationStarted_ = true;
         if (audioRenderer_ != nullptr && tempoGraph_ != nullptr) {
-            const auto tempoResult = TempoAudio(nullptr, 0);
+            const auto tempoResult = TempoAudio(nullptr, 0, 0, 0);
             if (tempoResult != FFFResult::Success) {
                 Fail(tempoResult, "Could not signal end of external tempo audio.", "external-audio");
                 return;

@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "3FP/Api/FFF.Player.Api.h"
+#include "3FP/Api/FFF.Player.AudioTap.h"
 
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,9 @@ constexpr std::uint32_t kDurationSeconds = 30;
 constexpr std::int64_t kTicksPerMillisecond = 10000;
 constexpr std::int64_t kOneSecond = 10'000'000;
 constexpr std::int64_t kPositionTolerance = 400 * kTicksPerMillisecond;
+constexpr std::uint32_t kTapRingCapacityBytes = 8u * 1024u * 1024u;
+constexpr std::uint32_t kTapReadCapacityBytes = 2u * 1024u * 1024u;
+constexpr std::uint32_t kMarkerRadiusSamples = 720; // 30 ms window centred on each second
 
 void AppendU16(std::vector<std::uint8_t>& bytes, const std::uint16_t value) {
     bytes.push_back(static_cast<std::uint8_t>(value));
@@ -65,8 +69,22 @@ std::vector<std::uint8_t> MakePcmWave() {
     constexpr double kAmplitude = 8000.0;
     constexpr double kTwoPi = 6.28318530717958647692;
     for (std::uint32_t frame = 0; frame < kSampleRate * kDurationSeconds; ++frame) {
+        // Each whole second carries a short, louder burst whose level encodes the
+        // second modulo five. The tap regression decodes this marker from the
+        // payload to prove its timestamp still identifies the source sample even
+        // while playback rate or renderer delay changes.
+        const auto markerSecond = (static_cast<std::int64_t>(frame) + kSampleRate / 2) /
+            kSampleRate;
+        const auto markerDistance = static_cast<std::int64_t>(frame) -
+            markerSecond * kSampleRate;
+        auto amplitude = kAmplitude;
+        if (markerSecond >= 1 && markerSecond < kDurationSeconds &&
+            markerDistance >= -static_cast<std::int64_t>(kMarkerRadiusSamples) &&
+            markerDistance < static_cast<std::int64_t>(kMarkerRadiusSamples)) {
+            amplitude = 14000.0 + static_cast<double>(markerSecond % 5) * 3000.0;
+        }
         const double phase = kTwoPi * kToneHz * frame / kSampleRate;
-        const auto sample = static_cast<std::int16_t>(std::lround(kAmplitude * std::sin(phase)));
+        const auto sample = static_cast<std::int16_t>(std::lround(amplitude * std::sin(phase)));
         const auto pcm = static_cast<std::uint16_t>(sample);
         AppendU16(bytes, pcm);
         AppendU16(bytes, pcm);
@@ -187,6 +205,145 @@ bool ReadSnapshot(FFF3FPHandle player, FFF3FPSnapshot& snapshot, const char* con
     return true;
 }
 
+bool TryReadTapBlock(FFF3FPHandle player, std::vector<std::uint8_t>& payload,
+    FFF3FPAudioTapBlock& block, const char* const where) {
+    const auto read = [&]() {
+        block = {};
+        block.size = sizeof(block);
+        block.version = FFF3FP_AUDIO_TAP_VERSION;
+        return FFF3FP_ReadAudioTap(player, payload.data(),
+            static_cast<std::uint32_t>(payload.size()), &block);
+    };
+
+    auto result = read();
+    if (result == FFFResult::BufferTooSmall && block.requiredBytes > payload.size()) {
+        payload.resize(block.requiredBytes);
+        result = read();
+    }
+    if (result != FFFResult::Success) {
+        std::fprintf(stderr, "%s: FFF3FP_ReadAudioTap failed: %d\n", where,
+            static_cast<int>(result));
+        return false;
+    }
+    return block.bytesWritten != 0;
+}
+
+void DrainAudioTap(FFF3FPHandle player, const char* const where) {
+    std::vector<std::uint8_t> payload(kTapReadCapacityBytes);
+    int emptyReads = 0;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(500);
+    while (Clock::now() < deadline && emptyReads < 3) {
+        FFF3FPAudioTapBlock block{};
+        if (TryReadTapBlock(player, payload, block, where)) {
+            emptyReads = 0;
+        } else {
+            ++emptyReads;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+}
+
+bool WaitForTapGeneration(FFF3FPHandle player, const std::uint64_t minimumGeneration,
+    const int timeoutMs, FFF3FPAudioTapBlock& reached, const char* const label) {
+    std::vector<std::uint8_t> payload(kTapReadCapacityBytes);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (Clock::now() < deadline) {
+        FFF3FPAudioTapBlock block{};
+        if (TryReadTapBlock(player, payload, block, label) &&
+            block.generation >= minimumGeneration) {
+            reached = block;
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::fprintf(stderr, "%s: timed out waiting for tap generation >= %llu\n", label,
+        static_cast<unsigned long long>(minimumGeneration));
+    return false;
+}
+
+int MarkerLevel(const std::vector<std::uint8_t>& payload,
+    const FFF3FPAudioTapBlock& block) {
+    if (block.bytesWritten == 0 || block.frames == 0 || block.channels == 0) return -1;
+    const auto count = static_cast<std::size_t>(block.frames) * block.channels;
+    int peak = 0;
+    if (block.sampleFormat == 1 || block.sampleFormat == 6) { // S16 / S16P
+        if (payload.size() < count * sizeof(std::int16_t)) return -2;
+        const auto* samples = reinterpret_cast<const std::int16_t*>(payload.data());
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto value = samples[index] < 0 ? -static_cast<int>(samples[index])
+                : static_cast<int>(samples[index]);
+            if (value > peak) peak = value;
+        }
+    } else if (block.sampleFormat == 3 || block.sampleFormat == 8) { // FLT / FLTP
+        if (payload.size() < count * sizeof(float)) return -2;
+        const auto* samples = reinterpret_cast<const float*>(payload.data());
+        float peakSample = 0.0f;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto value = samples[index] < 0 ? -samples[index] : samples[index];
+            if (value > peakSample) peakSample = value;
+        }
+        peak = static_cast<int>(peakSample * 32768.0f + 0.5f);
+    } else {
+        return -2;
+    }
+    if (peak < 12000) return -1; // ordinary 1 kHz tone, no marker in this block
+    if (peak < 15500) return 0;
+    if (peak < 18500) return 1;
+    if (peak < 21500) return 2;
+    if (peak < 24500) return 3;
+    if (peak < 30000) return 4;
+    return -2;
+}
+
+bool VerifyTapMarker(const std::vector<std::uint8_t>& payload,
+    const FFF3FPAudioTapBlock& block, const char* const label, int& markerSecond) {
+    const auto level = MarkerLevel(payload, block);
+    if (level == -1) return true;
+    if (level == -2) {
+        std::fprintf(stderr, "%s: unreadable tap marker sampleFormat=%d bytes=%u\n", label,
+            block.sampleFormat, block.bytesWritten);
+        return false;
+    }
+    if (block.sampleRate == 0) return false;
+    const double start = static_cast<double>(block.position100ns) / 1.0e7;
+    const double end = start + static_cast<double>(block.frames) / block.sampleRate;
+    const double radius = static_cast<double>(kMarkerRadiusSamples) / kSampleRate;
+    for (int second = 1; second < static_cast<int>(kDurationSeconds); ++second) {
+        if (second % 5 != level) continue;
+        if (start <= second + radius && end >= second - radius) {
+            markerSecond = second;
+            return true;
+        }
+    }
+    std::fprintf(stderr,
+        "%s: tap marker level=%d reported interval=[%.6f, %.6f]s is not at its source second\n",
+        label, level, start, end);
+    return false;
+}
+
+bool ScanTapUntilSourceMarker(FFF3FPHandle player, const std::uint64_t expectedGeneration,
+    const char* const label, const int timeoutMs) {
+    std::vector<std::uint8_t> payload(kTapReadCapacityBytes);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (Clock::now() < deadline) {
+        FFF3FPAudioTapBlock block{};
+        if (TryReadTapBlock(player, payload, block, label) &&
+            block.generation == expectedGeneration) {
+            int second = -1;
+            if (!VerifyTapMarker(payload, block, label, second)) return false;
+            if (second >= 0) {
+                std::printf("source-marker %s second=%d position=%lld frames=%u bytes=%u\n",
+                    label, second, static_cast<long long>(block.position100ns),
+                    block.frames, block.bytesWritten);
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::fprintf(stderr, "%s: timed out waiting for a source marker in tap payload\n", label);
+    return false;
+}
+
 bool WaitForState(FFF3FPHandle player, const FFF3FPState wanted, const int timeoutMs) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
     while (Clock::now() < deadline) {
@@ -228,15 +385,32 @@ bool WaitForPosition(FFF3FPHandle player, const std::int64_t target100ns,
     return false;
 }
 
+bool VerifyPositionContinuity(const FFF3FPSnapshot& before, const FFF3FPSnapshot& after,
+    const Clock::time_point baselineTime, const char* const label);
+
 bool ChangeDelayAndVerify(FFF3FPHandle player, const std::int64_t delay100ns,
     const char* const label) {
+    // Consume blocks left by the preceding phase so "before" describes the same
+    // source-time window as the debugged delay mutation, not an older buffered one.
+    DrainAudioTap(player, label);
     FFF3FPSnapshot before{};
     if (!ReadSnapshot(player, before, "before-delay-change")) return false;
+    FFF3FPAudioTapBlock beforeTap{};
+    if (!WaitForTapGeneration(player, before.timelineGeneration, 3000, beforeTap, label))
+        return false;
     const auto baselineTime = Clock::now();
 
     // Let the audio clock move beyond the last published snapshot. This makes a
     // re-seek to that stale snapshot observable while leaving 400 ms of jitter room.
-    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    // Drain one block every 2 ms so the regression observes the live handoff rather
+    // than an overflowed ring.
+    std::vector<std::uint8_t> tapPayload(kTapReadCapacityBytes);
+    const auto drainDeadline = Clock::now() + std::chrono::milliseconds(600);
+    while (Clock::now() < drainDeadline) {
+        FFF3FPAudioTapBlock drained{};
+        (void)TryReadTapBlock(player, tapPayload, drained, label);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     const auto setResult = FFF3FP_SetAudioDelay(player, delay100ns);
     if (setResult != FFFResult::Success) {
         std::fprintf(stderr, "%s: FFF3FP_SetAudioDelay(%lld) failed: %d\n", label,
@@ -249,6 +423,8 @@ bool ChangeDelayAndVerify(FFF3FPHandle player, const std::int64_t delay100ns,
     bool generationAdvanced = false;
     while (Clock::now() < deadline) {
         if (!ReadSnapshot(player, after, "wait-delay-generation")) return false;
+        FFF3FPAudioTapBlock drained{};
+        (void)TryReadTapBlock(player, tapPayload, drained, label);
         if (after.state == FFF3FPState::Failed || after.state == FFF3FPState::Ended) {
             std::fprintf(stderr, "%s: playback stopped during delay change\n", label);
             return false;
@@ -264,32 +440,94 @@ bool ChangeDelayAndVerify(FFF3FPHandle player, const std::int64_t delay100ns,
             static_cast<unsigned long long>(before.timelineGeneration));
         return false;
     }
-
-    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        Clock::now() - baselineTime).count() / 100;
-    const auto minimumPosition = before.position100ns + elapsed - kPositionTolerance;
-    if (after.position100ns < minimumPosition) {
-        std::fprintf(stderr,
-            "%s: position regressed to stale snapshot: before=%lld after=%lld minimum=%lld "
-            "generation=%llu->%llu\n",
-            label, static_cast<long long>(before.position100ns),
-            static_cast<long long>(after.position100ns), static_cast<long long>(minimumPosition),
-            static_cast<unsigned long long>(before.timelineGeneration),
-            static_cast<unsigned long long>(after.timelineGeneration));
+    FFF3FPAudioTapBlock afterTap{};
+    if (!WaitForTapGeneration(player, after.timelineGeneration, 3000, afterTap, label))
         return false;
-    }
+
+    // WaitForTapGeneration can legitimately wait through renderer-inserted silence
+    // for a positive delay. Compare continuity against a snapshot taken now, not the
+    // early one that merely announced the new generation.
+    FFF3FPSnapshot settled{};
+    if (!ReadSnapshot(player, settled, "settled-delay-snapshot")) return false;
+    if (!VerifyPositionContinuity(before, settled, baselineTime, label)) return false;
 
     FFF3FPSnapshot progressed{};
-    const auto progressTarget = after.position100ns + 200 * kTicksPerMillisecond;
+    const auto progressTarget = settled.position100ns + 200 * kTicksPerMillisecond;
     if (!WaitForPosition(player, progressTarget, 2500, progressed)) {
         std::fprintf(stderr, "%s: position did not continue advancing after delay change\n", label);
         return false;
     }
-    std::printf("delay=%s position=%lld->%lld generation=%llu->%llu\n", label,
+    if (!ScanTapUntilSourceMarker(player, progressed.timelineGeneration, label, 7000))
+        return false;
+    std::printf("delay=%s position=%lld->%lld tap=%lld->%lld generation=%llu->%llu\n", label,
         static_cast<long long>(before.position100ns),
         static_cast<long long>(progressed.position100ns),
+        static_cast<long long>(beforeTap.position100ns),
+        static_cast<long long>(afterTap.position100ns),
         static_cast<unsigned long long>(before.timelineGeneration),
         static_cast<unsigned long long>(progressed.timelineGeneration));
+    return true;
+}
+
+bool ChangePlaybackRateAndVerifyTap(FFF3FPHandle player, const double rate,
+    const char* const label) {
+    DrainAudioTap(player, label);
+    FFF3FPSnapshot before{};
+    if (!ReadSnapshot(player, before, "before-rate-change")) return false;
+    FFF3FPAudioTapBlock beforeTap{};
+    if (!WaitForTapGeneration(player, before.timelineGeneration, 3000, beforeTap, label))
+        return false;
+
+    // Keep the live tap consumer ahead of the decoder while the rate change
+    // re-anchors the tempo graph and advances the timeline generation.
+    std::vector<std::uint8_t> tapPayload(kTapReadCapacityBytes);
+    const auto drainDeadline = Clock::now() + std::chrono::milliseconds(400);
+    while (Clock::now() < drainDeadline) {
+        FFF3FPAudioTapBlock drained{};
+        (void)TryReadTapBlock(player, tapPayload, drained, label);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    const auto setResult = FFF3FP_SetPlaybackRate(player, rate);
+    if (setResult != FFFResult::Success) {
+        std::fprintf(stderr, "%s: FFF3FP_SetPlaybackRate(%.3f) failed: %d\n", label,
+            rate, static_cast<int>(setResult));
+        return false;
+    }
+
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    FFF3FPSnapshot after{};
+    bool generationAdvanced = false;
+    while (Clock::now() < deadline) {
+        if (!ReadSnapshot(player, after, "wait-rate-generation")) return false;
+        FFF3FPAudioTapBlock drained{};
+        (void)TryReadTapBlock(player, tapPayload, drained, label);
+        if (after.state == FFF3FPState::Failed || after.state == FFF3FPState::Ended) {
+            std::fprintf(stderr, "%s: playback stopped during rate change\n", label);
+            return false;
+        }
+        if (after.timelineGeneration > before.timelineGeneration) {
+            generationAdvanced = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!generationAdvanced) {
+        std::fprintf(stderr, "%s: timelineGeneration did not increase from %llu\n", label,
+            static_cast<unsigned long long>(before.timelineGeneration));
+        return false;
+    }
+
+    FFF3FPAudioTapBlock afterTap{};
+    if (!WaitForTapGeneration(player, after.timelineGeneration, 5000, afterTap, label))
+        return false;
+    if (!ScanTapUntilSourceMarker(player, after.timelineGeneration, label, 7000))
+        return false;
+    std::printf("rate=%s tap=%lld->%lld generation=%llu->%llu\n", label,
+        static_cast<long long>(beforeTap.position100ns),
+        static_cast<long long>(afterTap.position100ns),
+        static_cast<unsigned long long>(before.timelineGeneration),
+        static_cast<unsigned long long>(after.timelineGeneration));
     return true;
 }
 
@@ -435,6 +673,17 @@ int main() {
     if (!WaitForState(player.Get(), FFF3FPState::Ready, 10000)) return 1;
     std::printf("player ready\n");
 
+    FFF3FPAudioTapConfig tapConfig{};
+    tapConfig.size = sizeof(tapConfig);
+    tapConfig.version = FFF3FP_AUDIO_TAP_VERSION;
+    tapConfig.ringCapacityBytes = kTapRingCapacityBytes;
+    tapConfig.flags = 0; // exercise the live PCM handoff; WAV is not read-ahead eligible
+    result = FFF3FP_EnableAudioTap(player.Get(), &tapConfig);
+    if (result != FFFResult::Success) {
+        std::fprintf(stderr, "FFF3FP_EnableAudioTap failed: %d\n", static_cast<int>(result));
+        return 1;
+    }
+
     result = FFF3FP_Play(player.Get());
     if (result != FFFResult::Success) {
         std::fprintf(stderr, "FFF3FP_Play failed: %d\n", static_cast<int>(result));
@@ -448,11 +697,32 @@ int main() {
     std::printf("playback passed 1s: position=%lld generation=%llu\n",
         static_cast<long long>(playing.position100ns),
         static_cast<unsigned long long>(playing.timelineGeneration));
+    if (!ScanTapUntilSourceMarker(player.Get(), playing.timelineGeneration,
+        "baseline-source-axis", 5000)) return 1;
+
+    // Exercise the pre-spatial/pre-tempo source tap while the real session's
+    // atempo graph is rebuilt. Its media timestamps must remain unscaled and on
+    // the generated WAV axis at each rate.
+    if (!ChangePlaybackRateAndVerifyTap(player.Get(), 0.5, "half-speed")) return 1;
+    if (!ChangePlaybackRateAndVerifyTap(player.Get(), 1.0, "normal-speed")) return 1;
+    if (!ChangePlaybackRateAndVerifyTap(player.Get(), 2.0, "double-speed")) return 1;
+    if (!ChangePlaybackRateAndVerifyTap(player.Get(), 1.0, "restore-normal-speed")) return 1;
 
     if (!ChangeDelayAndVerify(player.Get(), -180 * kTicksPerMillisecond, "minus-180ms"))
         return 1;
-    if (!ChangeDelayAndVerify(player.Get(), -170 * kTicksPerMillisecond, "minus-170ms"))
+    if (!ChangeDelayAndVerify(player.Get(), 240 * kTicksPerMillisecond, "plus-240ms"))
         return 1;
+    // Stronger opposite-direction probes make an accidentally delayed tap
+    // timestamp distinguishable from the normal decoder look-ahead window.
+    if (!ChangeDelayAndVerify(player.Get(), -900 * kTicksPerMillisecond, "probe-minus-900ms"))
+        return 1;
+    if (!ChangeDelayAndVerify(player.Get(), 900 * kTicksPerMillisecond, "probe-plus-900ms"))
+        return 1;
+    result = FFF3FP_DisableAudioTap(player.Get());
+    if (result != FFFResult::Success) {
+        std::fprintf(stderr, "FFF3FP_DisableAudioTap failed: %d\n", static_cast<int>(result));
+        return 1;
+    }
 
     constexpr std::int64_t firstExternalOffset = 120 * kTicksPerMillisecond;
     constexpr std::int64_t replacementExternalOffset = -80 * kTicksPerMillisecond;
@@ -543,6 +813,7 @@ int main() {
         [handle] { return FFF3FP_ClearExternalAudio(handle); },
         false, 0, "clear-external-audio")) return 1;
 
-    std::printf("PASS audio delay and external-track changes preserve playback position and pause state\n");
+    std::printf("PASS audio tap metadata stays on the generated WAV source axis across "
+        "rate and audio-delay changes\n");
     return 0;
 }
