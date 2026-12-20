@@ -19,6 +19,8 @@ extern "C" {
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <exception>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -340,16 +342,18 @@ bool CheckZeroPresentation(int& failures) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int RunIamfTap(int argc, char** argv) {
     int failures = 0;
     if (argc > 4) {
         std::fprintf(stderr, "usage: IamfElementTapTests [bed.iamf [hoa.iamf [5.1.4-flac.iamf]]]\n");
         return 2;
     }
     // IPCM avoids the FLAC carriage, so this checks the tap itself rather than
-    // the bundled FLAC decoder's state.
-    IamfScanFixture::ScopedFixture fixture(IamfScanFixture::MakeIamfSessionFixture());
-    const std::string bedPath = argc >= 2 ? argv[1] : fixture.Path();
+    // the bundled FLAC decoder's state. The synthetic bed is only needed when
+    // the caller supplies no bed file.
+    std::optional<IamfScanFixture::ScopedFixture> fixture;
+    if (argc < 2) fixture.emplace(IamfScanFixture::MakeIamfSessionFixture());
+    const std::string bedPath = argc >= 2 ? argv[1] : fixture->Path();
     std::printf("[iamf-tap] bed material=%s\n", argc >= 2 ? "caller supplied" : "synthetic dual-element LPCM");
 
     TapStats bedStats;
@@ -473,4 +477,15 @@ int main(int argc, char** argv) {
     }
     std::printf("[iamf-tap] PASS bed/tap/normalization contract; optional real fixtures reported above\n");
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return RunIamfTap(argc, argv);
+    } catch (const std::exception& error) {
+        // Fixture creation can fail when TEMP is unavailable; report it instead
+        // of terminating with an unhandled-exception status (0xC0000409).
+        std::fprintf(stderr, "[iamf-tap] ERROR: %s\n", error.what());
+        return 1;
+    }
 }

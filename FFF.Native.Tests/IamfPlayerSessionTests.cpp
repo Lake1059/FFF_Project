@@ -9,6 +9,8 @@
 #include "IamfScanFixture.h"
 
 #include <cstdio>
+#include <exception>
+#include <optional>
 #include <string>
 
 namespace {
@@ -30,15 +32,18 @@ bool WaitForState(FFF3FPHandle player, FFF3FPState wanted, int timeoutMs) {
 }
 } // namespace
 
-int main(int argc, char** argv) {
+int RunIamfPlayerSession(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     if (argc > 2) {
         std::fprintf(stderr, "usage: IamfPlayerSessionTests.exe [multichannel-file.iamf]\n");
         return 2;
     }
-    IamfScanFixture::ScopedFixture fixture(IamfScanFixture::MakeIamfSessionFixture());
-    const char* path = argc == 2 ? argv[1] : fixture.Path().c_str();
+    // The synthetic fixture is only needed when the caller supplies no file;
+    // a caller-supplied fixture must not depend on a writable TEMP directory.
+    std::optional<IamfScanFixture::ScopedFixture> fixture;
+    if (argc < 2) fixture.emplace(IamfScanFixture::MakeIamfSessionFixture());
+    const char* path = argc == 2 ? argv[1] : fixture->Path().c_str();
     std::printf("[iamf-session] material=%s\n", argc == 2 ? "caller supplied multichannel" : "synthetic dual-element LPCM (4 content channels)");
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(com)) {
@@ -282,4 +287,15 @@ int main(int argc, char** argv) {
     }
     std::printf("[iamf-session] PASS\n");
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return RunIamfPlayerSession(argc, argv);
+    } catch (const std::exception& error) {
+        // Fixture creation can fail when TEMP is unavailable; report it instead
+        // of terminating with an unhandled-exception status (0xC0000409).
+        std::fprintf(stderr, "[iamf-session] ERROR: %s\n", error.what());
+        return 1;
+    }
 }

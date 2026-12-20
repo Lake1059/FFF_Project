@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
     auto printError = [&] {
         char text[512]{};
         std::uint32_t required = 0;
-        if (getLastError(player, text, sizeof(text), &required) == FFFResult::Success)
+        if (getLastError(player, text, sizeof(text), &required) == FFFResult::Success && text[0] != '\0')
             std::fprintf(stderr, "[iamf-accept] last error: %s\n", text);
     };
     Check(setBinaural(player, 1) == FFFResult::Success, "force binaural policy");
@@ -147,10 +147,22 @@ int main(int argc, char** argv) {
     // The IAMF descriptors are produced by the first PumpFile on playback, not
     // by open, so presentations and elements only become visible here.
     std::uint32_t presentations = 0;
-    Check(WaitUntil([&] {
+    const bool twoPresentations = WaitUntil([&] {
         return getPresentationCount(player, &presentations) == FFFResult::Success &&
             presentations >= 2u;
-    }, 3000), "IAMF exposes two presentations");
+    }, 3000);
+    if (!twoPresentations) {
+        // Single-presentation fixtures (e.g. a dual-element stream with one
+        // presentation) are not valid input for this acceptance contract.
+        std::fprintf(stderr,
+            "[iamf-accept] FAIL: fixture must be a dual-element IAMF with two presentations; got %u presentation(s)\n",
+            presentations);
+        printError();
+        ++failures;
+        destroy(player);
+        FreeLibrary(module);
+        return 1;
+    }
     FFF3FPSpatialIamfPresentation p0{}, p1{};
     p0.size = p1.size = sizeof(FFF3FPSpatialIamfPresentation);
     p0.version = p1.version = FFF3FP_SPATIAL_API_VERSION;
