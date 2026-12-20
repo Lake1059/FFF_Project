@@ -8,7 +8,6 @@ Use --work-dir to retain all outputs in a new isolated directory.
 import argparse
 import glob
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -38,7 +37,8 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> subproc
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"))
+    parser.add_argument("--ffmpeg", type=Path, default=None,
+                        help="ffmpeg CLI inside the 3FP worktree (defaults to NativeDependencyRoot/ffmpeg/bin/x64/ffmpeg.exe; when absent the standalone libav generator is used instead of a system PATH ffmpeg)")
     parser.add_argument("--dll", type=Path)
     parser.add_argument("--fixture-generator", type=Path, help="standalone FixtureGenerator.exe (built automatically if omitted)")
     parser.add_argument("--media-dir", type=Path, help="existing fixtures; strictly decoded/validated before use")
@@ -49,11 +49,14 @@ def main() -> int:
     parser.add_argument("--d3d12", action="store_true",
                         help="also exercise the real D3D12VA decoder and renderer")
     args = parser.parse_args()
-    if args.ffmpeg and not Path(args.ffmpeg).is_file():
-        parser.error(f"--ffmpeg does not exist: {args.ffmpeg}; omit it to use the standalone libav generator")
 
     root = Path(__file__).resolve().parent.parent
     native_root = native_dependency_root(root, args.native_dependency_root)
+    if args.ffmpeg is None:
+        candidate = native_root / "ffmpeg/bin/x64/ffmpeg.exe"
+        args.ffmpeg = candidate if candidate.is_file() else None
+    if args.ffmpeg and not Path(args.ffmpeg).is_file():
+        parser.error(f"--ffmpeg does not exist: {args.ffmpeg}; omit it to use the standalone libav generator")
     include_dir = root / "FFF.Native"
     source = Path(__file__).resolve().parent / "SeekSkipTests.cpp"
     if args.ffmpeg and root.resolve() not in Path(args.ffmpeg).resolve().parents:

@@ -107,12 +107,11 @@ $hrtfLibDir    = Join-Path $hrtfRoot "lib\x64"
 $libiamfRoot   = Join-Path $NativeDependencyRoot "libiamf"
 $libiamfInclude = Join-Path $libiamfRoot "include"
 $libiamfLibDir = Join-Path $libiamfRoot "lib\x64"
-$explicitFFmpeg = [bool]$FFmpegExe
+# FFmpeg 只接受 worktree 内的统一依赖根（NativeDependencyRoot\ffmpeg\bin\x64\ffmpeg.exe）；
+# 缺失时不回退系统 PATH，SeekSkipTests 改用内置 libav 夹具生成器（不传 --ffmpeg）。
 $FfmpegExe = if ($FFmpegExe) { [IO.Path]::GetFullPath($FFmpegExe) } else { Join-Path $ffmpegBin "ffmpeg.exe" }
-if (-not $explicitFFmpeg -and -not (Test-Path $FfmpegExe)) {
-    $pathFfmpeg = Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($pathFfmpeg) { $FfmpegExe = $pathFfmpeg.Source }
+if (-not (Test-Path -LiteralPath $FfmpegExe -PathType Leaf)) {
+    Write-Warning "未找到 worktree 内 FFmpeg：$FfmpegExe；SeekSkipTests 将使用内置 libav 夹具生成器。"
 }
 
 # ---- 套件登记表 ----

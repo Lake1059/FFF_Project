@@ -171,7 +171,8 @@ def bmp(path, width, height):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"))
+    parser.add_argument("--ffmpeg", type=Path, default=None,
+                        help="ffmpeg CLI inside the 3FP worktree (defaults to NativeDependencyRoot/ffmpeg/bin/x64/ffmpeg.exe; when absent the standalone libav generator is used instead of a system PATH ffmpeg)")
     parser.add_argument("--dll", type=Path)
     parser.add_argument("--fixture-generator", type=Path, help="standalone FixtureGenerator.exe (built automatically if omitted)")
     parser.add_argument("--media-dir", type=Path, help="existing fixtures; validated without modification")
@@ -186,6 +187,9 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     native_root = native_dependency_root(root, args.native_dependency_root)
+    if args.ffmpeg is None:
+        candidate = native_root / "ffmpeg/bin/x64/ffmpeg.exe"
+        args.ffmpeg = candidate if candidate.is_file() else None
     dll = (args.dll or root / "FFF.Native/x64/Release/FFF.Native.dll").resolve()
     if root.resolve() not in dll.parents:
         parser.error(f"--dll must stay inside the 3FP worktree: {dll}")
