@@ -40,24 +40,24 @@ CodecDecision ClassifyCodec(const std::int32_t avCodecId,
     const bool passthroughRequested) noexcept {
     switch (avCodecId) {
         case AV_CODEC_ID_AC3:
-            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "dolby-ac3", true}
-                                        : Licensed("dolby-ac3");
+            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "ac3", true}
+                                        : Licensed("ac3");
         case AV_CODEC_ID_EAC3:
-            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "dolby-eac3", true}
-                                        : Licensed("dolby-eac3");
+            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "eac3", true}
+                                        : Licensed("eac3");
         case AV_CODEC_ID_TRUEHD:
-            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "dolby-truehd", true}
-                                        : Licensed("dolby-truehd");
+            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "truehd", true}
+                                        : Licensed("truehd");
         case AV_CODEC_ID_MLP:
-            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "dolby-mlp", true}
-                                        : Licensed("dolby-mlp");
+            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "mlp", true}
+                                        : Licensed("mlp");
         case AV_CODEC_ID_DTS:
             return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "dts", true}
                                         : Licensed("dts");
 #ifdef AV_CODEC_ID_AC4
         case AV_CODEC_ID_AC4:
-            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "dolby-ac4", true}
-                                        : Licensed("dolby-ac4");
+            return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "ac4", true}
+                                        : Licensed("ac4");
 #endif
         case AV_CODEC_ID_AAC:
             return Native("aac");
