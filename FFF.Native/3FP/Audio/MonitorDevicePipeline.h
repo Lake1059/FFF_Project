@@ -65,6 +65,16 @@ public:
             return true;
         }
         std::size_t Size() const noexcept { return count_; }
+        // True only when a captured range carries an enabled processing graph.
+        // Ordinary PCM ranges capture an empty graph and must not count as
+        // device processing (e.g. MonitorSession clears HRTF audition when
+        // processing becomes active).
+        bool HasEnabledGraph() const noexcept {
+            for (std::size_t index = 0; index < count_; ++index) {
+                if (ranges_[index].graph && ranges_[index].graph->enabled) return true;
+            }
+            return false;
+        }
         const Range& operator[](const std::size_t index) const noexcept { return ranges_[index]; }
     private:
         std::vector<Range> ranges_;

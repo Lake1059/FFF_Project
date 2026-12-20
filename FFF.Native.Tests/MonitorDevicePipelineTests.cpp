@@ -528,6 +528,36 @@ bool TestPacketCapturesGraphAndStage() {
     return true;
 }
 
+bool TestPacketReportsEnabledGraph() {
+    Pipeline pipeline;
+    Pipeline::Packet packet;
+    CHECK(packet.Prepare(4));
+    CHECK(!packet.Size() && !packet.HasEnabledGraph());
+    // A logical gap and ordinary PCM capture an empty graph.
+    CHECK(packet.Append({}, 0, {}, 0, 2, 0, true) && !packet.HasEnabledGraph());
+    CHECK(packet.Append({}, 0, {}, 2, 2, 2) && packet.Size() == 2 && !packet.HasEnabledGraph());
+    // A disabled graph is byte transparent and must not count as device processing.
+    auto disabledConfig = Active(301);
+    disabledConfig.enabled = 0;
+    auto disabled = Make(disabledConfig);
+    CHECK(disabled && pipeline.Install(disabled, Rate, Channels, Mask));
+    const auto disabledGraph = pipeline.Capture();
+    CHECK(disabledGraph && !disabledGraph->enabled && !pipeline.PreparedEnabled());
+    CHECK(packet.Append(disabledGraph, 81, {}, 4, 2, 4) && !packet.HasEnabledGraph());
+    packet.Reset();
+    // Only an enabled graph marks a packet as a processing packet.
+    auto enabled = Make(Active(302));
+    CHECK(enabled && pipeline.Install(enabled, Rate, Channels, Mask));
+    const auto enabledGraph = pipeline.Capture();
+    CHECK(enabledGraph && enabledGraph->enabled && pipeline.PreparedEnabled());
+    CHECK(packet.Append(enabledGraph, 82, {}, 0, 2, 0) && packet.HasEnabledGraph());
+    CHECK(packet.Append({}, 0, {}, 2, 1, 0, true) && packet.HasEnabledGraph());
+    packet.Reset();
+    CHECK(!packet.HasEnabledGraph());
+    pipeline.Stop();
+    return true;
+}
+
 bool TestSegmentsAndGaps(Fixture& fixture) {
     std::vector<float> taps(65);
     taps[5] = 0.5f;
@@ -723,12 +753,13 @@ int main() {
     Fixture fixture;
     if (!fixture.Create()) return 2;
     struct Test final { const char* name; bool (*run)(Fixture&); };
-    const std::array<Test, 9> tests{{
+    const std::array<Test, 10> tests{{
         {"worker pins keep device graph drops allocation/destruction free", [](Fixture&) { return TestWorkerPinsAndDeviceDrops(); }},
         {"disabled PCM bytes and consumed-command receipts", [](Fixture&) { return TestDisabledBytesAndReceipts(); }},
         {"queued graph bypass preserves master and restores fresh history", TestQueuedBypassAndFreshRestoration},
         {"gain epoch changes only when device consumes PCM", [](Fixture&) { return TestGainEpochAtDeviceConsumption(); }},
         {"packet captures queued graph and output stage for processing outside queue lock", [](Fixture&) { return TestPacketCapturesGraphAndStage(); }},
+        {"packet reports enabled processing graphs only", [](Fixture&) { return TestPacketReportsEnabledGraph(); }},
         {"segment and gap discard prior delay/FIR tails", TestSegmentsAndGaps},
         {"exact partitioned FIR EOS drain keeps final tap", TestExactPartitionedEos},
         {"EOS preserves master gain and split-chunk startup fade", TestEosMasterAndStartupFade},

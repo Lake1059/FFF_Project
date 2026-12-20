@@ -239,6 +239,10 @@ public:
     void SetPcmBudgetBytes(std::uint64_t poolLimitBytes, std::uint64_t targetBytes) noexcept;
     // Thread-safe snapshot of the admission latch.
     bool PcmFeedBlocked() const noexcept;
+    // True when this is the PCM route and no application PCM is waiting to be
+    // submitted. The endpoint may still own frames from before a pause, so this
+    // is narrower than Buffered100ns().
+    bool PcmQueueEmpty() const noexcept;
     // Legacy diagnostics: the current effective budget and two constant-zero
     // counters. Budget pressure never rejects frames or replaces PCM with silence.
     std::uint64_t PcmHardCapBytes() const noexcept;

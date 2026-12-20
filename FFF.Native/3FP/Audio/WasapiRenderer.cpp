@@ -1377,6 +1377,11 @@ bool PlayerWasapiRenderer::PcmFeedBlocked() const noexcept {
     return pcmFeedBlocked_;
 }
 
+bool PlayerWasapiRenderer::PcmQueueEmpty() const noexcept {
+    std::lock_guard lock(mutex_);
+    return !bitstreamActive_ && queuedBytes_ == 0;
+}
+
 std::uint64_t PlayerWasapiRenderer::PcmHardCapBytes() const noexcept {
     return pcmPoolLimitBytes_.load(std::memory_order_relaxed);
 }
@@ -2055,8 +2060,12 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
         }
         const bool packetEndsProgramme = endOfStream_.load() &&
             (bitstreamActive_ ? bitstreamQueuedBytes_ == 0 : queuedBytes_ == 0);
+        // Only an enabled processing graph makes the packet a processing packet.
+        // Ordinary PCM captures an empty graph, so raw range count must not be
+        // used here: SetProcessingActive(true) clears MonitorSession audition
+        // (HRTF preview) before the same packet's Prepare can consume it.
         const bool packetProcessingActive = processing_.PreparedEnabled() ||
-            processing_.ActiveEnabled() || processingQueuedChunks_ != 0 || processingPacket.Size() != 0;
+            processing_.ActiveEnabled() || processingQueuedChunks_ != 0 || processingPacket.HasEnabledGraph();
         queueLock.unlock();
         if (!bitstreamActive_) {
             processing_.SetBypassed(packetBypassed);

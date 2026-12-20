@@ -2685,8 +2685,15 @@ bool PlayerSession::AudioNeedsData() const noexcept {
     // The first accepted keyframe chooses the new seek epoch and resets tempo
     // and the renderer. Do not produce PCM into that provisional epoch.
     if (keyframeSeekPending_) return false;
-    return !audioRenderer_ || (audioRenderer_->Buffered100ns() < audioTargetBuffer100ns_ &&
-        !audioRenderer_->PcmFeedBlocked());
+    if (!audioRenderer_) return true;
+    if (audioRenderer_->PcmFeedBlocked()) return false;
+    // A pause stops the endpoint without dropping the frames it already owns,
+    // and those frames stay in Buffered100ns(). If the application PCM queue is
+    // empty the render loop has nothing to submit, so it cannot release/restart
+    // and that pending lead never drains: the buffered gate alone would then
+    // stall the resume forever. An empty queue always needs data.
+    if (audioRenderer_->PcmQueueEmpty()) return true;
+    return audioRenderer_->Buffered100ns() < audioTargetBuffer100ns_;
 }
 
 bool PlayerSession::PumpPendingAudioOutput() noexcept {
