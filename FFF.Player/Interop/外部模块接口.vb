@@ -18,8 +18,19 @@ End Enum
 
 Friend Enum 外部授权文本用途 As UInteger
     未授权解释 = 1UI
+    ''' <summary>时间码输入框的标签。</summary>
     对话框标签 = 2UI
     票据存不下 = 3UI
+    ''' <summary>连续失败后的锁定说明。</summary>
+    锁定提示 = 4UI
+    ''' <summary>仅保险箱可用、无回滚证明时的提示。</summary>
+    仅保险箱提示 = 5UI
+    ''' <summary>无法取得可信时间（需要联网校时）。</summary>
+    时间不可信 = 6UI
+    ''' <summary>检测到系统时钟回拨。</summary>
+    时钟回拨 = 7UI
+    ''' <summary>构建清单校验失败。</summary>
+    清单校验失败 = 8UI
 End Enum
 
 ''' <summary>descriptor.capabilities 的位掩码。</summary>
@@ -756,8 +767,24 @@ Friend Module 外部模块接口
 
     Friend Const 中性入口名 As String = "FFF3FP_ExternalModuleGetApi"
     Friend Const 中性Abi版本 As UInteger = 1UI
+    Friend Const 生产模块文件名 As String = "FFF.HDRdp.Test.dll"
     Friend Const 模块文件名环境变量 As String = "FFF3FP_EXTERNAL_MODULE_FILE"
     Friend Const 模块目录环境变量 As String = "FFF3FP_MODULE_DIR"
+
+    ''' <summary>
+    ''' 环境变量覆盖只供测试进程显式开启；正常启动不读取这两个变量，
+    ''' 避免一次外部进程设置就能把任意 DLL 指给 LoadLibrary。
+    ''' </summary>
+    Private 允许测试模块覆盖 As Boolean
+
+    Friend Sub 启用测试模块覆盖()
+        允许测试模块覆盖 = True
+    End Sub
+
+    Friend Function 生产模块文件名匹配(文件名 As String) As Boolean
+        Return Not String.IsNullOrEmpty(文件名) AndAlso
+            String.Equals(文件名, 生产模块文件名, StringComparison.OrdinalIgnoreCase)
+    End Function
 
     Friend Enum 模块在场形态
         缺席 = 0
@@ -851,6 +878,30 @@ Friend Module 外部模块接口
             中性.Dispose()
         End Try
         Return "可选扩展模块"
+    End Function
+
+    ''' <summary>V3 时间码为 6 个英文单词；合并空白并转小写后交给模块做词表校验。</summary>
+    Friend Function 规范六词时间码(输入 As String) As String
+        If 输入 Is Nothing Then Return Nothing
+        If 输入.Length >= 256 Then Return Nothing
+        Dim 词列表 As New List(Of String)
+        Dim 当前 As New System.Text.StringBuilder()
+        For Each 字符 In 输入
+            Select Case 字符
+                Case " "c, vbTab, vbCr, vbLf
+                    If 当前.Length > 0 Then
+                        词列表.Add(当前.ToString())
+                        当前.Clear()
+                    End If
+                Case Else
+                    Dim 小写 = Char.ToLowerInvariant(字符)
+                    If Not ((小写 >= "a"c AndAlso 小写 <= "z"c) OrElse 小写 = "-"c) Then Return Nothing
+                    当前.Append(小写)
+            End Select
+        Next
+        If 当前.Length > 0 Then 词列表.Add(当前.ToString())
+        If 词列表.Count <> 6 Then Return Nothing
+        Return String.Join(" ", 词列表)
     End Function
 
     Friend Function 提交解锁码(码 As String, ByRef 详情 As String,
@@ -965,7 +1016,10 @@ Friend Module 外部模块接口
 
     Private Iterator Function 中性候选路径(目录覆盖 As String) As IEnumerable(Of String)
         Dim 已见 As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
-        Dim 文件名 = Environment.GetEnvironmentVariable(模块文件名环境变量)
+        Dim 文件名 As String = Nothing
+        If 允许测试模块覆盖 Then
+            文件名 = Environment.GetEnvironmentVariable(模块文件名环境变量)
+        End If
         Dim 按名查找 = Not String.IsNullOrWhiteSpace(文件名)
         If 按名查找 AndAlso Not 文件名.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) Then 文件名 &= ".dll"
 
@@ -974,21 +1028,22 @@ Friend Module 外部模块接口
         添加目录(程序目录, AppContext.BaseDirectory)
         Dim 专用目录 As New List(Of String)
         添加目录(专用目录, 目录覆盖)
-        添加目录(专用目录, Environment.GetEnvironmentVariable(模块目录环境变量))
+        If 允许测试模块覆盖 Then
+            添加目录(专用目录, Environment.GetEnvironmentVariable(模块目录环境变量))
+        End If
         For Each 目录 In 程序目录
             添加目录(专用目录, IO.Path.Combine(目录, "Modules"))
         Next
 
-        ' 先搜索显式目录和 Modules，再兼容外部模块与 exe 同级的部署。
-        ' 同级目录默认只枚举遵守发布护栏命名的候选，避免加载渲染器、编解码器等普通依赖 DLL。
-        For Each 目录 In 专用目录.Concat(程序目录).Distinct(StringComparer.OrdinalIgnoreCase)
+        ' 程序目录优先：发布时同目录的模块必须压过 Modules 里可能残留的旧副本。
+        ' 先搜索程序目录，再搜索显式目录和 Modules。
+        For Each 目录 In 程序目录.Concat(专用目录).Distinct(StringComparer.OrdinalIgnoreCase)
             If 按名查找 Then
                 Dim 完整 = 尝试完整路径(目录, 文件名)
                 If 完整 IsNot Nothing AndAlso 已见.Add(完整) Then Yield 完整
                 Continue For
             End If
             If Not IO.Directory.Exists(目录) Then Continue For
-            Dim 同级目录 = Not 专用目录.Contains(目录, StringComparer.OrdinalIgnoreCase)
             Dim 文件列表 As String()
             Try
                 文件列表 = IO.Directory.GetFiles(目录, "*.dll", IO.SearchOption.TopDirectoryOnly)
@@ -997,8 +1052,13 @@ Friend Module 外部模块接口
             End Try
             For Each 文件 In 文件列表
                 Dim 候选文件名 = IO.Path.GetFileName(文件)
-                If 同级目录 AndAlso Not (候选文件名.EndsWith(".Test.dll", StringComparison.OrdinalIgnoreCase) OrElse
-                        候选文件名.Contains("ExternalModule", StringComparison.OrdinalIgnoreCase)) Then Continue For
+                ' Production accepts exactly one published module name. The
+                ' old .Test.dll / ExternalModule pattern still let any dropped
+                ' DLL in the application directory become a module; tests opt
+                ' into their temporary names through 允许测试模块覆盖.
+                If Not 允许测试模块覆盖 AndAlso Not 生产模块文件名匹配(候选文件名) Then
+                    Continue For
+                End If
                 Dim 完整 = 尝试完整路径(目录, 候选文件名)
                 If 完整 IsNot Nothing AndAlso 已见.Add(完整) Then Yield 完整
             Next
