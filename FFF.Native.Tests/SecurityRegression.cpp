@@ -138,6 +138,39 @@ struct PlayerSecurityRegression {
         }
     };
     using AudioQueueSnapshot = std::vector<AudioChunkSnapshot>;
+    static void Ac4PassthroughMapping() {
+        AVCodecParameters parameters{};
+        parameters.codec_id = AV_CODEC_ID_AC4;
+        AVStream stream{};
+        stream.codecpar = &parameters;
+        Check(PlayerSession::PassthroughCodecIdFor(&stream) == FFF3FP_PT_CODEC_TYPE6,
+            "AC-4 maps to the licensed passthrough family");
+    }
+    static void ExternalLicensedFallbackStaysScoped() {
+        FFF3FPConfiguration config{};
+        config.size = sizeof(config);
+        PlayerSession session(config);
+        StopWorker(session);
+
+        AVCodecParameters parameters{};
+        parameters.codec_type = AVMEDIA_TYPE_AUDIO;
+        parameters.codec_id = AV_CODEC_ID_AC3;
+        AVStream stream{};
+        stream.codecpar = &parameters;
+        AVStream* streams[] = {&stream};
+        AVFormatContext externalFormat{};
+        externalFormat.nb_streams = 1;
+        externalFormat.streams = streams;
+
+        session.licensedNativeFallbackActive_.store(true, std::memory_order_release);
+        AVCodecContext* decoder = nullptr;
+        std::string reason;
+        const auto result = session.OpenDecoder(&externalFormat, 0, false, &decoder,
+            -1, nullptr, false, nullptr, &reason);
+        Check(result == FFFResult::NotSupported && decoder == nullptr &&
+            reason == "This audio codec is authorization-gated; the kernel does not open a decoder for it.",
+            "primary licensed fallback cannot authorize an external audio decoder");
+    }
     static void ConfigurePcmOutput(PlayerWasapiRenderer& renderer) {
         // Deliberately never call Start: these tests need neither WASAPI nor an endpoint.
         renderer.outputSampleRate_ = 48000;
@@ -1161,7 +1194,7 @@ struct PlayerSecurityRegression {
             Check(s.audioRenderer_ == nullptr, "shadow lane without PCM renderer");
             Check(s.EnableAudioTap(nullptr) == FFFResult::Success, "tap replacement queued");
             Check(!old.expired(), "worker owns old tap until command");
-            s.FeedAsrShadow(pcm, 16 * sizeof(float), 0);
+            s.FeedAsrShadow(pcm, 16 * sizeof(float), 0, 0);
             Check(s.asrTapWorker_->BlocksProduced() == 1, "retired tap still produces safely");
             Commands(s);
             Check(old.expired(), "retired tap released after command");
@@ -1281,6 +1314,8 @@ extern "C" __declspec(dllexport) int FFF3FP_RunSecurityRegression(const char* ro
         checks = 0;
         TimedTextStrokeStyleTests();
         AvifTests();
+        PlayerSecurityRegression::Ac4PassthroughMapping();
+        PlayerSecurityRegression::ExternalLicensedFallbackStaysScoped();
         PlayerSecurityRegression::Paths(std::string(root) + "/small.bmp");
         PlayerSecurityRegression::DirectReadResume();
         PlayerSecurityRegression::AudioPool();
@@ -1289,6 +1324,19 @@ extern "C" __declspec(dllexport) int FFF3FP_RunSecurityRegression(const char* ro
         PlayerSecurityRegression::Seek(std::string(root) + "/seek.mp4");
         FFFPrefetch::PrefetchSecurityRegression::Run(root);
         std::printf("Native security regression: %d passed\n", checks);
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAIL %s\n", error.what());
+        return 1;
+    }
+}
+
+extern "C" __declspec(dllexport) int FFF3FP_RunAudioRouteRegression() {
+    try {
+        checks = 0;
+        PlayerSecurityRegression::Ac4PassthroughMapping();
+        PlayerSecurityRegression::ExternalLicensedFallbackStaysScoped();
+        std::printf("Audio route regression: %d passed\n", checks);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL %s\n", error.what());

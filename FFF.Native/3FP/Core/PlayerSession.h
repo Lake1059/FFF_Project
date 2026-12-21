@@ -1108,6 +1108,9 @@ private:
     /// Feeds one access unit to the module and queues the returned PCM. True
     /// means the packet was consumed (even if the module only buffered it).
     bool HandleLicensedSpatialPacket(AVPacket* packet) noexcept;
+    /// Re-delivers one retained access unit to the owner selected by a runtime
+    /// fallback; the failed owner has already been closed before this is called.
+    bool ReplayAudioAccessUnitAfterFallback(AVPacket* packet) noexcept;
     void ReleaseLicensedSpatialDecoder() noexcept;
     void RefreshLicensedSpatialSceneCache() noexcept;
     std::int32_t videoStream_;

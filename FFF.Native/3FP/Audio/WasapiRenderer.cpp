@@ -993,15 +993,26 @@ bool PlayerWasapiRenderer::SetMonitorProcessing(std::shared_ptr<MonitorProcessor
         std::lock_guard lock(mutex_);
         rate = outputSampleRate_; channels = outputChannels_; mask = outputChannelMask_;
     }
-    // Session worker owns Install/Capture/Collect. Allocation and retired FIR
-    // destruction cannot hold the queue lock or make the device wait for them.
-    if (!processing_.Install(std::move(processor), rate, channels, mask)) return false;
+    // Pre-arm before publishing preparedEnabled_ outside the queue lock. A device
+    // packet that sampled the old state may be processing outside mutex_ now;
+    // processingInstallPending_ keeps its Prepare from reopening audition when it
+    // later takes mutex_ back. The actual graph construction/destruction stays off
+    // the real-time lock.
     {
         std::lock_guard lock(mutex_);
-        if (runtimeState_) runtimeState_->monitor.SetProcessingActive(
-            processing_.PreparedEnabled() || processing_.ActiveEnabled() || processingQueuedChunks_ != 0);
+        processingInstallPending_ = processor != nullptr;
+        if (processingInstallPending_ && runtimeState_)
+            runtimeState_->monitor.SetProcessingActive(true);
     }
-    return true;
+    const bool installed = processing_.Install(std::move(processor), rate, channels, mask);
+    {
+        std::lock_guard lock(mutex_);
+        processingInstallPending_ = false;
+        if (runtimeState_) runtimeState_->monitor.SetProcessingActive(
+            MonitorDevicePipeline::ShouldGateMonitorAudition(false,
+                processing_.PreparedEnabled(), processing_.ActiveEnabled(), processingQueuedChunks_, false));
+    }
+    return installed;
 }
 
 void PlayerWasapiRenderer::SetMonitorProcessingBypass(const bool bypassed) noexcept {
@@ -1038,8 +1049,9 @@ void PlayerWasapiRenderer::PublishMonitorProcessing() noexcept {
         processing_.ActiveId(), common, outputSampleRate_ == 0 ? 0 :
             static_cast<std::int64_t>(common) * 10'000'000 / outputSampleRate_,
         processing_.ActiveGainEpoch());
-    runtimeState_->monitor.SetProcessingActive(
-        processing_.PreparedEnabled() || processing_.ActiveEnabled() || processingQueuedChunks_ != 0);
+    runtimeState_->monitor.SetProcessingActive(MonitorDevicePipeline::ShouldGateMonitorAudition(
+        processingInstallPending_, processing_.PreparedEnabled(), processing_.ActiveEnabled(),
+        processingQueuedChunks_, false));
 }
 
 std::uint32_t PlayerWasapiRenderer::QueuedProcessingTailFrames() const noexcept {
@@ -1145,7 +1157,10 @@ void PlayerWasapiRenderer::Reset(const std::int64_t position100ns, const bool pr
         ClearMonitorProcessingRuntime();
         if (runtimeState_) {
             runtimeState_->monitorProcessingDrained.store(true, std::memory_order_release);
-            runtimeState_->monitor.SetProcessingActive(processing_.PreparedEnabled());
+            processingInstallPending_ = false;
+            runtimeState_->monitor.SetProcessingActive(MonitorDevicePipeline::ShouldGateMonitorAudition(
+                processingInstallPending_, processing_.PreparedEnabled(), processing_.ActiveEnabled(),
+                processingQueuedChunks_, false));
         }
         // A seek drops the queued bursts as well: the module's own reset (called
         // by the session on the same worker pass) re-packs from the seek target,
@@ -2064,8 +2079,6 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
         // Ordinary PCM captures an empty graph, so raw range count must not be
         // used here: SetProcessingActive(true) clears MonitorSession audition
         // (HRTF preview) before the same packet's Prepare can consume it.
-        const bool packetProcessingActive = processing_.PreparedEnabled() ||
-            processing_.ActiveEnabled() || processingQueuedChunks_ != 0 || processingPacket.HasEnabledGraph();
         queueLock.unlock();
         if (!bitstreamActive_) {
             processing_.SetBypassed(packetBypassed);
@@ -2100,7 +2113,12 @@ void PlayerWasapiRenderer::RenderThread() noexcept {
         if (!bitstreamActive_) {
             if (runtimeState_) {
                 auto& monitor = runtimeState_->monitor;
-                monitor.SetProcessingActive(packetProcessingActive);
+                // Worker installation is pre-armed under mutex_. Recompute after
+                // DSP while holding the lock; never publish the stale pre-DSP
+                // snapshot if an install began in the unlocked interval.
+                monitor.SetProcessingActive(MonitorDevicePipeline::ShouldGateMonitorAudition(
+                    processingInstallPending_, processing_.PreparedEnabled(), processing_.ActiveEnabled(),
+                    processingQueuedChunks_, processingPacket.HasEnabledGraph()));
                 monitor.Prepare(destination, renderedFrames, outputBitsPerSample_, outputFloat_,
                     muted_.load() ? 0.f : volume_.load(), packetBypassed);
                 runtimeState_->analyzer.Prepare(destination, renderedFrames, outputChannels_,

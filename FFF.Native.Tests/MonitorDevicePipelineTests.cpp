@@ -532,6 +532,10 @@ bool TestPacketReportsEnabledGraph() {
     Pipeline pipeline;
     Pipeline::Packet packet;
     CHECK(packet.Prepare(4));
+    CHECK(!Pipeline::ShouldGateMonitorAudition(false, false, false, 0, false));
+    // A device packet may have cached false before the worker starts Install.
+    // The mutex-protected pending bit must keep audition gated until Install ends.
+    CHECK(Pipeline::ShouldGateMonitorAudition(true, false, false, 0, false));
     CHECK(!packet.Size() && !packet.HasEnabledGraph());
     // A logical gap and ordinary PCM capture an empty graph.
     CHECK(packet.Append({}, 0, {}, 0, 2, 0, true) && !packet.HasEnabledGraph());
@@ -551,6 +555,8 @@ bool TestPacketReportsEnabledGraph() {
     const auto enabledGraph = pipeline.Capture();
     CHECK(enabledGraph && enabledGraph->enabled && pipeline.PreparedEnabled());
     CHECK(packet.Append(enabledGraph, 82, {}, 0, 2, 0) && packet.HasEnabledGraph());
+    CHECK(Pipeline::ShouldGateMonitorAudition(false, pipeline.PreparedEnabled(),
+        pipeline.ActiveEnabled(), 0, packet.HasEnabledGraph()));
     CHECK(packet.Append({}, 0, {}, 2, 1, 0, true) && packet.HasEnabledGraph());
     packet.Reset();
     CHECK(!packet.HasEnabledGraph());

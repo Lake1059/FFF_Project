@@ -20,6 +20,12 @@
 // must not inspect another thread's prepared_ or active_ shared_ptr.
 class MonitorDevicePipeline final {
 public:
+    static constexpr bool ShouldGateMonitorAudition(const bool installPending,
+        const bool preparedEnabled, const bool activeEnabled, const std::size_t queuedChunks,
+        const bool packetHasEnabledGraph) noexcept {
+        return installPending || preparedEnabled || activeEnabled || queuedChunks != 0 || packetHasEnabledGraph;
+    }
+
     struct Graph final {
         explicit Graph(std::shared_ptr<MonitorProcessor> value) noexcept
             : processor(std::move(value)) {

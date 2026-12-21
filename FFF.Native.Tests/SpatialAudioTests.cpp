@@ -106,6 +106,7 @@ int main() {
     CheckRoute(AV_CODEC_ID_TRUEHD, CodecRoute::Licensed, "TrueHD is licensed");
     CheckRoute(AV_CODEC_ID_MLP, CodecRoute::Licensed, "MLP is licensed");
     CheckRoute(AV_CODEC_ID_DTS, CodecRoute::Licensed, "DTS is licensed");
+    CheckRoute(AV_CODEC_ID_AC4, CodecRoute::Licensed, "AC-4 is licensed");
     CheckRoute(AV_CODEC_ID_AAC, CodecRoute::Native, "AAC stays native");
     CheckRoute(AV_CODEC_ID_FLAC, CodecRoute::Native, "FLAC stays native");
     CheckRoute(AV_CODEC_ID_OPUS, CodecRoute::Native, "Opus stays native");
@@ -113,6 +114,10 @@ int main() {
     const auto passthrough = ClassifyCodec(AV_CODEC_ID_EAC3, true);
     Check(passthrough.route == CodecRoute::Passthrough, "E-AC-3 passthrough is explicit");
     Check(passthrough.licensed, "passthrough is still licensed");
+    const auto ac4Passthrough = ClassifyCodec(AV_CODEC_ID_AC4, true);
+    Check(FFFPlayer::Spatial::IsLicensedCodec(AV_CODEC_ID_AC4), "AC-4 is protected by licensed routing");
+    Check(ac4Passthrough.route == CodecRoute::Passthrough && ac4Passthrough.licensed &&
+        std::strcmp(ac4Passthrough.family, "ac4") == 0, "AC-4 passthrough retains its licensed family");
 
     using FFFPlayer::Spatial::AudioOutputPlan;
     using FFFPlayer::Spatial::AudioOutputRoute;

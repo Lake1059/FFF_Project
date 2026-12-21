@@ -1,4 +1,5 @@
 #include "3FP/Audio/MonitorSession.h"
+#include "3FP/Audio/MonitorDevicePipeline.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -527,8 +528,49 @@ static int HrtfPreviewReceipts() {
     return 0;
 }
 
+static int PendingProcessingInstallKeepsHrtfGateClosed() {
+    constexpr unsigned rate=48000;
+    MonitorSession m; m.Attach(2,rate,3,false,true,991); m.Pause(false);
+    FFF3FPMonitorCommand command{sizeof(command),1,m.Generation(),1,4,2};
+    CHECK(m.Apply(command));
+    float programme[]={.125f,-.25f};
+    m.Prepare(programme,1,32,true,1); m.Commit(true);
+    std::vector<float> preview(rate*2u,.001f);
+    const auto generation=m.Generation();
+    CHECK(m.PreviewHrtf(generation,rate,preview.data(),rate));
+
+    // Model a device packet that sampled inactive before releasing mutex_ for DSP.
+    // Worker Install must pre-arm under mutex_ before publishing the new graph.
+    const bool stalePacketGate=MonitorDevicePipeline::ShouldGateMonitorAudition(
+        false,false,false,0,false);
+    CHECK(!stalePacketGate);
+    const bool workerPendingGate=MonitorDevicePipeline::ShouldGateMonitorAudition(
+        true,false,false,0,false);
+    CHECK(workerPendingGate);
+    m.SetProcessingActive(workerPendingGate);
+    CHECK(!m.PreviewStatus() && !m.PreviewHrtf(generation,rate,preview.data(),rate));
+    // Device reacquires mutex_ after DSP. Even if its packet contains no graph,
+    // the current pending bit dominates the stale pre-DSP inactive observation.
+    const bool packetGate=MonitorDevicePipeline::ShouldGateMonitorAudition(
+        true,false,false,0,false);
+    CHECK(packetGate);
+    m.SetProcessingActive(packetGate);
+    CHECK(!m.PreviewHrtf(generation,rate,preview.data(),rate));
+
+    // Once a disabled/removal install has completed, no queued or active graph
+    // remains and preview can be submitted again.
+    const bool removedGate=MonitorDevicePipeline::ShouldGateMonitorAudition(
+        false,false,false,0,false);
+    CHECK(!removedGate);
+    m.SetProcessingActive(removedGate);
+    CHECK(m.PreviewHrtf(generation,rate,preview.data(),rate));
+    std::puts("PASS pending monitor-processing install prevents stale packet preview reopening");
+    return 0;
+}
+
 int main() {
     CHECK(!HrtfPreviewReceipts());
+    CHECK(!PendingProcessingInstallKeepsHrtfGateClosed());
     MonitorSession m;
     FFF3FPMonitorSnapshot s{};
     m.Attach(2,48000,3,false,true,123); m.Pause(false); m.Read(s);

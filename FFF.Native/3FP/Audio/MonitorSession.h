@@ -71,6 +71,7 @@ private:
     void PrepareBlock(void* pcm, U frames, U bits, bool floating, float volume,
         bool packetScoped, bool packetBypassed) noexcept;
     template<class T> void Process(T* pcm, U frames, float volume) noexcept;
+    bool ProcessingActive() const noexcept { return processingActive_.load(std::memory_order_acquire) != 0; }
     bool CanTest() const noexcept;
     bool CanPreview() const noexcept;
     void ClearLocked() noexcept;

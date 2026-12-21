@@ -7622,7 +7622,9 @@ FFFResult PlayerSession::OpenDecoder(AVFormatContext* owner, const std::int32_t 
         setFailure("The requested stream has the wrong media type.");
         return FFFResult::InvalidArgument;
     }
-    if (!video && !licensedNativeFallbackActive_ &&
+    const bool isLicensedFallbackOwner = owner == format_ && index == audioStream_ &&
+        licensedNativeFallbackActive_.load(std::memory_order_acquire);
+    if (!video && !isLicensedFallbackOwner &&
         FFFPlayer::Spatial::IsLicensedCodec(stream->codecpar->codec_id)) {
         // Defense in depth: an accidental caller still cannot open a Dolby/DTS
         // decoder. The only legitimate native call is the basic path in
@@ -11878,9 +11880,10 @@ bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept
             // The module's element contract failed mid-track. The same carrier
             // still has a v1 finished-PCM contract, then the basic FF path;
             // only both failing locks the track.
-            FallBackFromSpatialInput(error.empty()
+            if (FallBackFromSpatialInput(error.empty()
                 ? "The spatial input module failed to decode."
-                : error);
+                : error))
+                (void)ReplayAudioAccessUnitAfterFallback(packet);
             return true;
         }
         moduleAudioOutputPending_ = true;
@@ -11955,6 +11958,44 @@ bool PlayerSession::HandleLicensedSpatialPacket(AVPacket* const packet) noexcept
     return true;
 }
 
+bool PlayerSession::ReplayAudioAccessUnitAfterFallback(AVPacket* const packet) noexcept {
+    if (packet == nullptr || packet->size <= 0 || audioStream_ < 0 || format_ == nullptr) return false;
+    // The caller already rebuilt the owner. Prefer newly opened module routes
+    // without recursively invoking their fallback handler; the native decoder is
+    // used only when fallback selected the basic path.
+    if (spatialInput_ != nullptr && spatialInput_->HasStream()) {
+        auto position = AV_NOPTS_VALUE;
+        const auto timestamp = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+        if (timestamp != AV_NOPTS_VALUE)
+            position = StreamTimestampPosition100ns(format_, audioStream_, timestamp);
+        std::string error;
+        if (!spatialInput_->PushPacket(packet->data, static_cast<std::uint32_t>(packet->size),
+                position, 0, error)) {
+            moduleAudioOutputPending_ = false;
+            moduleAudioDrainSent_ = false;
+            audioSourceDrained_ = false;
+            ++snapshot_.decodeErrors;
+            if (!FallBackFromSpatialInput(error.empty()
+                    ? "The replacement spatial input module failed on the current access unit."
+                    : error)) return false;
+            return ReplayAudioAccessUnitAfterFallback(packet);
+        }
+        moduleAudioOutputPending_ = true;
+        return true;
+    }
+    if (licensedSpatial_ != nullptr && licensedSpatial_->HasStream()) {
+        moduleAudioOutputPending_ = false;
+        moduleAudioDrainSent_ = false;
+        audioSourceDrained_ = false;
+        return HandleLicensedSpatialPacket(packet);
+    }
+    if (audioDecoder_ == nullptr) return false;
+    const auto result = DecodePacket(audioDecoder_, packet, false, format_);
+    if (result != FFFResult::Success && state_.load() != FFF3FPState::Failed)
+        Fail(result, "Could not replay the current audio access unit after route fallback.", "audio-decode");
+    return result == FFFResult::Success;
+}
+
 FFFResult PlayerSession::DecodeIamfPacket(AVPacket* packet) noexcept {
     if (iamfDecoder_ == nullptr) return FFFResult::InvalidState;
     if (packet == nullptr || packet->size <= 0) return FFFResult::Success;
@@ -12018,9 +12059,7 @@ std::uint32_t PlayerSession::PassthroughCodecIdFor(const AVStream* stream) noexc
             return FFF3FP_PT_CODEC_TYPE3;
         case AV_CODEC_ID_TRUEHD: return FFF3FP_PT_CODEC_TYPE5;
         case AV_CODEC_ID_MLP: return FFF3FP_PT_CODEC_TYPE5;
-#ifdef AV_CODEC_ID_AC4
         case AV_CODEC_ID_AC4: return FFF3FP_PT_CODEC_TYPE6;
-#endif
         default: return FFF3FP_PT_CODEC_NONE;
     }
 }
@@ -12227,6 +12266,7 @@ bool PlayerSession::EngagePassthrough(const std::uint8_t* firstFrame,
 void PlayerSession::FallBackFromPassthrough(const char* reason) noexcept {
     // Release the lane first: the module's accumulation is dead either way.
     const bool wasEngaged = ptLane_.Engaged();
+    if (wasEngaged) ptLane_.ModuleReset();
     ptLane_.Disarm();
     ptArmedCodec_ = 0;
     ReleasePassthroughParserState();
@@ -12393,15 +12433,9 @@ bool PlayerSession::HandlePassthroughPacket(const AVPacket* packet) noexcept {
     // Let the ordinary path run so the track still decodes if the renderer comes
     // back through ResumeAudioRenderer.
     if (!ptLane_.Engaged() && audioRenderer_ == nullptr) return false;
-    const auto decodePcmFallback = [this](AVPacket* packetToDecode) {
-        if (audioDecoder_ == nullptr || packetToDecode == nullptr) return;
-        const auto result = DecodePacket(audioDecoder_, packetToDecode, false, format_);
-        if (result != FFFResult::Success && state_.load() != FFF3FPState::Failed)
-            Fail(result, "Could not resume PCM after passthrough parser fallback.", "audio-passthrough");
-    };
-    const auto decodePcmTail = [&decodePcmFallback, packet](const int offset) {
+    const auto replayFallbackTail = [this, packet](const int offset) {
         if (offset <= 0) {
-            decodePcmFallback(const_cast<AVPacket*>(packet));
+            (void)ReplayAudioAccessUnitAfterFallback(const_cast<AVPacket*>(packet));
             return;
         }
         if (offset >= packet->size) return;
@@ -12411,7 +12445,7 @@ bool PlayerSession::HandlePassthroughPacket(const AVPacket* packet) noexcept {
         tail.pts = AV_NOPTS_VALUE;
         tail.dts = AV_NOPTS_VALUE;
         tail.duration = 0;
-        decodePcmFallback(&tail);
+        (void)ReplayAudioAccessUnitAfterFallback(&tail);
     };
 
     if (ptParser_ == nullptr)
@@ -12434,7 +12468,7 @@ bool PlayerSession::HandlePassthroughPacket(const AVPacket* packet) noexcept {
             packet->pos < 0 ? packet->pos : packet->pos + offset);
         if (consumed < 0 || consumed > remaining) {
             FallBackFromPassthrough("pack-error");
-            decodePcmTail(offset);
+            replayFallbackTail(offset);
             return true;
         }
         offset += consumed;
@@ -12446,7 +12480,12 @@ bool PlayerSession::HandlePassthroughPacket(const AVPacket* packet) noexcept {
             if (!PackPassthroughAccessUnit(parserOutput, parserSize, parserPts, duration))
                 return true;
             ++outputs;
-            if (ptParser_ == nullptr) return true; // route fallback closed the parser
+            if (ptParser_ == nullptr) {
+                // The fallback replayed the completed AU before parser teardown;
+                // preserve any later bytes from the same demux packet as well.
+                replayFallbackTail(offset);
+                return true;
+            }
         }
         if (consumed == 0 && (parserSize <= 0 || parserOutput == nullptr)) break;
     }
@@ -12454,7 +12493,7 @@ bool PlayerSession::HandlePassthroughPacket(const AVPacket* packet) noexcept {
         // A malformed parser that cannot make progress must not silently drop the
         // packet tail. Fall back to the already-open PCM decoder for this track.
         FallBackFromPassthrough("pack-error");
-        decodePcmTail(offset);
+        replayFallbackTail(offset);
     }
     return true;
 }
@@ -12493,15 +12532,26 @@ bool PlayerSession::PackPassthroughAccessUnit(const std::uint8_t* frameData,
     auto position100ns = sourcePosition100ns;
     if (position100ns != AV_NOPTS_VALUE) position100ns += audioDelay100ns_;
     if (ptLane_.Armed()) {
+        // Engage may decline and close the parser whose borrowed parserOutput
+        // supplied frameData. Retain the AU before the fallback changes owners.
+        AVPacket replay{};
+        const bool replayReady = av_new_packet(&replay, frameSize) >= 0;
+        if (replayReady) {
+            std::memcpy(replay.data, frameData, static_cast<std::size_t>(frameSize));
+            replay.pts = parserPts;
+            replay.dts = parserPts;
+            replay.duration = packetDuration;
+            replay.stream_index = audioStream_;
+        }
         if (!EngagePassthrough(frameData, static_cast<std::uint32_t>(frameSize))) {
-            AVPacket decoded{};
-            decoded.data = const_cast<std::uint8_t*>(frameData);
-            decoded.size = frameSize;
-            decoded.pts = parserPts;
-            decoded.duration = packetDuration;
-            if (audioDecoder_ != nullptr) (void)DecodePacket(audioDecoder_, &decoded, false, format_);
+            if (replayReady) (void)ReplayAudioAccessUnitAfterFallback(&replay);
+            else Fail(FFFResult::NativeFailure,
+                "Could not retain the current audio access unit after passthrough fallback.",
+                "audio-passthrough");
+            if (replayReady) av_packet_unref(&replay);
             return true;
         }
+        if (replayReady) av_packet_unref(&replay);
     }
     if (!ptLane_.Engaged()) return true;
     if (position100ns != AV_NOPTS_VALUE && seekTarget100ns_ >= 0) {
@@ -12525,13 +12575,21 @@ bool PlayerSession::PackPassthroughAccessUnit(const std::uint8_t* frameData,
         static_cast<std::uint32_t>(ptBurstBuffer_.size()), &burstSize, &burstPts,
         &burstDuration, &reason);
     if (packResult < 0) {
+        AVPacket replay{};
+        if (av_new_packet(&replay, frameSize) < 0) {
+            Fail(FFFResult::NativeFailure,
+                "Could not retain the current audio access unit after passthrough pack failure.",
+                "audio-passthrough");
+            return true;
+        }
+        std::memcpy(replay.data, frameData, static_cast<std::size_t>(frameSize));
+        replay.pts = parserPts;
+        replay.dts = parserPts;
+        replay.duration = packetDuration;
+        replay.stream_index = audioStream_;
         FallBackFromPassthrough(AudioPassthroughLane::ReasonName(reason));
-        AVPacket decoded{};
-        decoded.data = const_cast<std::uint8_t*>(frameData);
-        decoded.size = frameSize;
-        decoded.pts = parserPts;
-        decoded.duration = packetDuration;
-        if (audioDecoder_ != nullptr) (void)DecodePacket(audioDecoder_, &decoded, false, format_);
+        (void)ReplayAudioAccessUnitAfterFallback(&replay);
+        av_packet_unref(&replay);
         return true;
     }
     if (burstSize > 0 && audioRenderer_ != nullptr) {

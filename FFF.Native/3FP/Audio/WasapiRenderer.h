@@ -440,6 +440,7 @@ private:
     std::uint32_t processingSegment_ = 1;
     std::uint64_t processingGainEpoch_ = 1; // worker-owned, captured into chunks
     std::size_t processingQueuedChunks_ = 0; // mutex_; keeps test signals excluded
+    bool processingInstallPending_ = false; // mutex_; keeps preview gated around worker Install
     std::deque<std::vector<std::uint8_t>> reusableBuffers_;
     // Logical timeline bytes (PCM + silence); drives Buffered100ns and the
     // water-level policy.

@@ -27,10 +27,8 @@ bool IsLicensedCodec(const std::int32_t avCodecId) noexcept {
         case AV_CODEC_ID_MLP:
         case AV_CODEC_ID_DTS:
             return true;
-#ifdef AV_CODEC_ID_AC4
         case AV_CODEC_ID_AC4:
             return true;
-#endif
         default:
             return false;
     }
@@ -54,11 +52,9 @@ CodecDecision ClassifyCodec(const std::int32_t avCodecId,
         case AV_CODEC_ID_DTS:
             return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "dts", true}
                                         : Licensed("dts");
-#ifdef AV_CODEC_ID_AC4
         case AV_CODEC_ID_AC4:
             return passthroughRequested ? CodecDecision{CodecRoute::Passthrough, "ac4", true}
                                         : Licensed("ac4");
-#endif
         case AV_CODEC_ID_AAC:
             return Native("aac");
         case AV_CODEC_ID_MP3:
