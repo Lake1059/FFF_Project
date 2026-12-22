@@ -534,6 +534,27 @@ FFFResult FFF3FP_GetLastCopyFrameBitDepth(const FFF3FPHandle player,
     return FFFResult::Success;
 }
 
+// JPEG XL 10-bit HDR screenshot. Additive like the readback exports above:
+// PlayerApiVersion is unchanged, hosts resolve this through GetProcAddress.
+FFFResult FFF3FP_SaveScreenshotJxl(const FFF3FPHandle player,
+    const char* pathUtf8) noexcept {
+    if (player == nullptr || pathUtf8 == nullptr) return FFFResult::InvalidArgument;
+    return static_cast<PlayerSession*>(player)->SaveScreenshotJxl(pathUtf8);
+}
+
+FFFResult FFF3FP_SaveScreenshotJxlWithPng(const FFF3FPHandle player,
+    const char* pathUtf8, void* pngPixels, const std::uint32_t pngCapacity,
+    std::uint32_t* width, std::uint32_t* height) noexcept {
+    if (player == nullptr || pathUtf8 == nullptr || width == nullptr || height == nullptr)
+        return FFFResult::InvalidArgument;
+    std::uint32_t frameWidth = 0, frameHeight = 0;
+    const auto result = static_cast<PlayerSession*>(player)->SaveScreenshotJxlWithPng(
+        pathUtf8, pngPixels, pngCapacity, frameWidth, frameHeight);
+    *width = frameWidth;
+    *height = frameHeight;
+    return result;
+}
+
 // Embedded-track audio delay (lip-sync correction). Appended after the v16 surface
 // like the VSR, rotation and readback exports, so PlayerApiVersion is unchanged for
 // a host that never resolves this entry point.

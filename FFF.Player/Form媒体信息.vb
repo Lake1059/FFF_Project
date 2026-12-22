@@ -1,3 +1,5 @@
+Imports LakeUI
+
 ''' <summary>播放器的实时诊断与完整媒体元数据视图。</summary>
 Public Class Form媒体信息
     Private ReadOnly 获取媒体 As Func(Of 媒体信息)
@@ -15,6 +17,7 @@ Public Class Form媒体信息
     Private 上次采样时钟 As Long
     Private 最近实际帧率 As Double
     Private 元数据签名 As String = String.Empty
+    Private 布局校准已排队 As Boolean
 
     Public Sub New(Optional mediaProvider As Func(Of 媒体信息) = Nothing,
                    Optional snapshotProvider As Func(Of 播放器快照) = Nothing,
@@ -39,12 +42,13 @@ Public Class Form媒体信息
         Form1.ThisIsYourWindow1.Attach(Me)
         字体控制.设置控件字体(设置.实例对象.字体, Me, Nothing, True)
         If UltraDetailListView1.Columns.Count > 0 Then UltraDetailListView1.Columns(0).Text = "媒体参数"
-        调整左栏宽度() : 调整列表列宽() : 调整响度计布局() : 重置响度条() : 刷新()
+        校准宽度() : 调整响度计布局() : 重置响度条() : 刷新()
         ' 在启动一秒定时器前先建立基线，这样首个 Tick 就能给出完整的一秒统计值。
         更新实际帧率(安全获取(获取快照))
         AddHandler 刷新定时器.Tick, AddressOf 刷新定时器_Tick
         AddHandler 响度刷新定时器.Tick, AddressOf 响度刷新定时器_Tick
         AddHandler 帧率刷新定时器.Tick, AddressOf 帧率刷新定时器_Tick
+        AddHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
         刷新定时器.Start()
         响度刷新定时器.Start()
         帧率刷新定时器.Start()
@@ -54,11 +58,46 @@ Public Class Form媒体信息
         刷新定时器.Stop() : 刷新定时器.Dispose()
         响度刷新定时器.Stop() : 响度刷新定时器.Dispose()
         帧率刷新定时器.Stop() : 帧率刷新定时器.Dispose()
+        RemoveHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
     End Sub
 
     Private Sub Form媒体信息_SizeChanged(sender As Object, e As EventArgs) Handles MyBase.SizeChanged
-        调整列表列宽()
+        请求宽度校准()
         调整响度计布局()
+    End Sub
+
+    Private Sub Form媒体信息_DpiChanged(sender As Object, e As DpiChangedEventArgs) Handles MyBase.DpiChanged
+        ' WinForms applies the new DPI scale after this notification. Defer until
+        ' the child layout has settled so we measure the final device-pixel sizes.
+        请求宽度校准()
+    End Sub
+
+    Private Sub UI倍率变化(sender As Object, e As EventArgs)
+        请求宽度校准()
+    End Sub
+
+    Private Sub 宽度容器尺寸变化(sender As Object, e As EventArgs) Handles Panel1.SizeChanged,
+            Panel2.SizeChanged, UltraDetailListView1.SizeChanged
+        请求宽度校准()
+    End Sub
+
+    Private Sub 请求宽度校准()
+        If IsDisposed OrElse Not IsHandleCreated OrElse 布局校准已排队 Then Return
+        布局校准已排队 = True
+        Try
+            BeginInvoke(Sub()
+                            布局校准已排队 = False
+                            If IsDisposed Then Return
+                            校准宽度()
+                        End Sub)
+        Catch ex As InvalidOperationException
+            布局校准已排队 = False
+        End Try
+    End Sub
+
+    Private Sub 校准宽度()
+        调整左栏宽度()
+        调整列表列宽()
     End Sub
 
     Private Sub 刷新定时器_Tick(sender As Object, e As EventArgs)
@@ -274,12 +313,50 @@ Public Class Form媒体信息
         If 输出音频响度计 Is Nothing OrElse 输出音频响度计.ClientSize.Width <= 0 Then Return
         Dim contentWidth = 输出音频响度计.Controls.OfType(Of Control)().Where(Function(x) x.Dock = DockStyle.Left).Sum(Function(x) x.Width)
         If contentWidth <= 0 Then Return
-        Panel1.Width = Math.Max(Panel1.Padding.Horizontal + contentWidth, Panel1.Width + contentWidth - 输出音频响度计.ClientSize.Width)
-        Panel1.MinimumSize = New Size(Panel1.Width, 0)
+        Dim targetWidth = Math.Max(Panel1.Padding.Horizontal + contentWidth,
+                                   Panel1.Width + contentWidth - 输出音频响度计.ClientSize.Width)
+        ' Keep the panel wide enough for its fixed-width meters, but don't pin
+        ' MinimumSize to a previous DPI's width: that prevented shrinking after
+        ' moving the window back to a lower-DPI monitor.
+        If Panel1.MinimumSize.Width <> targetWidth Then Panel1.MinimumSize = New Size(targetWidth, Panel1.MinimumSize.Height)
+        If Panel1.Width <> targetWidth Then Panel1.Width = targetWidth
     End Sub
+
     Private Sub 调整列表列宽()
-        UltraDetailListView1.Columns(0).Width = UltraDetailListView1.Width - UltraDetailListView1.Padding.Left - UltraDetailListView1.Padding.Right - UltraDetailListView1.BorderRadius * 2 - UltraDetailListView1.ScrollBarWidth * 2
+        If UltraDetailListView1 Is Nothing OrElse UltraDetailListView1.Columns.Count = 0 OrElse
+           UltraDetailListView1.ClientSize.Width <= 0 Then Return
+        Dim dpi = Math.Max(1, LakeUI.D3D_D2DInterop.GetCurrentDpi(UltraDetailListView1))
+        Dim scale = CSng(dpi) / 96.0F * LakeUI.GlobalOptions.UIScale
+        UltraDetailListView1.Columns(0).Width = 计算媒体参数列宽(
+            UltraDetailListView1.DeviceLayout.ClientSize.Width, UltraDetailListView1.DeviceLayout.Padding.Horizontal,
+            UltraDetailListView1.BorderSize, UltraDetailListView1.BorderRadius,
+            UltraDetailListView1.ScrollBarWidth, scale)
     End Sub
+
+    ''' <summary>
+    ''' Keeps the single detail column inside the same device-pixel content area
+    ''' used by UltraDetailListView and its vertical scrollbar.
+    ''' </summary>
+    Friend Shared Function 计算媒体参数列宽(客户区宽度 As Integer, 水平内边距 As Integer,
+                                         边框宽度 As Integer, 圆角半径 As Integer,
+                                         滚动条宽度 As Integer, 有效缩放比例 As Single) As Integer
+        If Not Single.IsFinite(有效缩放比例) OrElse 有效缩放比例 <= 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(有效缩放比例))
+        End If
+        If 客户区宽度 < 0 OrElse 水平内边距 < 0 OrElse 边框宽度 < 0 OrElse
+           圆角半径 < 0 OrElse 滚动条宽度 < 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(客户区宽度), "布局尺寸不能为负数。")
+        End If
+        Dim borderInset = CInt(边框宽度 * 有效缩放比例)
+        Dim radiusInset = CInt(圆角半径 * 有效缩放比例) \ 2
+        Dim inset = Math.Max(borderInset, radiusInset)
+        Dim scrollWidth = CInt(滚动条宽度 * 有效缩放比例)
+        ' LakeUI expands TrackRect by Margin on both sides of the track.
+        ' Margin is a device-pixel constant in the renderer.
+        Dim scrollReserve = If(scrollWidth > 0,
+                               scrollWidth + D3D_ScrollBarRenderer.Margin * 2, 0)
+        Return Math.Max(1, 客户区宽度 - 水平内边距 - inset * 2 - scrollReserve)
+    End Function
 
     Private Sub 更新实际帧率(snapshot As 播放器快照)
         Dim now = Stopwatch.GetTimestamp()

@@ -71,7 +71,22 @@
     <!-- 未准备 libiamf 时禁用 IAMF；设置 FFF_FORCE_LIBIAMF=true 可要求构建时必须具备此功能。 -->
     <HaveLibiamf Condition="'$(HaveLibiamf)'=='' And Exists('$(LibiamfRoot)\include\IAMF_decoder.h') And Exists('$(LibiamfLibraryDirectory)\iamf.lib')">true</HaveLibiamf>
     <HaveLibiamf Condition="'$(HaveLibiamf)'==''">false</HaveLibiamf>
+    <!-- JPEG XL 10-bit HDR 截图产品（FFF3FP_SaveScreenshotJxl）。库来自 vcpkg 的
+         libjxl；缺失时该导出退化为 NotSupported，不阻塞其余功能。 -->
+    <LibjxlRoot>$(ProjectDir)..\third_party\vcpkg_installed\x64-windows</LibjxlRoot>
+    <HaveLibjxl Condition="'$(HaveLibjxl)'=='' And Exists('$(LibjxlRoot)\include\jxl\encode.h') And Exists('$(LibjxlRoot)\lib\jxl.lib')">true</HaveLibjxl>
+    <HaveLibjxl Condition="'$(HaveLibjxl)'==''">false</HaveLibjxl>
   </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='x64' And '$(HaveLibjxl)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>FFF_WITH_LIBJXL=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(LibjxlRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>jxl.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>jxl.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -206,6 +221,9 @@
     <ClInclude Include="3FP\Render\SdrShaderBytecode.h" />
     <ClInclude Include="3FP\Render\SmtcController.h" />
     <ClInclude Include="3FP\Render\VideoRenderer.h" />
+    <ClInclude Include="3FP\Render\ColorMathCpu.h" />
+    <ClInclude Include="3FP\Render\ScreenshotToneMap.h" />
+    <ClInclude Include="3FP\Render\ScreenshotJxlEncoder.h" />
     <ClInclude Include="3FP\Render\VideoShaderSettings.h" />
     <ClInclude Include="3FP\Render\TimedTextStrokeStyle.h" />
     <ClInclude Include="3FP\Render\D3D12\D3D12VideoRenderer.h" />
@@ -268,6 +286,7 @@
     <ClCompile Include="3FP\Hdr\HdrMetadataParse.cpp" />
     <ClCompile Include="3FP\Hdr\HdrToneCurve.cpp" />
     <ClCompile Include="3FP\Render\VideoRenderer.cpp" />
+    <ClCompile Include="3FP\Render\ScreenshotJxlEncoder.cpp" />
     <ClCompile Include="3FP\Render\D3D12\D3D12VideoRenderer.cpp" />
     <ClCompile Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.cpp" />
     <ClCompile Include="3FP\Render\SmtcController.cpp" />

@@ -769,10 +769,9 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             FFF_ZCDecoderSet(reinterpret_cast<std::uint64_t>(surface->texture));
             FFF_ZCDecodedTex(1, copyWidth, copyHeight);
 #endif
-            static bool loggedDirectSurface = false;
-            if (!loggedDirectSurface &&
-                GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP_DIRECT", nullptr, 0) > 0) {
-                loggedDirectSurface = true;
+            static std::atomic<bool> loggedDirectSurface{false};
+            if (GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP_DIRECT", nullptr, 0) > 0 &&
+                !loggedDirectSurface.exchange(true, std::memory_order_relaxed)) {
                 const auto d = surface->texture->GetDesc();
                 const auto* framesHw = decoded->hw_frames_ctx != nullptr
                     ? reinterpret_cast<const AVD3D12VAFramesContext*>(
@@ -787,9 +786,8 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             }
             directFence_ = surface->sync_ctx.fence;
             directFenceValue_ = surface->sync_ctx.fence_value;
-            static bool loggedDirectFence = false;
-            if (!loggedDirectFence) {
-                loggedDirectFence = true;
+            static std::atomic<bool> loggedDirectFence{false};
+            if (!loggedDirectFence.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr,
                     "[d3d12] direct fence=%p value=%llu completed=%llu texture=%p\n",
                     static_cast<void*>(surface->sync_ctx.fence),
@@ -804,6 +802,13 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             directFormat_ = source.Format;
             directDecodeActive_ = true;
             directFallbackPending_ = false;
+            // Evidence marker for the direct-import regression suite: the
+            // renderer actually bound a decoder surface instead of falling
+            // back to the owned-copy path. Printed once per process.
+            static std::atomic<bool> loggedDirectActive{false};
+            if (!loggedDirectActive.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[d3d12] direct decoder-surface sampling active\n");
+            }
         } else {
             directDecodeActive_ = false;
             directFallbackPending_ = false;

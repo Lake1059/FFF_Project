@@ -90,6 +90,11 @@ $Suites = @(
     @{ Name = "P1SourcesTests";         Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @("3FP\IO\FileMediaSource.cpp"); Args = @() },
     @{ Name = "PlacementPolicyTests";   Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "PlaybackTimeMathTests";  Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    # CopyFrame products: TrueToneCap-style shared CPU kernel (PNG SDR + JXL PQ).
+    @{ Name = "ScreenshotToneMapTests"; Kind = "Pure"; Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
+    # CopyFrame on D3D11/D3D12: real 8/10/16-bit output, SDR/HDR, domain-2,
+    # text/bitmap overlays, buffer contracts and presentation-state restoration.
+    @{ Name = "ScreenshotReadbackTests"; Kind = "Runner"; Seek = $false; TimeoutSec = 360; LinkLib = $true; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @("--ffmpeg", "{FFmpeg}"); Runner = "run_screenshot_readback_tests.py" },
     @{ Name = "RouteBudgetTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "SegmentCacheTests";      Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @(); SysLibs = @(); Extra = @(); Args = @() },
     @{ Name = "PacketCacheTests";       Kind = "Pure";    Seek = $false; LinkLib = $false; FfmpegLibs = @("avcodec-63.lib", "avutil-61.lib"); SysLibs = @(); Extra = @("3FP\IO\PacketCache.cpp"); Args = @() },
@@ -552,8 +557,21 @@ foreach ($suite in $planned) {
     $testArgs = Resolve-Args -Suite $suite -FixtureDir $fixtureDir
 
     # 运行时 PATH：Release DLL / FFmpeg / vcpkg 运行库优先。
-    $runtimePath = @($ReleaseDir, $ffmpegBin, $vcpkgBin) | Where-Object { Test-Path $_ }
-    $env:PATH = ($runtimePath -join ";") + ";" + $env:PATH
+    # Keep the repo's matching FFmpeg DLLs ahead of auxiliary directories, but
+    # also expose the selected executable's private runtime DLLs (e.g. libc++).
+    # Prepend idempotently: PATH lives for the whole matrix run, so an
+    # unconditional prepend per suite grows it by ~200 chars each time and the
+    # later suites eventually exceed the Windows command-line limit (the
+    # runner's build.bat then dies with "The input line is too long", which
+    # surfaces as a bogus compile failure such as a missing stddef.h).
+    $ffmpegExecutableDir = if ($FfmpegExe) { Split-Path -Parent $FfmpegExe } else { $null }
+    $runtimePath = @($ReleaseDir, $ffmpegBin, $vcpkgBin, $ffmpegExecutableDir) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    $existingPath = @($env:PATH -split ";" | Where-Object { $_ })
+    $missing = @($runtimePath | Where-Object { $existingPath -notcontains $_ })
+    if ($missing.Count -gt 0) {
+        $env:PATH = ($missing -join ";") + ";" + $env:PATH
+    }
 
     $runLog = Join-Path $TmpDir ($suite.Name + ".run.log")
     Write-Host "==> RUN   $($suite.Name) $($testArgs -join ' ')"
@@ -573,8 +591,19 @@ foreach ($suite in $planned) {
     $suiteTimeout = if ($suite.TimeoutSec) { [int]$suite.TimeoutSec } else { $TimeoutSec }
     $exited = $proc.WaitForExit($suiteTimeout * 1000)
     if (-not $exited) {
+        # Capture whatever the child already wrote before killing it: without
+        # this a timeout leaves no evidence of where the process hung.
         try { $proc.Kill() } catch { }
         $proc.WaitForExit()
+        $partialOut = ""
+        $partialErr = ""
+        try { $partialOut = $outTask.Result } catch { }
+        try { $partialErr = $errTask.Result } catch { }
+        if ($null -eq $partialOut) { $partialOut = "" }
+        if ($null -eq $partialErr) { $partialErr = "" }
+        Set-Content -LiteralPath $runLog -Value $partialOut -Encoding UTF8
+        Set-Content -LiteralPath "$runLog.err" -Value ($partialErr +
+            "`n[run_all_suites] timeout: no exit within ${suiteTimeout}s; process killed.") -Encoding UTF8
         $fail++
         Write-Host "FAIL $($suite.Name): 超时（>${suiteTimeout}s），已终止"
         Set-Content -LiteralPath $LatencyFile -Value "0" -Encoding ASCII

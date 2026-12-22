@@ -2,6 +2,7 @@
 
 #include "3FP/Api/FFF.Player.Api.h"
 #include "3FP/Hdr/HdrProcessor.h"
+#include "3FP/Render/ScreenshotToneMap.h"
 #include "3FP/Render/VideoShaderSettings.h"
 #include "3FP/Render/CudaD3D11Interop.h"
 
@@ -444,6 +445,19 @@ public:
         std::uint32_t& height, std::uint32_t layout, std::uint32_t format) noexcept;
     /// Bit depth of the frame produced by the most recent CopyFrame (8 or 16).
     std::uint32_t FinalReadbackBitDepth() const noexcept { return finalReadbackFormat_; }
+    /// Down-map parameters for the screenshot CPU kernel: the paper white and
+    /// the source/target peaks of the frame the shader just rendered.
+    FFFScreenshotToneMap::DownMapParams ScreenshotDownMapParams() const noexcept;
+    /// JPEG XL 10-bit HDR screenshot product (Rec.2100 PQ, BT.2020, 4:4:4).
+    /// Requires an HDR-capable output chain (scRGB / HDR10); NotSupported
+    /// otherwise or when the runtime jxl.dll is absent.
+    FFFResult SaveScreenshotJxl(const char* pathUtf8) noexcept;
+    /// Save JXL and produce the paired SDR PNG from the same locked cached
+    /// video frame. JXL captures FP16; PNG uses the established CopyFrame SDR
+    /// compositor path. A null/short buffer returns dimensions/BufferTooSmall
+    /// without capturing or creating the JXL file.
+    FFFResult SaveScreenshotJxlWithPng(const char* pathUtf8, void* pngPixels,
+        std::uint32_t pngCapacity, std::uint32_t& width, std::uint32_t& height) noexcept;
     FFFResult SetTimedTextLayer(TimedTextRenderLayer layer, TimedTextLayerSlot slot) noexcept;
     FFFResult GetTimedTextStatus(FFF3FPTimedTextStatus& status, TimedTextLayerSlot slot) noexcept;
     void GetSubtitlePresentation(std::uint64_t& sequence, std::int64_t& qpc) noexcept;
@@ -559,6 +573,11 @@ public:
     std::uint32_t HdrMetadataSource() const noexcept;
 
 private:
+    FFFResult CopyFrameLocked(void* pixels, std::uint32_t capacity, std::uint32_t& width,
+        std::uint32_t& height, std::uint32_t layout, std::uint32_t format) noexcept;
+    FFFResult SaveScreenshotJxlCore(const char* pathUtf8, void* pngPixels,
+        std::uint32_t pngCapacity, std::uint32_t& width, std::uint32_t& height,
+        bool requirePng) noexcept;
     bool VrrActive() const noexcept {
         if (!vrrRequested_.load(std::memory_order_acquire)) return false;
         if (!swapAllowTearing_) return false;

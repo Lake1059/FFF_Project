@@ -307,6 +307,7 @@ Public Class Form1
             Function() 播放控制器.当前媒体路径,
             Sub(文本) 信息图层呈现器?.显示操作信息(文本, &HFF69DF8BUI),
             Function() 播放控制器.读取原始帧(),
+            AddressOf 播放控制器.保存原始帧为Jxl并读取同帧Png,
             AddressOf 播放控制器.设置播放速度,
             Function() 播放控制器.当前视图旋转,
             AddressOf 播放控制器.安全读取媒体信息)

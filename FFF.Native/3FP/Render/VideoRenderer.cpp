@@ -6,6 +6,9 @@
 #include "3FP/Render/CicpSupport.h"
 #include "3FP/Render/ShaderBytecode.h"
 #include "3FP/Render/SdrShaderBytecode.h"
+#include "3FP/Render/ColorMathCpu.h"
+#include "3FP/Render/ScreenshotJxlEncoder.h"
+#include "3FP/Render/ScreenshotToneMap.h"
 #include <emmintrin.h>
 #include <climits>
 #include <new>
@@ -5377,6 +5380,24 @@ FFFResult PlayerVideoRenderer::ReadbackTexture(ID3D11Texture2D* const source,
     return FFFResult::Success;
 }
 
+FFFScreenshotToneMap::DownMapParams
+PlayerVideoRenderer::ScreenshotDownMapParams() const noexcept {
+    FFFScreenshotToneMap::DownMapParams params{};
+    params.paperWhiteNits = EffectivePaperWhiteNits();
+    params.sdrPeakNits = sdrPeakNits_;
+    // TrueHDR retags the frame to a 1000-nit PQ/2020 contract; an ordinary
+    // stream reports its own mastering/HLG peak (floored at the paper white
+    // so a mislabelled SDR stream cannot open a brighter-than-input window).
+    params.sourcePeakNits = videoTrueHdrActive_.load(std::memory_order_acquire)
+        ? 1000.0f
+        : std::max(hdrProcessor_.State().sourcePeakNits, params.paperWhiteNits);
+    params.hdrSource = videoTrueHdrActive_.load(std::memory_order_acquire) ||
+        hdrProcessor_.IsHdrSourceStream();
+    params.sdrBt709Passthrough = cachedVideoSettings_.transfer == 0 &&
+        cachedVideoSettings_.gamut == 0;
+    return params;
+}
+
 FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     const std::uint32_t capacity, std::uint32_t& width, std::uint32_t& height,
     const std::uint32_t layout, const std::uint32_t format) noexcept {
@@ -5385,7 +5406,12 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     if (!hasCachedVideo_ || (!d3d12_ && (!device_ || !context_)))
         return FFFResult::InvalidState;
     std::lock_guard presentLock(presentMutex_);
+    return CopyFrameLocked(pixels, capacity, width, height, layout, format);
+}
 
+FFFResult PlayerVideoRenderer::CopyFrameLocked(void* const pixels,
+    const std::uint32_t capacity, std::uint32_t& width, std::uint32_t& height,
+    const std::uint32_t layout, const std::uint32_t format) noexcept {
     // Source resolution honours the view rotation: an odd quarter turn presents the
     // picture with its axes swapped, and a screenshot of a rotated photo must come
     // out portrait rather than letterboxed into a landscape frame.
@@ -5401,7 +5427,103 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     if (pixels == nullptr)
         return FFFResult::BufferTooSmall;   // size query: caller re-calls with a buffer
 
+    // Reject short buffers before drawing or changing any temporary state.
+    if (capacity < static_cast<std::uint64_t>(targetWidth) * targetHeight * (format == 1 ? 8u : 4u))
+        return FFFResult::BufferTooSmall;
+    // PNG 8-bit SDR product on the 16-bit HDR / wide-gamut chains: read the
+    // rendered FP16 frame and down-map it on the CPU with the shared
+    // TrueToneCap-style kernel (paper-white-anchored segmented curve; see
+    // ScreenshotToneMap.h). The classification-free kernel covers SDR sources,
+    // static HDR10/HLG and TrueHDR frames; a per-window ST 2094 curve or an
+    // external colour transform cannot be reproduced from the rendered frame,
+    // so those keep the scoped SDR re-render below.
+    const bool sixteenBitChain = format == 0 && ShaderColorMode() >= 2u;
+    bool scopedSdrRender = false;
+    if (sixteenBitChain) {
+        // The path decision below depends on which timed-text layers actually
+        // rendered. Refresh the current layer generation first; the ordinary
+        // presenter may not have drawn a newly submitted subtitle yet.
+        for (const auto slot : {TimedTextLayerSlot::Danmaku, TimedTextLayerSlot::Subtitle,
+            TimedTextLayerSlot::Lyrics, TimedTextLayerSlot::Disc,
+            TimedTextLayerSlot::PlayerInformation}) {
+            const auto result = DrawTimedText(slot);
+            if (result != FFFResult::Success) return result;
+        }
+        const auto hdrState = hdrProcessor_.State();
+        DynamicShaderSettings dynamicProbe{};
+        std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> curveProbe{};
+        if (hdrState.dynamic.externalTransform ||
+            BuildDynamicToneSettings(hdrState.dynamic, dynamicProbe, curveProbe))
+            scopedSdrRender = true;
+        // D2D rasterises overlay layers into the FP16 surface in linear scRGB
+        // (it applies the sRGB decode to the 8-bit source pixels), while the
+        // video underneath carries the 709 paper-white raise. No single CPU
+        // kernel can invert both transfers, so any rendered layer keeps the
+        // scoped SDR re-render, which re-rasterises text and bitmaps in the
+        // coded SDR domain the 8-bit product expects.
+        for (const auto count : timedTextRenderedCommandCounts_)
+            if (count != 0) { scopedSdrRender = true; break; }
+    }
+    const bool overrideSdr = scopedSdrRender;
+    if (overrideSdr && hdrInputsDirty_.exchange(false)) RefreshHdrShaderInputs();
+    const auto savedSettings = cachedVideoSettings_;
+    const auto restoreOutput = [this, overrideSdr, savedSettings](PlayerVideoRenderer*) noexcept {
+        if (!overrideSdr) return;
+        sdrReadback_ = false;
+        RefreshHdrShaderInputs();
+        cachedVideoSettings_ = savedSettings;
+        // Rebuild the presentation overlays before unlocking. SDR readback
+        // re-rasterises text AND bitmaps rather than guessing which transfer
+        // function produced a linear FP16 overlay pixel.
+        ReleaseTimedTextResources(true);
+        for (const auto slot : {TimedTextLayerSlot::Danmaku, TimedTextLayerSlot::Subtitle,
+            TimedTextLayerSlot::Lyrics, TimedTextLayerSlot::Disc, TimedTextLayerSlot::PlayerInformation}) {
+            if (DrawTimedText(slot) != FFFResult::Success) ReleaseTimedTextSlotResources(slot);
+        }
+        if (!d3d12_ && sourceCoverArt_) {
+            coverBackdropVideoGeneration_ = UINT64_MAX;
+            // A screenshot must not leave its SDR backdrop in the live HDR cache.
+            if (RenderCoverBackdropCache() != FFFResult::Success)
+                ReleaseCoverBackdropResources();
+            cachedVideoSettings_ = savedSettings;
+        }
+    };
+    std::unique_ptr<PlayerVideoRenderer, decltype(restoreOutput)> outputScope(this, restoreOutput);
+    if (overrideSdr) {
+        sdrReadback_ = true;
+        RefreshHdrShaderInputs();
+        ReleaseTimedTextResources(true);
+        if (!d3d12_ && sourceCoverArt_) {
+            coverBackdropVideoGeneration_ = UINT64_MAX;
+            const auto backdrop = RenderCoverBackdropCache();
+            if (backdrop != FFFResult::Success) return backdrop;
+        }
+    }
+
     if (d3d12_) {
+        if (sixteenBitChain && !scopedSdrRender) {
+            try {
+                std::vector<std::uint16_t> half(
+                    static_cast<std::size_t>(width) * height * 4u);
+                const auto read = ReadD3D12Picture(width, height,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0, width, height, half.data(),
+                    static_cast<std::uint64_t>(half.size()) * sizeof(std::uint16_t), true);
+                if (read != FFFResult::Success) return read;
+                const auto params = ScreenshotDownMapParams();
+                if (ShaderColorMode() == 3u)
+                    FFFScreenshotToneMap::PqHalfToBgra8(half.data(),
+                        static_cast<std::uint8_t*>(pixels),
+                        static_cast<std::size_t>(width) * height, params);
+                else
+                    FFFScreenshotToneMap::ScRgbHalfToBgra8(half.data(),
+                        static_cast<std::uint8_t*>(pixels),
+                        static_cast<std::size_t>(width) * height, params);
+            } catch (...) {
+                return FFFResult::NativeFailure;
+            }
+            finalReadbackFormat_ = 8u;
+            return FFFResult::Success;
+        }
         const auto result = ReadD3D12Picture(width, height, format == 1 ? DXGI_FORMAT_R16G16B16A16_FLOAT :
             DXGI_FORMAT_B8G8R8A8_UNORM, 0, 0, width, height, pixels, capacity, true);
         if (result == FFFResult::Success) finalReadbackFormat_ = format == 1 ? 16u : 8u;
@@ -5410,7 +5532,8 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
 
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> target;
-    const auto acquired = AcquireOffscreenTarget(targetWidth, targetHeight, format,
+    const auto readFormat = (sixteenBitChain && !scopedSdrRender) ? 1u : format;
+    const auto acquired = AcquireOffscreenTarget(targetWidth, targetHeight, readFormat,
         texture.GetAddressOf(), target.GetAddressOf());
     if (acquired != FFFResult::Success) return acquired;
     // AcquireOffscreenTarget hands back *borrowed* references to members it owns, and
@@ -5438,11 +5561,110 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     }
     context_->OMSetRenderTargets(0, nullptr, nullptr);
 
+    if (sixteenBitChain && !scopedSdrRender) {
+        try {
+            std::vector<std::uint16_t> half(
+                static_cast<std::size_t>(targetWidth) * targetHeight * 4u);
+            const auto halfRead = ReadbackTexture(texture.Get(), half.data(),
+                static_cast<std::uint32_t>(half.size() * sizeof(std::uint16_t)),
+                targetWidth, targetHeight, 1);
+            if (halfRead != FFFResult::Success) return halfRead;
+            const auto params = ScreenshotDownMapParams();
+            if (ShaderColorMode() == 3u)
+                FFFScreenshotToneMap::PqHalfToBgra8(half.data(),
+                    static_cast<std::uint8_t*>(pixels),
+                    static_cast<std::size_t>(targetWidth) * targetHeight, params);
+            else
+                FFFScreenshotToneMap::ScRgbHalfToBgra8(half.data(),
+                    static_cast<std::uint8_t*>(pixels),
+                    static_cast<std::size_t>(targetWidth) * targetHeight, params);
+        } catch (...) {
+            return FFFResult::NativeFailure;
+        }
+        finalReadbackFormat_ = 8u;
+        return FFFResult::Success;
+    }
     const auto read = ReadbackTexture(texture.Get(), pixels, capacity, targetWidth,
         targetHeight, format);
     if (read != FFFResult::Success) return read;
     finalReadbackFormat_ = format == 1 ? 16u : 8u;
     return FFFResult::Success;
+}
+
+// JPEG XL 10-bit HDR screenshot product: the raw shader FP16 output and shared
+// PQ quantization kernel. The paired PNG keeps CopyFrame's SDR compositor path.
+FFFResult PlayerVideoRenderer::SaveScreenshotJxl(const char* pathUtf8) noexcept {
+    std::uint32_t width = 0, height = 0;
+    return SaveScreenshotJxlCore(pathUtf8, nullptr, 0, width, height, false);
+}
+
+FFFResult PlayerVideoRenderer::SaveScreenshotJxlWithPng(const char* pathUtf8,
+    void* const pngPixels, const std::uint32_t pngCapacity,
+    std::uint32_t& width, std::uint32_t& height) noexcept {
+    return SaveScreenshotJxlCore(pathUtf8, pngPixels, pngCapacity, width, height, true);
+}
+
+FFFResult PlayerVideoRenderer::SaveScreenshotJxlCore(const char* pathUtf8,
+    void* const pngPixels, const std::uint32_t pngCapacity,
+    std::uint32_t& width, std::uint32_t& height, const bool requirePng) noexcept {
+    width = 0;
+    height = 0;
+    if (!FFFScreenshotJxl::RuntimeAvailable()) return FFFResult::NotSupported;
+    if (pathUtf8 == nullptr) return FFFResult::InvalidArgument;
+
+    // The size query and both product renders stay under the same device/present
+    // locks. The video cache and its color/overlay state cannot advance between
+    // the raw FP16 JXL capture and the normal SDR CopyFrame path for PNG.
+    std::lock_guard deviceLock(deviceMutex_);
+    if (!hasCachedVideo_ || (!d3d12_ && (!device_ || !context_)))
+        return FFFResult::InvalidState;
+    std::lock_guard presentLock(presentMutex_);
+    const auto captureColorMode = ShaderColorMode();
+    if (captureColorMode < 2u) return FFFResult::NotSupported;
+
+    auto result = CopyFrameLocked(nullptr, 0, width, height, 0, 1);
+    if (result != FFFResult::BufferTooSmall || width == 0 || height == 0)
+        return result == FFFResult::Success ? FFFResult::InvalidState : result;
+
+    constexpr auto maxCapacity = std::numeric_limits<std::uint32_t>::max();
+    const auto pixels64 = static_cast<std::uint64_t>(width) * height;
+    if (pixels64 > maxCapacity / 8u) return FFFResult::BufferTooSmall;
+    const auto halfBytes = pixels64 * 8u;
+    const auto pngBytes = pixels64 * 4u;
+    if (requirePng && (pngPixels == nullptr || pngBytes > pngCapacity))
+        return FFFResult::BufferTooSmall;
+
+    try {
+        const auto pixels = static_cast<std::size_t>(pixels64);
+        std::vector<std::uint16_t> capture(pixels * 4u);
+        result = CopyFrameLocked(capture.data(), static_cast<std::uint32_t>(halfBytes),
+            width, height, 0, 1);
+        if (result != FFFResult::Success) return result;
+
+        if (requirePng) {
+            auto pngWidth = width;
+            auto pngHeight = height;
+            // Preserve CopyFrame(Bgra8)'s established SDR path. It may need a
+            // scoped SDR re-render to reproduce timed text/bitmap overlays,
+            // external transforms, or dynamic ST 2094; CPU down-mapping the
+            // JXL FP16 capture cannot faithfully reconstruct those cases.
+            result = CopyFrameLocked(pngPixels, pngCapacity, pngWidth, pngHeight, 0, 0);
+            if (result != FFFResult::Success) return result;
+            if (pngWidth != width || pngHeight != height) return FFFResult::InvalidState;
+        }
+
+        std::vector<std::uint16_t> pq10(pixels * 4u);
+        if (captureColorMode == 3u)
+            FFFScreenshotToneMap::PqHalfToJxlPq10(capture.data(), pq10.data(), pixels);
+        else
+            FFFScreenshotToneMap::ScRgbHalfToJxlPq10(capture.data(), pq10.data(), pixels);
+
+        result = FFFScreenshotJxl::EncodePq10(pq10.data(), width, height, pathUtf8, 1.0f);
+        if (result != FFFResult::Success) return result;
+        return FFFResult::Success;
+    } catch (...) {
+        return FFFResult::NativeFailure;
+    }
 }
 
 // The single place that answers "does this frame upload through the staging ring".
@@ -9452,9 +9674,8 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     const auto d3d11Frame = frame->format == AV_PIX_FMT_D3D11;
     const auto cudaFrame = frame->format == AV_PIX_FMT_CUDA;
     const auto d3d12Frame = frame->format == AV_PIX_FMT_D3D12;
-    static bool loggedDecodedFrameFormat = false;
-    if (!loggedDecodedFrameFormat) {
-        loggedDecodedFrameFormat = true;
+    static std::atomic<bool> loggedDecodedFrameFormat{false};
+    if (!loggedDecodedFrameFormat.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
             "[d3d12] decoded frame format=%d (d3d12=%d) hw_frames=%p width=%d height=%d\n",
             static_cast<int>(frame->format), d3d12Frame ? 1 : 0,

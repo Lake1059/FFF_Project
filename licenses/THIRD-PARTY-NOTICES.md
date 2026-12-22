@@ -2,7 +2,7 @@
 
 适用范围：`FFF.Player`（3FP）、`FFF.Native.dll`、随包运行库与 AI 字幕扩展包。
 本文件是**事实与分发边界清单**，不是法律意见；许可条款以各组件原文为准。
-最后核对：2026-12-09。
+最后核对：2026-12-22。
 
 文件位置：仓库内 `LICENSE.txt` 位于根目录，`NOTICE`、`LICENSING.md`、`THIRD-PARTY-NOTICES.md`、`ASSETS.md` 位于 `licenses/`。散装发布包会把后四者复制到包根，并保留 `licenses/` 子树；下文对这些文件的引用在仓库与发布包两种布局中均按同名文件解析。
 
@@ -50,6 +50,19 @@
 | libxml2 | MIT | `libxml2.dll` |
 
 LGPL 组件如随完整包分发，应保留许可文本，并提供对应源码/可重新链接的获取方式。**已补齐**：`licenses/LGPL-2.1-only.txt`、`licenses/LGPL-CREDITS.md` 与 `licenses/LIBASS-SOURCE-OFFER.md`；后者列明上游源码、动态 DLL 替换方式和三年书面提供承诺，前者保留 libbluray/libudfread/libiconv/fribidi 的版权归属。vcpkg 的 `libbluray`、`libudfread`、`libiconv`、`libxml2` 共享目录 `copyright` 在本机为 0 字节，本仓已用上游 `COPYING` / `Copyright` 回退文本补齐到 `licenses/vcpkg-*.txt`，发布脚本按回退件收集，避免 0 字节缺件。
+
+## 2.2 JPEG XL 截图运行时（vcpkg，随本体包）
+
+`FFF.Native.dll` 对 `jxl.dll` 使用 delay-load；发布时除主 DLL 外还必须带齐其 PE 依赖闭包及其许可证。Debug/Release 分别取 vcpkg 对应的 `debug/bin` 与 `bin`：
+
+| port | 许可 | 随包件 |
+|---|---|---|
+| libjxl | BSD-3-Clause | `jxl.dll`、`jxl_cms.dll`、`jxl_threads.dll` |
+| highway | Apache-2.0 OR BSD-3-Clause（上游随包版权文本含两份许可） | `hwy.dll` |
+| brotli | MIT | `brotlidec.dll`、`brotlienc.dll`、`brotlicommon.dll`（与 libass 运行时共享） |
+| lcms | MIT | `lcms2-2.dll` |
+
+对应原文随包保存在 `licenses/vcpkg-libjxl.txt`、`vcpkg-highway.txt`、`vcpkg-brotli.txt`、`vcpkg-lcms.txt`；`tools/发布3FP.ps1` 也会从当前 vcpkg manifest 安装重新校验并收集这些文本。准备脚本同时校验 `vcpkg.json` 声明和已安装包状态，旧安装缺 libjxl 时会走 vcpkg manifest 准备步骤。
 
 ## 2.1 LibRaw（libraw.dll，动态链接）
 
@@ -129,7 +142,7 @@ AI 字幕的宿主侧集成代码（控制器、菜单、设置页、worker 启�
 
 ## 7. 许可文本目录与发布门禁
 
-- `licenses/`：本仓第一方收集的第三方许可原文（abseil、libiamf、OAR/OBR、pffft、FLAC、opus、LibRaw 双许可、GPLv2/GPLv3、LGPL-2.1、LGPL 版权归属、LakeUI GPL-3.0、vcpkg 回退文本、NuGet 汇总等）。
+- `licenses/`：本仓第一方收集的第三方许可原文（abseil、libiamf、OAR/OBR、pffft、FLAC、opus、LibRaw 双许可、GPLv2/GPLv3、LGPL-2.1、LGPL 版权归属、LakeUI GPL-3.0、vcpkg 回退文本（含 JPEG XL 运行时闭包）、NuGet 汇总等）。
 - `licenses/ai/`：AI 扩展包用的 Apache-2.0、MIT、BSD-3-Clause、PSF-2.0 与 AI NOTICE。
 - `tools/发布3FP.ps1` **已实现**在打包时收集 `ASSETS.md`、`NOTICE`、本文件、`LICENSING.md`、`licenses/`（含 `LIBASS-SOURCE-OFFER.md`、`NUGET-NOTICES.md`、`LakeUI-COMMERCIAL-AUTHORIZATION-NOTICE.md`、`libraw-*`）与 vcpkg/LakeUI 文本；缺件默认中止，`FFF_ALLOW_MISSING_LICENSES=1` 只能显式放行。
 - 默认 `发布3FP.ps1` 生成本体包。`-IncludeExternalRuntime` 检查并复制 FFmpeg 运行库，生成完整运行时包。

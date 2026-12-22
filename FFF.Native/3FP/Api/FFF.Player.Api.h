@@ -2040,6 +2040,24 @@ FFF3FP_API FFFResult FFF3FP_CopyFrame(FFF3FPHandle player, void* pixels,
 FFF3FP_API FFFResult FFF3FP_GetLastCopyFrameBitDepth(FFF3FPHandle player,
     std::uint32_t* bitDepth) noexcept;
 
+// JPEG XL 10-bit HDR screenshot (Rec.2100 PQ over BT.2020, 4:4:4, absolute PQ
+// codes -- real HDR, no tone mapping). Appended after the readback exports, so
+// PlayerApiVersion is unchanged and hosts resolve this dynamically. Requires
+// an HDR-capable output chain (scRGB / HDR10) and the runtime jxl.dll;
+// returns NotSupported when either is absent. An SDR display of the same
+// content keeps using FFF3FP_CopyFrame(Bgra8).
+FFF3FP_API FFFResult FFF3FP_SaveScreenshotJxl(FFF3FPHandle player,
+    const char* pathUtf8) noexcept;
+// Additive two-call paired export. JXL uses the FP16 capture; PNG uses the
+// established CopyFrame(Bgra8) SDR compositor path (including scoped SDR
+// re-render for overlays/dynamic transforms). Both render the same cached video
+// frame while one device/present lock is held. Pass pngPixels=null to get
+// width/height and BufferTooSmall; a short capacity also returns BufferTooSmall
+// without writing pixels or creating the JXL file. Capacity is in bytes.
+FFF3FP_API FFFResult FFF3FP_SaveScreenshotJxlWithPng(FFF3FPHandle player,
+    const char* pathUtf8, void* pngPixels, std::uint32_t pngCapacity,
+    std::uint32_t* width, std::uint32_t* height) noexcept;
+
 // --- View rotation (quarter turns clockwise, 0..3) ---
 //
 // Appended after the v16 surface, like the VSR entry points above, so

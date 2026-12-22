@@ -47,6 +47,36 @@ function Get-MissingDependencyFiles {
     }
 }
 
+function Get-VcpkgManifestDependencyNames {
+    param([Parameter(Mandatory = $true)][string]$ProjectRoot)
+    $manifestPath = Join-Path $ProjectRoot 'vcpkg.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "The vcpkg manifest was not found: $manifestPath"
+    }
+    $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+    @($manifest.dependencies | ForEach-Object {
+        if ($_ -is [string]) { $_ } else { [string]$_.name }
+    } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
+function Get-MissingVcpkgPackages {
+    param([Parameter(Mandatory = $true)][string]$ProjectRoot,
+        [Parameter(Mandatory = $true)][string[]]$PackageNames)
+    $statusPath = Join-Path $ProjectRoot 'third_party\vcpkg_installed\vcpkg\status'
+    if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) {
+        return @($PackageNames | ForEach-Object { "vcpkg status: $_" })
+    }
+    $records = [regex]::Split([IO.File]::ReadAllText($statusPath), '\r?\n\s*\r?\n')
+    foreach ($package in $PackageNames) {
+        $escaped = [regex]::Escape($package)
+        $installed = @($records | Where-Object {
+            $_ -match "(?m)^Package:\s*$escaped\s*$" -and
+            $_ -match '(?m)^Architecture:\s*x64-windows\s*$'
+        }).Count -gt 0
+        if (-not $installed) { "vcpkg status: $package" }
+    }
+}
+
 function Assert-LibiamfReady {
     param([Parameter(Mandatory = $true)][string]$ProjectRoot,
         [string]$Configuration = 'Release', [switch]$IncludeDebugSymbols)
@@ -93,6 +123,15 @@ function Initialize-NativeDependencies {
     }
     if ($missing.Count) { throw "Incomplete LibRaw dependencies. Run tools/准备LibRaw.ps1. Missing: $($missing -join ', ')" }
 
+    $requiredManifestPackages = @('libass', 'libbluray', 'libjxl')
+    $manifestPackages = @(Get-VcpkgManifestDependencyNames -ProjectRoot $ProjectRoot)
+    $missingManifestPackages = @($requiredManifestPackages | Where-Object {
+        $_ -notin $manifestPackages
+    })
+    if ($missingManifestPackages.Count) {
+        throw "vcpkg.json is missing required manifest dependencies: $($missingManifestPackages -join ', ')"
+    }
+
     $vcpkgRoot = Join-Path $ProjectRoot 'third_party\vcpkg_installed\x64-windows'
     $libDirectory = if ($Configuration -eq 'Debug') { 'debug\lib' } else { 'lib' }
     $binDirectory = if ($Configuration -eq 'Debug') { 'debug\bin' } else { 'bin' }
@@ -102,13 +141,18 @@ function Initialize-NativeDependencies {
         'brotlicommon.dll', 'brotlidec.dll', 'fribidi-0.dll', 'harfbuzz.dll')
     $runtimeNames += if ($Configuration -eq 'Debug') { @('bz2d.dll', 'freetyped.dll', 'libpng16d.dll', 'zd.dll') } `
         else { @('bz2.dll', 'freetype.dll', 'libpng16.dll', 'z.dll') }
+    $vcpkgFiles += @('include\jxl\encode.h', "$libDirectory\jxl.lib")
+    $runtimeNames += @('jxl.dll', 'jxl_cms.dll', 'jxl_threads.dll', 'hwy.dll',
+        'brotlidec.dll', 'brotlienc.dll', 'brotlicommon.dll', 'lcms2-2.dll')
     $vcpkgFiles += @($runtimeNames | ForEach-Object { "$binDirectory\$_" })
     $missing = @(Get-MissingDependencyFiles -Root $vcpkgRoot -RelativePaths $vcpkgFiles)
+    $missing += @(Get-MissingVcpkgPackages -ProjectRoot $ProjectRoot -PackageNames $requiredManifestPackages)
     if ($missing.Count -and -not $SkipPreparation) {
         & (Join-Path $toolsDirectory '准备Libass.ps1')
         $missing = @(Get-MissingDependencyFiles -Root $vcpkgRoot -RelativePaths $vcpkgFiles)
+        $missing += @(Get-MissingVcpkgPackages -ProjectRoot $ProjectRoot -PackageNames $requiredManifestPackages)
     }
-    if ($missing.Count) { throw "Incomplete libass/disc dependencies. Run tools/准备Libass.ps1. Missing: $($missing -join ', ')" }
+    if ($missing.Count) { throw "Incomplete libass/disc/libjxl vcpkg dependencies for $Configuration. Run tools/准备Libass.ps1. Missing: $($missing -join ', ')" }
 
     if (-not $SkipIamf) {
         $missing = @(Get-MissingDependencyFiles -Root (Join-Path $ProjectRoot 'third_party\libiamf') `

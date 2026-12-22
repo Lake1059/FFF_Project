@@ -102,6 +102,13 @@ public:
         { return videoRenderer_.CopyFrame(pixels, capacity, width, height, layout, format); }
     std::uint32_t LastCopyFrameBitDepth() const noexcept
         { return videoRenderer_.FinalReadbackBitDepth(); }
+    /// JPEG XL 10-bit HDR screenshot (see FFF3FP_SaveScreenshotJxl).
+    FFFResult SaveScreenshotJxl(const char* pathUtf8) noexcept
+        { return videoRenderer_.SaveScreenshotJxl(pathUtf8); }
+    FFFResult SaveScreenshotJxlWithPng(const char* pathUtf8, void* pngPixels,
+        std::uint32_t pngCapacity, std::uint32_t& width, std::uint32_t& height) noexcept
+        { return videoRenderer_.SaveScreenshotJxlWithPng(pathUtf8, pngPixels,
+            pngCapacity, width, height); }
     FFFResult Play() noexcept;
     FFFResult Pause() noexcept;
     FFFResult DiscardAudioOutput() noexcept;

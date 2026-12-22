@@ -1103,6 +1103,61 @@ Friend Module 播放器原生接口
         End Try
     End Function
 
+    ' JPEG XL 10 位 HDR 截图（Rec.2100 PQ/BT.2020/4:4:4，绝对 PQ 码）。追加导出，
+    ' 旧内核缺席时能力属性答 False；SDR 输出链和 jxl.dll 缺席时内核答"不支持"。
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 保存截图Jxl原型(播放器 As 播放器原生句柄,
+        <MarshalAs(UnmanagedType.LPUTF8Str)> 路径UTF8 As String) As 原生播放器结果
+
+    Private ReadOnly 保存截图Jxl函数 As 保存截图Jxl原型 =
+        解析可选导出(Of 保存截图Jxl原型)("FFF3FP_SaveScreenshotJxl")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 保存截图Jxl与Png原型(播放器 As 播放器原生句柄,
+        <MarshalAs(UnmanagedType.LPUTF8Str)> 路径UTF8 As String, Png像素 As IntPtr,
+        Png容量 As UInteger, ByRef 宽 As UInteger, ByRef 高 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 保存截图Jxl与Png函数 As 保存截图Jxl与Png原型 =
+        解析可选导出(Of 保存截图Jxl与Png原型)("FFF3FP_SaveScreenshotJxlWithPng")
+
+    ''' <summary>当前内核是否提供 JPEG XL 截图导出（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持截图Jxl As Boolean
+        Get
+            Return 保存截图Jxl函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>当前内核是否提供同一缓存帧的 JXL+PNG 导出（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持截图Jxl与Png As Boolean
+        Get
+            Return 保存截图Jxl与Png函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>把当前帧存为 JPEG XL 10 位 HDR 文件。路径按 UTF-8 编码传入。</summary>
+    Friend Function 保存截图Jxl(播放器 As 播放器原生句柄, 路径 As String) As Boolean
+        Dim 函数 = 保存截图Jxl函数
+        If 函数 Is Nothing Then Return False
+        Try
+            Return 函数(播放器, 路径) = 原生播放器结果.成功
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
+    ''' <summary>从同一锁定缓存帧导出 JXL 与既有 SDR compositor 生成的 PNG 字节。</summary>
+    Friend Function 保存截图Jxl并复制Png(播放器 As 播放器原生句柄, 路径 As String,
+                                          Png像素 As IntPtr, Png容量 As UInteger,
+                                          ByRef 宽 As UInteger, ByRef 高 As UInteger) As 原生播放器结果
+        Dim 函数 = 保存截图Jxl与Png函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Try
+            Return 函数(播放器, 路径, Png像素, Png容量, 宽, 高)
+        Catch ex As Exception
+            Return 原生播放器结果.原生失败
+        End Try
+    End Function
+
     ' 视图旋转按顺时针四分之一圈计数（0..3），直接使用内核值。
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 设置视图旋转原型(播放器 As 播放器原生句柄,
