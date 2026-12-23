@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
 """Compile and exercise screenshot readback against the release DLL."""
 import argparse
+import glob
 import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from run_media_duration_probe_tests import find_vcvars
+
+def find_vcvars() -> Path:
+    patterns = [
+        r"C:\Program Files\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat",
+        r"C:\Program Files (x86)\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat",
+    ]
+    for pattern in patterns:
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return Path(hits[0])
+    raise SystemExit("vcvars64.bat not found under Program Files")
 
 
 def main() -> int:

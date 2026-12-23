@@ -35,7 +35,7 @@ void Pump() {
 bool Snapshot(FFF3FPHandle player, FFF3FPSnapshot& snapshot) {
     snapshot = {};
     snapshot.size = sizeof(snapshot);
-    snapshot.version = FFF3FP_SNAPSHOT_VERSION;
+    snapshot.version = 23;
     return FFF3FP_GetSnapshot(player, &snapshot) == FFFResult::Success;
 }
 
@@ -488,12 +488,15 @@ int main(int argc, char** argv) {
         {"domain2-sdr10", argv[3], false, false, 10, true},
         {"domain2-scrgb16", argv[3], true, true, 16, true},
         {"overlay-sdr10", argv[2], false, false, 10, false, true},
-        {"overlay-scrgb16", argv[2], false, true, 16, false, true}};
+        {"overlay-scrgb16", argv[2], false, true, 16, false, true},
+        {"overlay-hdr-sdr10", argv[3], false, false, 10, false, true},
+        {"overlay-hdr-scrgb16", argv[3], true, true, 16, false, true}};
     int failures = 0;
     for (unsigned backend : {0u, 1u}) {
         std::vector<std::vector<std::uint8_t>> images(std::size(arms));
         for (unsigned i = 0; i < std::size(arms); ++i) if (!Run(backend, arms[i], images[i])) ++failures;
-        for (const auto pair : {std::pair{1u, 2u}, std::pair{3u, 4u}, std::pair{5u, 6u}, std::pair{7u, 8u}}) {
+        for (const auto pair : {std::pair{1u, 2u}, std::pair{3u, 4u}, std::pair{5u, 6u},
+            std::pair{7u, 8u}, std::pair{9u, 10u}}) {
             if (images[pair.first].empty() || images[pair.first].size() != images[pair.second].size()) { ++failures; continue; }
             int delta = 0;
             for (std::size_t i = 0; i < images[pair.first].size(); ++i)

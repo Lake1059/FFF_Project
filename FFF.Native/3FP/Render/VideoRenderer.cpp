@@ -3812,6 +3812,9 @@ std::uint32_t PlayerVideoRenderer::PreferredOutputBitDepth(
 }
 
 std::uint32_t PlayerVideoRenderer::ShaderColorMode() const noexcept {
+    // A scoped screenshot re-render must use the SDR shader arm even when the
+    // live swap chain is HDR. The request never changes the presentation mode.
+    if (sdrReadback_) return 0u;
     // hdr10Output_ is the active-chain flag, not the fallback permission.
     return hdr10Output_ && actualMode_ == FFF3FPColorMode::MapToHdr
         ? 3u : static_cast<std::uint32_t>(actualMode_);
@@ -4974,8 +4977,11 @@ std::size_t PlayerVideoRenderer::CollectD3D12Overlays(FFF3FPD3D12Overlay* overla
             overlay.viewport = {static_cast<float>(rect.x), static_cast<float>(rect.y),
                 static_cast<float>(rect.width), static_cast<float>(rect.height), 0, 1};
         }
-        const auto flags = (timedTextRenderedHdrHighlights_[index] ? 1u : 0u) | (swapHdr_ ? 2u : 0u);
-        overlay.constants = {static_cast<std::uint32_t>(actualMode_), 0, 0, flags, 0, 0,
+        const auto hdrLinear = !sdrReadback_ && swapHdr_;
+        const auto flags = (timedTextRenderedHdrHighlights_[index] ? 1u : 0u) |
+            (hdrLinear ? 2u : 0u);
+        overlay.constants = {sdrReadback_ ? 0u : static_cast<std::uint32_t>(actualMode_),
+            0, 0, flags, 0, 0,
             std::bit_cast<std::uint32_t>(cachedVideoSettings_.paperWhite),
             std::bit_cast<std::uint32_t>(cachedVideoSettings_.targetPeak)};
     }
@@ -7811,7 +7817,7 @@ FFFResult PlayerVideoRenderer::EnsureTimedTextResources(const TimedTextLayerSlot
     const auto slotIndex = static_cast<std::size_t>(slot);
     if (slotIndex >= ARRAYSIZE(timedTextTextures_)) return FFFResult::InvalidArgument;
     if (swapWidth_ == 0 || swapHeight_ == 0) return FFFResult::Success;
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = !sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr;
     if (timedTextTextures_[slotIndex] != nullptr &&
         timedTextWidths_[slotIndex] == swapWidth_ && timedTextHeights_[slotIndex] == swapHeight_ &&
         timedTextResourcesHdr_ == hdrLinear)
@@ -7935,7 +7941,7 @@ FFFResult PlayerVideoRenderer::EnsureTimedTextBlend() noexcept {
 FFFResult PlayerVideoRenderer::EnsureTimedTextAtlas(const std::uint32_t requestedSize) noexcept {
     const auto size = std::clamp(requestedSize, InitialTimedTextAtlasSize,
         MaximumTimedTextAtlasSize);
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = !sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr;
     if (timedTextAtlasTexture_ != nullptr && timedTextAtlasSize_ >= size &&
         timedTextAtlasHdr_ == hdrLinear)
         return FFFResult::Success;
@@ -8055,7 +8061,7 @@ FFFResult PlayerVideoRenderer::DrawTimedText(const TimedTextLayerSlot slot) noex
     d2dContext_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     d2dContext_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     d2dContext_->SetTextRenderingParams(timedTextRenderingParams_);
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = !sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr;
     // One LRU stamp per layer draw. Every visible sprite refreshes its stamp
     // before any eviction decision for this frame can run, so on-screen text
     // is never the eviction candidate.
@@ -8617,7 +8623,7 @@ void PlayerVideoRenderer::CompositeTimedText(ID3D11RenderTargetView* target,
     auto overlaySettings = cachedVideoSettings_;
     overlaySettings.colorMode = ShaderColorMode();
     overlaySettings.reserved = (timedTextRenderedHdrHighlights_[slotIndex] ? 1u : 0u) |
-        (actualMode_ == FFF3FPColorMode::MapToHdr ? 2u : 0u);
+        (!sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr ? 2u : 0u);
     context_->UpdateSubresource(constants_, 0, nullptr, &overlaySettings, 0, 0);
     context_->PSSetConstantBuffers(0, 1, &constants_);
     context_->PSSetShaderResources(0, ARRAYSIZE(views), views);
@@ -9170,12 +9176,12 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
     FFF_ZCWhitePoint(sdrWhiteLevelNits_, paperWhiteNits_, EffectivePaperWhiteNits(),
         cachedVideoSettings_.targetPeak);
 #endif
-    // Same gate as the per-frame path, so a refresh cannot enable a curve that the
-    // frame path would have refused.
+    // Same gate as the per-frame path. The scoped SDR screenshot is the one
+    // exception: it intentionally runs the SDR tone-map arm on a live HDR chain.
     DynamicShaderSettings dynamicSettings{};
     std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> dynamicCurves{};
     const bool useDynamicCurve = (cachedVideoSettings_.transfer == 1 || cachedVideoSettings_.transfer == 2) &&
-        actualMode_ != FFF3FPColorMode::MapToHdr &&
+        (sdrReadback_ || actualMode_ != FFF3FPColorMode::MapToHdr) &&
         actualMode_ != FFF3FPColorMode::RawHdrAsSdr &&
         BuildDynamicToneSettings(hdrState.dynamic, dynamicSettings, dynamicCurves);
     if (!useDynamicCurve) {

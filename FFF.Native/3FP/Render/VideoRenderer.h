@@ -1108,6 +1108,9 @@ private:
     std::uint32_t offscreenWidth_ = 0;
     std::uint32_t offscreenHeight_ = 0;
     std::uint32_t offscreenFormat_ = 0;
+    // Temporarily render an SDR screenshot from the cached HDR frame. Protected by
+    // the renderer locks; CopyFrameLocked callers hold deviceMutex_ and presentMutex_.
+    bool sdrReadback_ = false;
     // Bit depth of the most recent CopyFrame result (8 or 16), so the host can label
     // the image it just received without inferring it from the request.
     std::uint32_t finalReadbackFormat_ = 0;
