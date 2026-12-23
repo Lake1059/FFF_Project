@@ -11,7 +11,7 @@ Imports System.Windows.Forms
 
 ''' <summary>声航窗口的离屏冒烟：不接播放器，只验证窗口能构建、舞台能绘制、增益控件按路由禁用。</summary>
 Friend Module 声航界面冒烟
-    Friend Function 运行() As Integer
+    Friend Function 运行(Optional 指定后端 As LakeUI.RenderBackend = LakeUI.RenderBackend.Direct3D11) As Integer
         Dim 失败 As Integer = 0
         ' 与播放器一致：按 PerMonitorV2 建窗，否则 150% 缩放下窗口与截图都会错位。
         Dim 验证96Dpi = String.Equals(Environment.GetEnvironmentVariable("FFF_SOUNDSCAPE_TEST_DPI_MODE"), "96", StringComparison.Ordinal)
@@ -26,20 +26,20 @@ Friend Module 声航界面冒烟
         SynchronizationContext.SetSynchronizationContext(New WindowsFormsSynchronizationContext())
         失败 += 验证离屏绘制拒绝空白()
         ' LakeUI 控件走 GPU 绘制；测试进程没有 MyApplication_Startup，先手动选定后端。
-        Dim Direct3D11请求成功 = False
+        Dim LakeUI后端请求成功 = False
         Try
-            Dim 后端结果 = LakeUI.GlobalOptions.SetRenderBackendAsync(LakeUI.RenderBackend.Direct3D11).
+            Dim 后端结果 = LakeUI.GlobalOptions.SetRenderBackendAsync(指定后端).
                 GetAwaiter().GetResult()
-            Direct3D11请求成功 = 后端结果 = LakeUI.BackendSelectionResult.AlreadyActive OrElse
+            LakeUI后端请求成功 = 后端结果 = LakeUI.BackendSelectionResult.AlreadyActive OrElse
                 后端结果 = LakeUI.BackendSelectionResult.Switched OrElse
                 后端结果 = LakeUI.BackendSelectionResult.SelectedForStartup
-            Console.WriteLine($"INFO LakeUI Direct3D11 请求结果={后端结果}")
-            If Not Direct3D11请求成功 Then
-                Console.WriteLine($"FAIL LakeUI Direct3D11 后端请求未成功：{后端结果}")
+            Console.WriteLine($"INFO LakeUI {指定后端} 请求结果={后端结果}")
+            If Not LakeUI后端请求成功 Then
+                Console.WriteLine($"FAIL LakeUI {指定后端} 后端请求未成功：{后端结果}")
                 失败 += 1
             End If
         Catch ex As Exception
-            Console.WriteLine($"FAIL LakeUI Direct3D11 后端初始化失败：{ex.Message}")
+            Console.WriteLine($"FAIL LakeUI {指定后端} 后端初始化失败：{ex.Message}")
             失败 += 1
         End Try
         ' 托管结构与 C 侧 FFF3FPSpatialRenderConfig/Capabilities/Meter 必须逐字节一致。
@@ -119,18 +119,18 @@ Friend Module 声航界面冒烟
             For i = 1 To 40
                 Application.DoEvents()
                 If LakeUI.GlobalOptions.ActiveBackend.HasValue AndAlso
-                    LakeUI.GlobalOptions.ActiveBackend.Value = LakeUI.RenderBackend.Direct3D11 Then Exit For
+                    LakeUI.GlobalOptions.ActiveBackend.Value = 指定后端 Then Exit For
                 Thread.Sleep(100)
             Next
-            If Not Direct3D11请求成功 OrElse
+            If Not LakeUI后端请求成功 OrElse
                 Not LakeUI.GlobalOptions.ActiveBackend.HasValue OrElse
-                LakeUI.GlobalOptions.ActiveBackend.Value <> LakeUI.RenderBackend.Direct3D11 Then
+                LakeUI.GlobalOptions.ActiveBackend.Value <> 指定后端 Then
                 Dim 实际后端 = If(LakeUI.GlobalOptions.ActiveBackend.HasValue,
                     LakeUI.GlobalOptions.ActiveBackend.Value.ToString(), "未激活")
-                Console.WriteLine($"FAIL LakeUI 后端未就绪：请求成功={Direct3D11请求成功} 实际={实际后端} 期望=Direct3D11")
+                Console.WriteLine($"FAIL LakeUI 后端未就绪：请求成功={LakeUI后端请求成功} 实际={实际后端} 期望={指定后端}")
                 失败 += 1
             Else
-                Console.WriteLine($"PASS LakeUI GPU 后端：请求成功={Direct3D11请求成功} 实际={LakeUI.GlobalOptions.ActiveBackend.Value}")
+                Console.WriteLine($"PASS LakeUI GPU 后端：请求成功={LakeUI后端请求成功} 实际={LakeUI.GlobalOptions.ActiveBackend.Value}")
             End If
             Application.DoEvents()
             窗口.刷新场景()

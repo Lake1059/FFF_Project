@@ -168,6 +168,8 @@ Friend NotInheritable Class 声航渲染页
     Friend ReadOnly 槽B按钮 As New LakeUI.ModernButton()
     Friend ReadOnly 导入按钮 As New LakeUI.ModernButton()
     Friend ReadOnly 导出按钮 As New LakeUI.ModernButton()
+    Friend ReadOnly 保存用户预设按钮 As New LakeUI.ModernButton()
+    Friend ReadOnly 删除用户预设按钮 As New LakeUI.ModernButton()
     Friend ReadOnly 恢复默认 As New LakeUI.ModernButton()
 
     Private 正在同步 As Boolean
@@ -184,6 +186,9 @@ Friend NotInheritable Class 声航渲染页
     Private 限幅保持Db As Single
     Private LFE保持Db As Single = -120.0F
     Private 已释放字体 As Boolean
+    Private ReadOnly 用户预设库存储 As 声航用户预设存储
+    Private Shared ReadOnly 内置预设名称 As String() = {"直通", "电影", "音乐", "夜间", "耳机"}
+    Private 当前用户预设名称 As String = Nothing
 
     Private Shared ReadOnly JSON选项 As New JsonSerializerOptions With {
         .WriteIndented = True,
@@ -192,9 +197,10 @@ Friend NotInheritable Class 声航渲染页
         .UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow
     }
 
-    Friend Sub New()
+    Friend Sub New(Optional 预设存储 As 声航用户预设存储 = Nothing)
+        用户预设库存储 = If(预设存储, New 声航用户预设存储())
         BackColor = Color.Transparent
-        BackColor1 = Color.FromArgb(24, 24, 24)
+        BackColor1 = 声航界面主题.背景
         BorderSize = 0
         ScrollBarMode = ScrollMode.Vertical
         ScrollBarWidth = 8
@@ -206,14 +212,14 @@ Friend NotInheritable Class 声航渲染页
         页标题.AutoSize = True
         页标题.BackColor = Color.Transparent
         页标题.Font = 标题字体
-        页标题.ForeColor = Color.YellowGreen
+        页标题.ForeColor = 声航界面主题.强调
         页标题.Text = "渲染与监听"
         Controls.Add(页标题)
 
         页说明.AutoSize = True
         页说明.BackColor = Color.Transparent
         页说明.Font = 说明字体
-        页说明.ForeColor = Color.FromArgb(160, 160, 160)
+        页说明.ForeColor = 声航界面主题.次要
         页说明.Text = "统一空间引擎的监听控制台：声床路由、HOA 阶数、对象宽度、低音管理、" &
             "峰值限幅、双耳 HRTF、BS.1770 空间引擎输出响度与真峰值，以及最后一帧的真实电平。"
         Controls.Add(页说明)
@@ -228,7 +234,7 @@ Friend NotInheritable Class 声航渲染页
         内容标签.AutoSize = True
         内容标签.BackColor = Color.Transparent
         内容标签.Font = 说明字体
-        内容标签.ForeColor = Color.FromArgb(160, 160, 160)
+        内容标签.ForeColor = 声航界面主题.次要
         内容标签.Text = "当前内容：无活动空间场景"
         Controls.Add(内容标签)
 
@@ -249,7 +255,7 @@ Friend NotInheritable Class 声航渲染页
         Controls.Add(恢复默认)
 
         预设.BackColor = Color.Transparent
-        预设.BackColor1 = Color.FromArgb(32, 32, 32)
+        预设.BackColor1 = 声航界面主题.表面
         预设.BorderColor = Color.FromArgb(40, 220, 220, 220)
         预设.BorderSize = 0
         预设.BorderRadius = 5
@@ -262,6 +268,7 @@ Friend NotInheritable Class 声航渲染页
         预设.Items.AddRange(New String() {"预设…", "直通", "电影", "音乐", "夜间", "耳机"})
         预设.SelectedIndex = 0
         AddHandler 预设.SelectedIndexChanged, AddressOf 预设选择
+        刷新用户预设列表()
         Controls.Add(预设)
 
         样式工具按钮(槽A按钮, "A", 38)
@@ -280,17 +287,24 @@ Friend NotInheritable Class 声航渲染页
         Controls.Add(导入按钮)
         Controls.Add(导出按钮)
 
+        样式工具按钮(保存用户预设按钮, "存预设", 62)
+        样式工具按钮(删除用户预设按钮, "删预设", 62)
+        AddHandler 保存用户预设按钮.Click, Sub() 保存用户预设()
+        AddHandler 删除用户预设按钮.Click, Sub() 删除用户预设()
+        Controls.Add(保存用户预设按钮)
+        Controls.Add(删除用户预设按钮)
+
         状态标签.AutoSize = True
         状态标签.BackColor = Color.Transparent
         状态标签.Font = 说明字体
-        状态标签.ForeColor = Color.FromArgb(160, 160, 160)
+        状态标签.ForeColor = 声航界面主题.次要
         状态标签.Text = "等待内核渲染能力…"
         Controls.Add(状态标签)
 
         提示标签.AutoSize = True
         提示标签.BackColor = Color.Transparent
         提示标签.Font = 说明字体
-        提示标签.ForeColor = Color.FromArgb(160, 160, 160)
+        提示标签.ForeColor = 声航界面主题.次要
         提示标签.Text = "设备处理页可导入已设计的校正 FIR；测量 IR 不能直接作为校正滤镜。" &
             "可选 SOFA 与手动姿态旋转也在设备处理页，当前没有自动头部跟踪。" &
             "本页 A/B 为整套渲染配置槽；同源、延迟对齐的平滑 A/B 请用设备处理页。" &
@@ -950,19 +964,107 @@ Friend NotInheritable Class 声航渲染页
        应用配置(读取控件())
    End Sub
 
-   Private Sub 预设选择(sender As Object, e As EventArgs)
-       If 正在同步 OrElse 预设.SelectedIndex <= 0 Then Return
-       Dim 名称 = 预设.SelectedItem?.ToString()
+    Private Sub 预设选择(sender As Object, e As EventArgs)
+        If 正在同步 OrElse 预设.SelectedIndex <= 0 Then Return
+        Dim 名称 = 预设.SelectedItem?.ToString()
        正在同步 = True
        Try
            预设.SelectedIndex = 0
-       Finally
-           正在同步 = False
-       End Try
-       If String.IsNullOrEmpty(名称) Then Return
-       Dim 值 = 生成预设(名称)
-       应用配置(值)
-   End Sub
+        Finally
+            正在同步 = False
+        End Try
+        If String.IsNullOrEmpty(名称) Then Return
+        If 内置预设名称.Any(Function(内置) String.Equals(内置, 名称, StringComparison.OrdinalIgnoreCase)) Then
+            当前用户预设名称 = Nothing
+            Dim 值 = 生成预设(名称)
+            If 应用配置(值) Then
+                RaiseEvent 操作反馈($"已加载内置预设：{名称}")
+            End If
+            Return
+        End If
+
+        Dim 用户值 As 声航渲染配置 = Nothing
+         If Not 用户预设库存储.TryLoad(名称, 用户值) Then
+             当前用户预设名称 = Nothing
+             RaiseEvent 操作反馈("预设“" & 名称 & "”读取失败，文件可能已损坏或不再可用。")
+             刷新用户预设列表()
+             更新端点文案()
+             Return
+         End If
+         If 应用配置(用户值) Then
+             当前用户预设名称 = 名称
+             RaiseEvent 操作反馈("已加载用户预设：" & 名称)
+         Else
+             RaiseEvent 操作反馈("用户预设“" & 名称 & "”未能提交到当前渲染端点。")
+         End If
+         更新端点文案()
+     End Sub
+
+    Private Sub 刷新用户预设列表()
+        If 预设 Is Nothing Then Return
+        正在同步 = True
+        Try
+            预设.Items.Clear()
+            预设.Items.Add("预设…")
+            For Each 名称 In 内置预设名称
+                预设.Items.Add(名称)
+            Next
+            For Each 名称 In 用户预设库存储.ListNames()
+                If Not 内置预设名称.Any(Function(内置) String.Equals(内置, 名称, StringComparison.OrdinalIgnoreCase)) Then
+                    预设.Items.Add(名称)
+                End If
+            Next
+            预设.SelectedIndex = 0
+        Finally
+            正在同步 = False
+        End Try
+    End Sub
+
+    Private Sub 保存用户预设()
+        If 当前能力 Is Nothing OrElse Not 当前能力.可用 Then Return
+        Dim 名称 = LakeUI.ExInputBox(FindForm(),
+            "输入用户预设名称（最多 48 个字符；不能与内置预设重名）",
+            "保存用户预设")
+        If String.IsNullOrWhiteSpace(名称) Then Return
+        名称 = 名称.Trim()
+
+        Dim 已存在 = 用户预设库存储.ListNames().Any(
+            Function(现有) String.Equals(现有, 名称, StringComparison.OrdinalIgnoreCase))
+        If 已存在 AndAlso MessageBox.Show(FindForm(), "用户预设“" & 名称 & "”已存在，覆盖它？",
+            "保存用户预设", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2) <> DialogResult.Yes Then Return
+
+        Dim 错误 As String = Nothing
+        If Not 用户预设库存储.TrySave(名称, 当前配置, 错误) Then
+            RaiseEvent 操作反馈($"保存用户预设失败：{错误}")
+            Return
+        End If
+        当前用户预设名称 = 名称
+        刷新用户预设列表()
+        RaiseEvent 操作反馈($"已保存用户预设：{名称}")
+        更新端点文案()
+    End Sub
+
+    Private Sub 删除用户预设()
+        Dim 名称 = 当前用户预设名称
+        If String.IsNullOrWhiteSpace(名称) Then
+            RaiseEvent 操作反馈("请先从预设下拉框加载一个用户预设。")
+            Return
+        End If
+        If MessageBox.Show(FindForm(), "删除用户预设“" & 名称 & "”？",
+            "删除用户预设", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) <> DialogResult.Yes Then Return
+
+        Dim 错误 As String = Nothing
+        If Not 用户预设库存储.TryDelete(名称, 错误) Then
+            RaiseEvent 操作反馈($"删除用户预设失败：{错误}")
+            Return
+        End If
+        当前用户预设名称 = Nothing
+        刷新用户预设列表()
+        RaiseEvent 操作反馈($"已删除用户预设：{名称}")
+        更新端点文案()
+    End Sub
 
    Private Function 生成预设(名称 As String) As 声航渲染配置
        Dim 值 = 当前配置.复制()
@@ -1300,9 +1402,11 @@ Friend NotInheritable Class 声航渲染页
        预设.Enabled = 可调
        槽A按钮.Enabled = 可调
        槽B按钮.Enabled = 可调
-       导入按钮.Enabled = 可调
-       导出按钮.Enabled = 可调
-       If Not 引擎可用 Then
+        导入按钮.Enabled = 可调
+        导出按钮.Enabled = 可调
+        保存用户预设按钮.Enabled = 可调
+        删除用户预设按钮.Enabled = 可调 AndAlso Not String.IsNullOrWhiteSpace(当前用户预设名称)
+        If Not 引擎可用 Then
            端点标签.Text = "端点：当前内核不支持渲染参数"
            状态标签.Text = "旧内核没有渲染配置导出；本页只读。请更新 FFF.Native。"
            内容标签.Text = If(当前场景 Is Nothing, "当前内容：无活动空间场景", 内容标签.Text)
@@ -1401,8 +1505,10 @@ Friend NotInheritable Class 声航渲染页
        短时响度.Enabled = 启用
        综合响度.Enabled = 启用
        范围响度.Enabled = 启用
-       重置响度.Enabled = 启用
-        If Not 启用 Then 更新扬声器可用性()
+        重置响度.Enabled = 启用
+        保存用户预设按钮.Enabled = 启用
+        删除用户预设按钮.Enabled = 启用 AndAlso Not String.IsNullOrWhiteSpace(当前用户预设名称)
+         If Not 启用 Then 更新扬声器可用性()
    End Sub
     ''' <summary>按 ModernPanel 的逻辑坐标摆放控件；滚动由 ModernPanel 自己处理。</summary>
     Private Sub 重新布局()
@@ -1416,7 +1522,9 @@ Friend NotInheritable Class 声航渲染页
             Dim 工具Y = 90
             导出按钮.Location = New Point(ClientSize.Width - 边 - 导出按钮.Width, 工具Y)
             导入按钮.Location = New Point(导出按钮.Left - 6 - 导入按钮.Width, 工具Y)
-            槽B按钮.Location = New Point(导入按钮.Left - 8 - 槽B按钮.Width, 工具Y)
+            删除用户预设按钮.Location = New Point(导入按钮.Left - 6 - 删除用户预设按钮.Width, 工具Y)
+            保存用户预设按钮.Location = New Point(删除用户预设按钮.Left - 6 - 保存用户预设按钮.Width, 工具Y)
+            槽B按钮.Location = New Point(保存用户预设按钮.Left - 8 - 槽B按钮.Width, 工具Y)
             槽A按钮.Location = New Point(槽B按钮.Left - 4 - 槽A按钮.Width, 工具Y)
             预设.Location = New Point(槽A按钮.Left - 8 - 132, 工具Y)
             预设.Size = New Size(132, 32)

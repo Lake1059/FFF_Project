@@ -9,14 +9,14 @@ Imports LakeUI
 Friend NotInheritable Class HrtfProfiles
     Inherits Form
 
-    Private Shared ReadOnly Background As Color = Color.FromArgb(24, 24, 24)
-    Private Shared ReadOnly Surface As Color = Color.FromArgb(32, 32, 32)
-    Private Shared ReadOnly Ink As Color = Color.FromArgb(220, 220, 220)
-    Private Shared ReadOnly Muted As Color = Color.FromArgb(160, 160, 160)
-    Private Shared ReadOnly Accent As Color = Color.OliveDrab
-    Private Shared ReadOnly AccentBright As Color = Color.YellowGreen
-    Private Shared ReadOnly HoverSurface As Color = Color.FromArgb(40, 220, 220, 220)
-    Private Shared ReadOnly PressedSurface As Color = Color.FromArgb(80, 220, 220, 220)
+    Private Shared ReadOnly Background As Color = 声航界面主题.背景
+    Private Shared ReadOnly Surface As Color = 声航界面主题.表面
+    Private Shared ReadOnly Ink As Color = 声航界面主题.正文
+    Private Shared ReadOnly Muted As Color = 声航界面主题.次要
+    Private Shared ReadOnly Accent As Color = 声航界面主题.强调底
+    Private Shared ReadOnly AccentBright As Color = 声航界面主题.强调
+    Private Shared ReadOnly HoverSurface As Color = 声航界面主题.悬停
+    Private Shared ReadOnly PressedSurface As Color = 声航界面主题.按下
 
     Private ReadOnly _getPlayer As Func(Of IntPtr)
     Private ReadOnly _library As New HrtfLibrary()
@@ -29,7 +29,7 @@ Friend NotInheritable Class HrtfProfiles
     Private ReadOnly _source As New ModernTextBox With {.Width = 270, .Height = 32, .WaterText = "来源、授权或备注", .AccessibleName = "来源备注"}
     Private ReadOnly _details As New ModernTextBox With {.Dock = DockStyle.Fill, .MultiLine = True, .ReadOnly = True, .AccessibleName = "模型路径和指纹"}
     Private ReadOnly _report As New ModernTextBox With {.Dock = DockStyle.Fill, .MultiLine = True, .ReadOnly = True, .AccessibleName = "测试报告"}
-    Private ReadOnly _recommendation As New Label With {.Dock = DockStyle.Fill, .AutoEllipsis = True, .TextAlign = ContentAlignment.MiddleLeft}
+    Private ReadOnly _recommendation As New HtmlColorLabel With {.Dock = DockStyle.Fill, .TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft}
     Private ReadOnly _saveSource As ModernButton
     Private ReadOnly _remove As ModernButton
     Private _refreshing As Boolean
@@ -57,7 +57,8 @@ Friend NotInheritable Class HrtfProfiles
         StyleTextBox(_report, True)
         _models.BackColor = Surface
         _models.ForeColor = Ink
-        _recommendation.ForeColor = AccentBright
+         声航界面主题.StyleLabel(_recommendation)
+         _recommendation.ForeColor = AccentBright
         _recommendation.Padding = New Padding(4, 0, 4, 0)
 
         Dim grid As New TableLayoutPanel With {
@@ -144,10 +145,11 @@ Friend NotInheritable Class HrtfProfiles
         Return row
     End Function
 
-    Private Shared Function Hint(caption As String) As Label
-        Return New Label With {
+    Private Shared Function Hint(caption As String) As HtmlColorLabel
+        Return New HtmlColorLabel With {
             .AutoSize = True, .Text = caption, .Margin = New Padding(4, 8, 8, 8),
-            .ForeColor = Muted, .BackColor = Color.Transparent}
+            .ForeColor = Muted, .BackColor = Color.Transparent,
+            .TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft}
     End Function
 
     Private Function CommandButton(caption As String, action As Action,

@@ -10,21 +10,21 @@ Imports LakeUI
 Friend NotInheritable Class HrtfQuiz
     Inherits Form
 
-    Private Shared ReadOnly Background As Color = Color.FromArgb(24, 24, 24)
-    Private Shared ReadOnly Surface As Color = Color.FromArgb(32, 32, 32)
-    Private Shared ReadOnly Ink As Color = Color.FromArgb(220, 220, 220)
-    Private Shared ReadOnly Muted As Color = Color.FromArgb(160, 160, 160)
-    Private Shared ReadOnly Accent As Color = Color.OliveDrab
-    Private Shared ReadOnly AccentBright As Color = Color.YellowGreen
-    Private Shared ReadOnly HoverSurface As Color = Color.FromArgb(40, 220, 220, 220)
-    Private Shared ReadOnly PressedSurface As Color = Color.FromArgb(80, 220, 220, 220)
+    Private Shared ReadOnly Background As Color = 声航界面主题.背景
+    Private Shared ReadOnly Surface As Color = 声航界面主题.表面
+    Private Shared ReadOnly Ink As Color = 声航界面主题.正文
+    Private Shared ReadOnly Muted As Color = 声航界面主题.次要
+    Private Shared ReadOnly Accent As Color = 声航界面主题.强调底
+    Private Shared ReadOnly AccentBright As Color = 声航界面主题.强调
+    Private Shared ReadOnly HoverSurface As Color = 声航界面主题.悬停
+    Private Shared ReadOnly PressedSurface As Color = 声航界面主题.按下
 
     Private ReadOnly sources As HrtfModel()
     Private ReadOnly playback As HrtfPlayback
     Private ReadOnly locationTest As HrtfTrials
     Private ReadOnly comparison As HrtfAbx
-    Private ReadOnly progressLabel As New Label()
-    Private ReadOnly statusLabel As New Label()
+    Private ReadOnly progressLabel As New HtmlColorLabel()
+    Private ReadOnly statusLabel As New HtmlColorLabel()
     Private ReadOnly listenButtons As ModernButton()
     Private ReadOnly heard As Boolean()
     Private ReadOnly answers As ModernCheckBox()
@@ -76,7 +76,7 @@ Friend NotInheritable Class HrtfQuiz
             .BackColor = Background}
         Controls.Add(layout)
         AddCaption(layout, progressLabel, "", Accent)
-        AddCaption(layout, New Label(),
+         AddCaption(layout, New HtmlColorLabel(),
                    If(abx, "请分别试听 A、B 和 X，再判断 X 与哪一个相同。",
                       "请戴好耳机，试听后选择听到的方向，并为声音的外部化程度评分。"), Ink)
 
@@ -95,7 +95,7 @@ Friend NotInheritable Class HrtfQuiz
                              If(abx, New String() {"X 与 A 相同", "X 与 B 相同"}, HrtfTrials.Directions.ToArray()),
                              If(abx, 2, 4))
         If Not abx Then
-            AddCaption(layout, New Label(), "外部化评分　1 = 声音在头内，5 = 声音清晰地来自头外", Muted)
+             AddCaption(layout, New HtmlColorLabel(), "外部化评分　1 = 声音在头内，5 = 声音清晰地来自头外", Muted)
             ratings = AddChoices(layout, {"1", "2", "3", "4", "5"}, 5)
         Else
             ratings = Array.Empty(Of ModernCheckBox)()
@@ -115,14 +115,14 @@ Friend NotInheritable Class HrtfQuiz
         BeginRound()
     End Sub
 
-    Private Shared Sub AddCaption(layout As TableLayoutPanel, caption As Label, value As String, ink As Color)
+    Private Shared Sub AddCaption(layout As TableLayoutPanel, caption As HtmlColorLabel, value As String, ink As Color)
         caption.Text = value
         caption.ForeColor = ink
         caption.BackColor = Color.Transparent
         caption.Dock = DockStyle.Top
         caption.Height = 34
         caption.Margin = New Padding(0, 2, 0, 2)
-        caption.TextAlign = ContentAlignment.MiddleLeft
+        caption.TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft
         layout.Controls.Add(caption)
     End Sub
 

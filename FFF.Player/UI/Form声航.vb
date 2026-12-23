@@ -1,4 +1,5 @@
 Imports System.ComponentModel
+Imports LakeUI
 
 ''' <summary>声航二级窗口：只读舞台 + IAMF 元素增益。授权模块态只显示模块自报场景。</summary>
 Friend NotInheritable Class Form声航
@@ -11,8 +12,8 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 根布局 As New TableLayoutPanel()
     Private ReadOnly 场景元素布局 As New TableLayoutPanel()
     Private ReadOnly 标题区 As New LakeUI.ModernPanel()
-    Private ReadOnly 标题文案 As New Label()
-    Private ReadOnly 说明文案 As New Label()
+    Private ReadOnly 标题文案 As New HtmlColorLabel()
+    Private ReadOnly 说明文案 As New HtmlColorLabel()
     Private ReadOnly 根导航控件 As New LakeUI.ModernTabListControl()
     Private ReadOnly 固定底栏控件 As New TableLayoutPanel()
     Friend ReadOnly Property RootNavigation As LakeUI.ModernTabListControl
@@ -28,16 +29,16 @@ Friend NotInheritable Class Form声航
     Friend ReadOnly 渲染页控件 As New 声航渲染页()
     Friend ReadOnly 设备页控件 As 声航设备处理
     Friend ReadOnly 元素列表 As New LakeUI.ModernListBox()
-    Private ReadOnly 对象层标题 As New Label()
+    Private ReadOnly 对象层标题 As New HtmlColorLabel()
 
-    Private ReadOnly 增益标签 As New Label()
+    Private ReadOnly 增益标签 As New HtmlColorLabel()
     Friend ReadOnly 增益条 As New LakeUI.ExcellentTrackBar()
     Friend ReadOnly 独奏开关 As New LakeUI.ModernCheckBox()
     Friend ReadOnly 静音开关 As New LakeUI.ModernCheckBox()
-    Friend ReadOnly 元素电平标签 As New Label()
+    Friend ReadOnly 元素电平标签 As New HtmlColorLabel()
     Friend ReadOnly 元素电平条 As New LakeUI.ExcellentProgressBar()
-    Private ReadOnly 提示标签 As New Label()
-    Private ReadOnly 状态标签 As New Label()
+    Private ReadOnly 提示标签 As New HtmlColorLabel()
+    Private ReadOnly 状态标签 As New HtmlColorLabel()
     Private ReadOnly 刷新计时器 As New Timer()
     Private 正在刷新 As Boolean
     Private 正在拖动增益 As Boolean
@@ -51,10 +52,10 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 读取主音量 As Func(Of Single)
     Private ReadOnly 写入主音量 As Func(Of Single, Boolean)
     Private ReadOnly 监听页控件 As 声航监听页
-    Private ReadOnly 主音量标签 As New Label()
+    Private ReadOnly 主音量标签 As New HtmlColorLabel()
     Friend ReadOnly 主音量条 As New LakeUI.ExcellentTrackBar()
-    Private ReadOnly 参考标签 As New Label()
-    Private ReadOnly 输出峰值标签 As New Label()
+    Private ReadOnly 参考标签 As New HtmlColorLabel()
+    Private ReadOnly 输出峰值标签 As New HtmlColorLabel()
     Private ReadOnly 输出峰值条 As New LakeUI.ExcellentProgressBar()
     Private ReadOnly 保存参考按钮 As New LakeUI.ModernButton()
     Private ReadOnly 召回参考按钮 As New LakeUI.ModernButton()
@@ -62,7 +63,7 @@ Friend NotInheritable Class Form声航
     Private ReadOnly 底栏CUT As New LakeUI.ModernButton()
     Private ReadOnly 底栏Mono As New LakeUI.ModernButton()
     Private ReadOnly 底栏旁路 As New LakeUI.ModernButton()
-    Private ReadOnly 底栏旁路回执 As New Label()
+    Private ReadOnly 底栏旁路回执 As New HtmlColorLabel()
     Private ReadOnly 底栏清独听 As New LakeUI.ModernButton()
     Private ReadOnly 底栏计时器 As New Global.System.Windows.Forms.Timer With {.Interval = 100}
     Private ReadOnly REF计时器 As New Global.System.Windows.Forms.Timer With {.Interval = 20}
@@ -226,11 +227,13 @@ Friend NotInheritable Class Form声航
         说明文案.Margin = New Padding(0)
         说明文案.TextAlign = ContentAlignment.MiddleLeft
         说明文案.ForeColor = Color.FromArgb(160, 160, 160)
-        说明文案.AutoEllipsis = True
         说明文案.Text = "监听安全控制、空间场景、渲染参数与节目测量；操作结果和设备回执显示在下方状态栏。"
         标题布局.Controls.Add(标题文案, 0, 0)
         标题布局.Controls.Add(说明文案, 0, 1)
         标题区.Controls.Add(标题布局)
+        声航界面主题.StylePanel(标题区)
+        声航界面主题.StyleLabel(标题文案, True)
+        声航界面主题.StyleSecondaryLabel(说明文案)
         根布局.Controls.Add(标题区, 0, 0)
 
         场景页控件.Dock = DockStyle.Fill
@@ -242,9 +245,9 @@ Friend NotInheritable Class Form声航
 
         RootNavigation.Dock = DockStyle.Fill
         RootNavigation.Margin = New Padding(0)
-        RootNavigation.BackColor = Color.FromArgb(24, 24, 24)
-        RootNavigation.TabStripBackColor = Color.FromArgb(24, 24, 24)
-        RootNavigation.ContentBackColor = Color.FromArgb(24, 24, 24)
+        RootNavigation.BackColor = 声航界面主题.背景
+        RootNavigation.TabStripBackColor = 声航界面主题.背景
+        RootNavigation.ContentBackColor = 声航界面主题.背景
         RootNavigation.TabStripWidth = 164
         RootNavigation.TabItemHeight = 36
         RootNavigation.TabItemHoverBackColor = Color.FromArgb(40, 220, 220, 220)
@@ -290,6 +293,7 @@ Friend NotInheritable Class Form声航
         状态标签.Padding = New Padding(4, 0, 0, 0)
         状态标签.ForeColor = Color.FromArgb(160, 160, 160)
         状态标签.Text = "等待场景…"
+        声航界面主题.StyleSecondaryLabel(状态标签)
         根布局.Controls.Add(状态标签, 0, 2)
         Controls.Add(根布局)
     End Sub
@@ -407,7 +411,6 @@ Friend NotInheritable Class Form声航
         提示标签.Dock = DockStyle.Fill
         提示标签.Margin = New Padding(0)
         提示标签.Padding = New Padding(0, 8, 0, 0)
-        提示标签.AutoEllipsis = True
         提示标签.ForeColor = Color.FromArgb(160, 160, 160)
         提示标签.Font = New Font("Microsoft YaHei UI", 8.0F)
         提示标签.Text = "Solo 后只有独奏元素进总线；Mute 始终优先。电平在推子后、求和前测量。"
@@ -443,12 +446,12 @@ Friend NotInheritable Class Form声航
         Dim 说明 As New TableLayoutPanel With {.Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 2, .Margin = New Padding(0)}
         说明.RowStyles.Add(New RowStyle(SizeType.Percent, 50.0F))
         说明.RowStyles.Add(New RowStyle(SizeType.Percent, 50.0F))
-        For Each 标签 In New Label() {参考标签, 底栏旁路回执}
+        For Each 标签 In New HtmlColorLabel() {参考标签, 底栏旁路回执}
             标签.Dock = DockStyle.Fill
             标签.Margin = New Padding(0)
             标签.TextAlign = ContentAlignment.MiddleLeft
             标签.ForeColor = Color.FromArgb(160, 160, 160)
-            标签.AutoEllipsis = True
+            声航界面主题.StyleSecondaryLabel(标签)
             说明.Controls.Add(标签)
         Next
         参考标签.Text = "REF · 此设备尚未保存数字参考值"

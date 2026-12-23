@@ -13,10 +13,10 @@ Friend NotInheritable Class 声航监听页
         .WrapContents = False, .AutoScroll = True, .Padding = New Padding(16, 10, 16, 16), .BackColor = Color.FromArgb(24, 24, 24)}
     Private ReadOnly 正文字体 As New Font("Microsoft YaHei UI", 9.0F)
     Private ReadOnly 标题字体 As New Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold)
-    Private Shared ReadOnly 强调 As Color = Color.YellowGreen
-    Private Shared ReadOnly 常色 As Color = Color.FromArgb(32, 32, 32)
-    Private Shared ReadOnly 选中色 As Color = Color.OliveDrab
-    Private Shared ReadOnly 警色 As Color = Color.FromArgb(170, 59, 55)
+    Private Shared ReadOnly 强调 As Color = 声航界面主题.强调
+    Private Shared ReadOnly 常色 As Color = 声航界面主题.表面
+    Private Shared ReadOnly 选中色 As Color = 声航界面主题.强调底
+    Private Shared ReadOnly 警色 As Color = 声航界面主题.危险
     Private ReadOnly 路由, 回执, 旁路回执, 目标提示, 节目, 响度, 输出, 反馈 As HtmlColorLabel
     Private ReadOnly 模式(6), 目标(2), 档位(3) As ModernButton
     Private ReadOnly 衰减, 切断, 清除, 归零, 旁路 As ModernButton
@@ -333,7 +333,9 @@ Friend NotInheritable Class 声航监听页
         行.静音 = 按钮(行.容器, "静音", 58, Sub() 处理(声航监听.切换声道(取当前(), 当前代, 槽, False)))
         行.按住 = 按钮(行.容器, "按住独听", 70, Sub() Return)
         配置按住(行.按住, 槽)
-        If DeviceDpi <> 96 Then 行.容器.Scale(New SizeF(DeviceDpi / 96.0F, DeviceDpi / 96.0F))
+        ' LakeUI controls participate in the parent window's PerMonitorV2/DPI
+        ' layout. Do not scale this row a second time; doing so doubled sizes on
+        ' 125% and 150% displays and made the fixed-width meter row clip buttons.
         行.容器.ResumeLayout()
         Return 行
     End Function

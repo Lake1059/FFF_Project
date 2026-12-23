@@ -210,17 +210,17 @@ Friend NotInheritable Class 声航节目检查
     Private 任务源 As CancellationTokenSource
     Private 探测结果, 结果 As 检查报告
     Private ReadOnly 来源 As New List(Of 检查来源)()
-    Private Shared ReadOnly 背景色 As Color = Color.FromArgb(24, 24, 24)
-    Private Shared ReadOnly 表面色 As Color = Color.FromArgb(32, 32, 32)
-    Private Shared ReadOnly 正文色 As Color = Color.FromArgb(220, 220, 220)
-    Private Shared ReadOnly 次字色 As Color = Color.FromArgb(160, 160, 160)
+    Private Shared ReadOnly 背景色 As Color = 声航界面主题.背景
+    Private Shared ReadOnly 表面色 As Color = 声航界面主题.表面
+    Private Shared ReadOnly 正文色 As Color = 声航界面主题.正文
+    Private Shared ReadOnly 次字色 As Color = 声航界面主题.次要
     Private Shared ReadOnly 分组标题字体 As New Font("Microsoft YaHei UI", 9.0F, FontStyle.Bold)
     Private ReadOnly 轨道 As New LakeUI.ModernComboBox With {.Size = New Size(300, 32), .BackColor = Color.Transparent, .BackColor1 = 表面色,
         .ForeColor = 正文色, .Editable = False, .BorderColor = Color.FromArgb(64, 64, 64), .BorderColorFocus = Color.OliveDrab, .BorderSize = 1, .BorderRadius = 5}
     Private ReadOnly 清单 As New LakeUI.ModernListBox With {.Dock = DockStyle.Fill, .ItemHeight = 30, .BackColor = Color.Transparent, .BackColor1 = 表面色,
         .ForeColor = 正文色, .ItemSelectedColor = Color.FromArgb(40, 220, 220, 220)}
-    Private ReadOnly 文件名 As New Label With {.AutoEllipsis = True, .Dock = DockStyle.Fill, .Height = 26, .ForeColor = Color.YellowGreen, .TextAlign = ContentAlignment.MiddleLeft}
-    Private ReadOnly 状态 As New Label With {.Dock = DockStyle.Fill, .ForeColor = 正文色, .AutoEllipsis = True}
+    Private ReadOnly 文件名 As New LakeUI.HtmlColorLabel With {.Dock = DockStyle.Fill, .Height = 26, .ForeColor = 声航界面主题.强调, .TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft}
+    Private ReadOnly 状态 As New LakeUI.HtmlColorLabel With {.Dock = DockStyle.Fill, .ForeColor = 正文色, .TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft}
     Private ReadOnly 起点 As LakeUI.ModernNumericUpDown = 数字(0, 9999999, 0, 3)
     Private ReadOnly 终点 As LakeUI.ModernNumericUpDown = 数字(0, 9999999, 0, 3)
     Private ReadOnly 真峰 As LakeUI.ModernNumericUpDown = 数字(-60, 12, -1, 1)
@@ -245,13 +245,13 @@ Friend NotInheritable Class 声航节目检查
             .HoverBackColor1 = Color.FromArgb(40, 220, 220, 220), .PressedBackColor1 = Color.FromArgb(80, 220, 220, 220),
             .ForeColor = 正文色, .Margin = New Padding(3, 1, 3, 1)}
     End Function
-    Private Shared Function 标签(文字 As String) As Label
-        Return New Label With {.Text = 文字, .AutoSize = True, .ForeColor = 次字色, .Margin = New Padding(5, 9, 2, 3)}
+    Private Shared Function 标签(文字 As String) As LakeUI.HtmlColorLabel
+        Return New LakeUI.HtmlColorLabel With {.Text = 文字, .AutoSize = True, .ForeColor = 次字色, .Margin = New Padding(5, 9, 2, 3), .TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft}
     End Function
-    Private Shared Function 分组标题(文字 As String) As Label
-        Return New Label With {.Text = 文字, .Dock = DockStyle.Fill, .Height = 26, .AutoSize = False, .ForeColor = Color.YellowGreen,
+    Private Shared Function 分组标题(文字 As String) As LakeUI.HtmlColorLabel
+        Return New LakeUI.HtmlColorLabel With {.Text = 文字, .Dock = DockStyle.Fill, .Height = 26, .AutoSize = False, .ForeColor = 声航界面主题.强调,
             .BackColor = 表面色, .Font = 分组标题字体,
-            .TextAlign = ContentAlignment.MiddleLeft, .Padding = New Padding(8, 0, 0, 0), .Margin = New Padding(0, 2, 0, 2)}
+            .TextAlign = LakeUI.HtmlColorLabel.TextAlignEnum.MiddleLeft, .Padding = New Padding(8, 0, 0, 0), .Margin = New Padding(0, 2, 0, 2)}
     End Function
 
     Friend Sub New(Optional 当前文件 As Func(Of String) = Nothing, Optional 跳转 As Action(Of Double) = Nothing)

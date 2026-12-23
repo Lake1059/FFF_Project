@@ -14,10 +14,10 @@ Friend NotInheritable Class 声航设备处理
         .WrapContents = False, .AutoScroll = True, .Padding = New Padding(14, 10, 14, 16)}
     Private ReadOnly 正文字体 As New Font("Microsoft YaHei UI", 9.0F)
     Private ReadOnly 标题字体 As New Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold)
-    Private Shared ReadOnly 背景色 As Color = Color.FromArgb(24, 24, 24)
-    Private Shared ReadOnly 表面色 As Color = Color.FromArgb(32, 32, 32)
-    Private Shared ReadOnly 正文色 As Color = Color.FromArgb(220, 220, 220)
-    Private Shared ReadOnly 次字色 As Color = Color.FromArgb(160, 160, 160)
+    Private Shared ReadOnly 背景色 As Color = 声航界面主题.背景
+    Private Shared ReadOnly 表面色 As Color = 声航界面主题.表面
+    Private Shared ReadOnly 正文色 As Color = 声航界面主题.正文
+    Private Shared ReadOnly 次字色 As Color = 声航界面主题.次要
     Private ReadOnly 路由, 处理状态, 匹配状态, 分支仪表, 延迟状态, 声学状态, 反馈, 草稿状态 As HtmlColorLabel
     Private ReadOnly 启用 As New ModernCheckBox()
     Private ReadOnly 淡化 As ModernNumericUpDown = 数字(0, 100, 10, 1)
@@ -192,8 +192,9 @@ Friend NotInheritable Class 声航设备处理
     End Function
 
     Private Sub 行标签(parent As Control, text As String)
-        Dim c As New Label With {.Text = text, .AutoSize = True, .ForeColor = 次字色,
-            .Font = 正文字体, .Margin = New Padding(4, 9, 2, 3)}
+        Dim c As New HtmlColorLabel With {.Text = text, .AutoSize = True, .ForeColor = 次字色,
+            .Font = 正文字体, .Margin = New Padding(4, 9, 2, 3),
+            .TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft}
         parent.Controls.Add(c)
     End Sub
 
@@ -370,7 +371,7 @@ Friend NotInheritable Class 声航设备处理
         通道区.SuspendLayout()
         For i = 0 To channels - 1
             Dim row As New FlowLayoutPanel With {.AutoSize = True, .WrapContents = False, .Margin = New Padding(0, 1, 0, 1)}
-            Dim label As New Label With {.Text = $"{i + 1:00}  {If(names.Count = channels, names(i), "PCM")}", .Width = 85, .Height = 28, .ForeColor = Color.Gainsboro, .Font = 正文字体, .TextAlign = ContentAlignment.MiddleLeft}
+            Dim label As New HtmlColorLabel With {.Text = $"{i + 1:00}  {If(names.Count = channels, names(i), "PCM")}", .Width = 85, .Height = 28, .ForeColor = Color.Gainsboro, .Font = 正文字体, .TextAlign = HtmlColorLabel.TextAlignEnum.MiddleLeft}
             row.Controls.Add(label)
             Dim item As New 物理行 With {.Trim = 数字(-60, 12, 0, 1), .Delay = 数字(0, 500, 0, 1), .Polarity = New ModernCheckBox(), .Small = New ModernCheckBox(),
                 .Subwoofer = New ModernCheckBox(), .MuteSub = New ModernCheckBox(), .OriginalLfe = New ModernCheckBox()}

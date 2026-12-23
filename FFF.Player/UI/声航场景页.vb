@@ -10,9 +10,13 @@ Friend NotInheritable Class 声航场景页
     Friend ReadOnly 舞台 As New 声航空间舞台()
     Friend ReadOnly 电平卡 As New 声航电平卡()
     Friend ReadOnly 链路栏 As New 声航链路栏()
+    ' This host is deliberately a WinForms Panel: its child table uses the
+    ' custom scene page's device-pixel layout contract. Styling it as a
+    ' ModernPanel would reinterpret Bounds as logical units and double-scale
+    ' the drawer at 150% DPI. Surrounding controls still use LakeUI.
     Friend ReadOnly 元素宿主 As New Panel()
 
-    Private Shared ReadOnly 页背景 As Color = Color.FromArgb(24, 24, 24)
+    Private Shared ReadOnly 页背景 As Color = 声航界面主题.背景
 
     Friend Sub New()
         AutoScaleMode = AutoScaleMode.None
@@ -32,7 +36,7 @@ Friend NotInheritable Class 声航场景页
         元素宿主.Margin = New Padding(0)
         元素宿主.Padding = New Padding(0, 0, 0, 10)
         元素宿主.BackColor = Color.Transparent
-        元素宿主.AutoScroll = True
+        元素宿主.BackColor = Color.Transparent
         元素宿主.Visible = False
         Controls.Add(元素宿主)
 
@@ -281,11 +285,11 @@ Friend Module 声航绘制
     Friend ReadOnly 蓝 As Color = Color.FromArgb(89, 168, 255)
     Friend ReadOnly 琥 As Color = Color.FromArgb(244, 184, 96)
     Friend ReadOnly 红 As Color = Color.FromArgb(255, 107, 107)
-    Friend ReadOnly 卡背景 As Color = Color.FromArgb(32, 32, 32)
-    Friend ReadOnly 卡背景二 As Color = Color.FromArgb(40, 40, 40)
-    Friend ReadOnly 边线 As Color = Color.FromArgb(56, 56, 56)
-    Friend ReadOnly 文字 As Color = Color.FromArgb(220, 220, 220)
-    Friend ReadOnly 次要 As Color = Color.FromArgb(160, 160, 160)
+    Friend ReadOnly 卡背景 As Color = 声航界面主题.表面
+    Friend ReadOnly 卡背景二 As Color = 声航界面主题.表面二
+    Friend ReadOnly 边线 As Color = 声航界面主题.边线
+    Friend ReadOnly 文字 As Color = 声航界面主题.正文
+    Friend ReadOnly 次要 As Color = 声航界面主题.次要
 
     Friend Function 圆角路径(矩形 As RectangleF, 半径 As Single) As GraphicsPath
         Dim 路径 As New GraphicsPath()
@@ -448,7 +452,7 @@ Friend NotInheritable Class 声航空间舞台
     Private _拖拽起点 As Point
     Private _上次鼠标 As Point
     Private _拖拽距离 As Integer
-    Private ReadOnly _视图菜单 As New ContextMenuStrip()
+    Private ReadOnly _视图菜单 As New LakeUI.ModernContextMenu()
     Private ReadOnly _三维标签 As New List(Of 三维标签项)()
     Private _三维障碍 As New List(Of RectangleF)()
     Private _视图按钮 As RectangleF
@@ -463,8 +467,8 @@ Friend NotInheritable Class 声航空间舞台
         Public 优先 As Integer
         Public 放置 As RectangleF
     End Class
-    Private ReadOnly _菜单三维 As New ToolStripMenuItem("3D 视图")
-    Private ReadOnly _菜单平面 As New ToolStripMenuItem("平面视图")
+    Private ReadOnly _菜单三维 As New LakeUI.ModernContextMenu.ModernMenuItem("3D 视图")
+    Private ReadOnly _菜单平面 As New LakeUI.ModernContextMenu.ModernMenuItem("平面视图")
 
     Friend Event 元素点击(标识 As UInteger)
 
@@ -484,39 +488,31 @@ Friend NotInheritable Class 声航空间舞台
     End Sub
 
     Private Sub 构建视图菜单()
-        _视图菜单.BackColor = 卡背景
-        _视图菜单.ForeColor = 文字
-        _视图菜单.ShowImageMargin = False
-        _视图菜单.ShowCheckMargin = True
-        _视图菜单.Renderer = New ToolStripProfessionalRenderer(New 视图菜单配色())
-        _菜单三维.CheckOnClick = False
-        _菜单平面.CheckOnClick = False
+        声航界面主题.StyleMenu(_视图菜单)
         AddHandler _菜单三维.Click, Sub() 设置视图(声航视图模式.三维)
         AddHandler _菜单平面.Click, Sub() 设置视图(声航视图模式.平面)
         _视图菜单.Items.Add(_菜单三维)
         _视图菜单.Items.Add(_菜单平面)
-        _视图菜单.Items.Add(New ToolStripSeparator())
+        _视图菜单.Items.Add(New LakeUI.ModernContextMenu.ModernMenuItem With {.IsSeparator = True})
         AddHandler 添加预设菜单("俯视", 0.0F, 68.0F, 9.0F, New Vector3(0.0F, 1.2F, 0.0F)).Click,
             Sub() 设置相机(0.0F, 68.0F, 9.0F, New Vector3(0.0F, 1.2F, 0.0F))
         AddHandler 添加预设菜单("侧视", 90.0F, 18.0F, 9.0F, New Vector3(0.0F, 1.2F, 0.0F)).Click,
             Sub() 设置相机(90.0F, 18.0F, 9.0F, New Vector3(0.0F, 1.2F, 0.0F))
         AddHandler 添加预设菜单("听者视角", 0.0F, 5.0F, 3.2F, New Vector3(0.0F, 1.2F, 3.2F)).Click,
             Sub() 设置相机(0.0F, 5.0F, 3.2F, New Vector3(0.0F, 1.2F, 3.2F))
-        _视图菜单.Items.Add(New ToolStripSeparator())
-        Dim 复位 = New ToolStripMenuItem("复位视角")
+        _视图菜单.Items.Add(New LakeUI.ModernContextMenu.ModernMenuItem With {.IsSeparator = True})
+        Dim 复位 = New LakeUI.ModernContextMenu.ModernMenuItem("复位视角")
         AddHandler 复位.Click, Sub() 设置相机(18.0F, 20.0F, 9.0F, New Vector3(0.0F, 1.2F, 0.0F))
         _视图菜单.Items.Add(复位)
-        For Each 项 As ToolStripItem In _视图菜单.Items
+        For Each 项 As LakeUI.ModernContextMenu.ModernMenuItem In _视图菜单.Items
             项.ForeColor = 文字
-            项.BackColor = 卡背景
         Next
-        ContextMenuStrip = _视图菜单
         更新菜单选中()
     End Sub
 
     Private Function 添加预设菜单(文本 As String, 偏航 As Single, 俯仰 As Single,
-                                 距离 As Single, 目标 As Vector3) As ToolStripMenuItem
-        Dim 项 = New ToolStripMenuItem(文本)
+                                 距离 As Single, 目标 As Vector3) As LakeUI.ModernContextMenu.ModernMenuItem
+        Dim 项 = New LakeUI.ModernContextMenu.ModernMenuItem(文本)
         _视图菜单.Items.Add(项)
         Return 项
     End Function
@@ -569,6 +565,10 @@ Friend NotInheritable Class 声航空间舞台
 
     Protected Overrides Sub OnMouseUp(e As MouseEventArgs)
         MyBase.OnMouseUp(e)
+        If e.Button = MouseButtons.Right Then
+            _视图菜单.Show(Me, e.Location)
+            Return
+        End If
         If e.Button <> MouseButtons.Left Then Return
         Dim 是点击 = _拖拽中 AndAlso _拖拽距离 < 6
         _拖拽中 = False
