@@ -32,6 +32,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
     ' 截图的帧来源。优先用内核的离屏回读（不受遮挡/最小化影响、能带 HDR 精度）；
     ' 返回 Nothing 时（旧内核）回落到屏幕抓取。
     Private ReadOnly 原始帧提供器 As Func(Of Bitmap)
+    Private ReadOnly 保存同帧截图提供器 As Func(Of String, Bitmap)
     Private ReadOnly 当前旋转提供器 As Func(Of UInteger)
     Private ReadOnly 媒体信息提供器 As Func(Of 媒体信息)
     Private 已释放 As Boolean
@@ -45,9 +46,10 @@ Friend NotInheritable Class 播放器画面菜单控制器
                    快照提供器值 As Func(Of 播放器快照),
                    初始画面尺寸提供器值 As Func(Of Size),
                    当前媒体路径提供器值 As Func(Of String),
-                   操作提示值 As Action(Of String),
-                   原始帧提供器值 As Func(Of Bitmap),
-                   设置播放速度 As Action(Of Double),
+                    操作提示值 As Action(Of String),
+                    原始帧提供器值 As Func(Of Bitmap),
+                    保存同帧截图提供器值 As Func(Of String, Bitmap),
+                    设置播放速度 As Action(Of Double),
                    Optional 当前旋转提供器值 As Func(Of UInteger) = Nothing,
                    Optional 媒体信息提供器值 As Func(Of 媒体信息) = Nothing)
         ArgumentNullException.ThrowIfNull(宿主窗口值)
@@ -61,6 +63,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
         ArgumentNullException.ThrowIfNull(当前媒体路径提供器值)
         ArgumentNullException.ThrowIfNull(操作提示值)
         ArgumentNullException.ThrowIfNull(原始帧提供器值)
+        ArgumentNullException.ThrowIfNull(保存同帧截图提供器值)
         ArgumentNullException.ThrowIfNull(设置播放速度)
 
         宿主窗口 = 宿主窗口值
@@ -74,6 +77,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
         当前媒体路径提供器 = 当前媒体路径提供器值
         操作提示 = 操作提示值
         原始帧提供器 = 原始帧提供器值
+        保存同帧截图提供器 = 保存同帧截图提供器值
         当前旋转提供器 = 当前旋转提供器值
         媒体信息提供器 = 媒体信息提供器值
 
@@ -202,11 +206,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
                     End Using
                     操作提示("实际渲染画面已复制到剪贴板")
                 Case "原始画面保存到当前目录"
-                    Using 图像 = 截取原始画面()
-                        Dim 路径 = 生成截图路径()
-                        图像.Save(路径, ImageFormat.Png)
-                        操作提示($"画面已保存到 {路径}")
-                    End Using
+                    保存原始截图()
                 Case Else
                     显示错误("无法截取画面", "当前截图菜单选项无效。")
             End Select
@@ -296,6 +296,55 @@ Friend NotInheritable Class 播放器画面菜单控制器
         Catch ex As Exception
         End Try
         Return Path.Combine(Environment.CurrentDirectory, 文件名)
+    End Function
+
+    Private Sub 保存原始截图()
+        Dim pngPath = 生成截图路径()
+        Dim hdrOutput = 应输出Jxl(安全读取快照()?.实际色彩模式)
+        Dim jxlPath = Path.ChangeExtension(pngPath, ".jxl")
+        Dim token = Guid.NewGuid().ToString("N")
+        Dim pngTemp = pngPath & "." & token & ".tmp"
+        Dim jxlTemp = jxlPath & "." & token & ".tmp"
+        Dim pngCommitted = False
+        Dim jxlCommitted = False
+        Dim message = If(hdrOutput,
+            $"HDR 画面已保存到 {pngPath} 和 {jxlPath}",
+            $"画面已保存到 {pngPath}")
+        Try
+            Dim 图像 = If(hdrOutput, 保存同帧截图提供器(jxlTemp), 截取原始画面())
+            If 图像 Is Nothing Then
+                Throw New InvalidOperationException("HDR 截图未能从同一帧保存 JPEG XL 与 PNG；未保留不完整的文件对。")
+            End If
+            Using 图像
+                图像.Save(pngTemp, ImageFormat.Png)
+            End Using
+            File.Move(pngTemp, pngPath)
+            pngCommitted = True
+            If hdrOutput Then
+                File.Move(jxlTemp, jxlPath)
+                jxlCommitted = True
+            End If
+        Catch
+            If jxlCommitted Then
+                Try : File.Delete(jxlPath) : Catch : End Try
+            End If
+            If pngCommitted Then
+                Try : File.Delete(pngPath) : Catch : End Try
+            End If
+            Throw
+        Finally
+            For Each 暂存路径 In {pngTemp, jxlTemp}
+                Try
+                    If File.Exists(暂存路径) Then File.Delete(暂存路径)
+                Catch
+                End Try
+            Next
+        End Try
+        操作提示(message)
+    End Sub
+
+    Friend Shared Function 应输出Jxl(实际色彩模式 As 色彩输出模式?) As Boolean
+        Return 实际色彩模式.HasValue AndAlso 实际色彩模式.Value = 色彩输出模式.峰值映射HDR
     End Function
 
     Private Function 安全读取快照() As 播放器快照

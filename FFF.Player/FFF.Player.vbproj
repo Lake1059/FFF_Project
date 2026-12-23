@@ -78,6 +78,10 @@
     <LibassRuntime Include="@(LibassMainRuntime);$(LibassRuntimeDirectory)\brotlicommon.dll;$(LibassRuntimeDirectory)\brotlidec.dll;$(LibassRuntimeDirectory)\fribidi-0.dll;$(LibassRuntimeDirectory)\harfbuzz.dll" />
     <LibassRuntime Include="$(LibassRuntimeDirectory)\bz2d.dll;$(LibassRuntimeDirectory)\freetyped.dll;$(LibassRuntimeDirectory)\libpng16d.dll;$(LibassRuntimeDirectory)\zd.dll" Condition="'$(Configuration)' == 'Debug'" />
     <LibassRuntime Include="$(LibassRuntimeDirectory)\bz2.dll;$(LibassRuntimeDirectory)\freetype.dll;$(LibassRuntimeDirectory)\libpng16.dll;$(LibassRuntimeDirectory)\z.dll" Condition="'$(Configuration)' != 'Debug'" />
+    <!-- The delay-loaded libjxl encoder imports this complete runtime closure.
+         Keep the config-specific vcpkg DLLs beside FFF.Native in both dev and
+         product output, and feed the same item into loose and single-file publish. -->
+    <LibjxlRuntime Include="$(LibassRuntimeDirectory)\jxl.dll;$(LibassRuntimeDirectory)\jxl_cms.dll;$(LibassRuntimeDirectory)\jxl_threads.dll;$(LibassRuntimeDirectory)\hwy.dll;$(LibassRuntimeDirectory)\brotlidec.dll;$(LibassRuntimeDirectory)\brotlienc.dll;$(LibassRuntimeDirectory)\brotlicommon.dll;$(LibassRuntimeDirectory)\lcms2-2.dll" />
   </ItemGroup>
 
   <ItemGroup>
@@ -124,7 +128,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PlayerBundledNative Include="@(ProductNative);@(LibRawRuntime);@(LibassRuntime)" />
+    <PlayerBundledNative Include="@(ProductNative);@(LibRawRuntime);@(LibassRuntime);@(LibjxlRuntime)" />
     <PlayerNativeRuntime Include="@(PlayerBundledNative);@(PrefetchHelper)" />
     <PlayerNativeRuntime Include="@(DevelopmentRuntime)" Condition="'$(BodyOnly)' != 'true' and '$(PublishSingleFile)' != 'true'" />
   </ItemGroup>
@@ -238,6 +242,10 @@
     <Error Condition="!Exists('@(ProductNative)')" Text="请先构建 FFF.Native 的 x64 $(Configuration) 配置。" />
     <Error Condition="'@(LibassMainRuntime)' == ''" Text="缺少 libass 运行库；请先运行 tools\准备Libass.ps1。" />
     <Error Condition="'@(LibRawRuntime)' == ''" Text="缺少 LibRaw 运行库；请先运行 tools\准备LibRaw.ps1。" />
+    <ItemGroup>
+      <_MissingLibjxlRuntime Include="@(LibjxlRuntime)" Condition="!Exists('%(Identity)')" />
+    </ItemGroup>
+    <Error Condition="'@(_MissingLibjxlRuntime)' != ''" Text="缺少 JPEG XL 运行时闭包：@(_MissingLibjxlRuntime)。请运行 tools\准备Libass.ps1 同步 vcpkg manifest 依赖。" />
   </Target>
 
   <Target Name="CopyNativeRuntime" AfterTargets="Build" Condition="'$(SkipNativeRuntime)' != 'true'">

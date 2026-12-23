@@ -63,6 +63,13 @@ SHADERS = [
     # uploads. Kept as a separate array so the planar bytecode stays bit-identical
     # for every stream that has no auxiliary layer.
     ("PixelShaderSource", "FFFPixelPackedShaderBytecode", "ps_5_0", "#define FFF_EL_PACKED 1\n"),
+    # Combined permutation: native array base source AND packed hardware auxiliary
+    # layer. The base planes stay Texture2DArray (t0/t1/t2) and the EL planes stay
+    # the packed float pair (t5/t6), so a layered frame can sample both decoder
+    # surfaces without a GPU-to-GPU copy. b0/b2/b3 layout and the t5/t6/t7 slot
+    # contract are unchanged; the EL slice rides the spare b0 Reserved uint.
+    ("PixelShaderSource", "FFFPixelDirectPackedShaderBytecode", "ps_5_0",
+        "#define FFF_D3D12_SOURCE_ARRAY 1\n#define FFF_EL_PACKED 1\n"),
     ("ScalePixelShaderSource", "FFFScalePixelShaderBytecode", "ps_5_0"),
     ("CoverBackdropPixelShaderSource", "FFFCoverBackdropPixelShaderBytecode", "ps_5_0"),
     ("TimedTextPixelShaderSource", "FFFTimedTextPixelShaderBytecode", "ps_5_0"),

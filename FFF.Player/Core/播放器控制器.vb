@@ -324,6 +324,16 @@ Public NotInheritable Class 播放器控制器
         Return 安全读取会话(Function(目标) 目标.读取原始帧(), Nothing)
     End Function
 
+    ''' <summary>保存当前 HDR 输出链的 JPEG XL 10 位截图；不支持或失败时返回 False。</summary>
+    Friend Function 保存原始帧为Jxl(路径 As String) As Boolean
+        Return 安全读取会话(Function(目标) 目标.保存原始帧为Jxl(路径), False)
+    End Function
+
+    ''' <summary>从同一锁定缓存帧导出 JPEG XL 与 SDR 配对 PNG；失败时返回 Nothing。</summary>
+    Friend Function 保存原始帧为Jxl并读取同帧Png(路径 As String) As Bitmap
+        Return 安全读取会话(Function(目标) 目标.保存原始帧为Jxl并读取同帧Png(路径), Nothing)
+    End Function
+
     ''' <summary>系统媒体缩略图用：优先取 SDR 合成帧（HDR 源也能得到可直接上屏的
     ''' 8 位图像），失败再回落到源分辨率原帧；没有画面时返回 Nothing。</summary>
     Friend Function 读取缩略图帧() As Bitmap

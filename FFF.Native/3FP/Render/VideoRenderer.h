@@ -2,6 +2,7 @@
 
 #include "3FP/Api/FFF.Player.Api.h"
 #include "3FP/Hdr/HdrProcessor.h"
+#include "3FP/Render/ScreenshotToneMap.h"
 #include "3FP/Render/VideoShaderSettings.h"
 #include "3FP/Render/CudaD3D11Interop.h"
 
@@ -198,6 +199,8 @@ public:
     // SyncInterval 0 and the queue is kept at one frame in flight. On a display
     // that is not actually VRR-capable this would tear, hence off by default.
     FFFResult SetVrrEnabled(bool enable) noexcept;
+    // Read-only VRR state classification (FFF3FPVrrState). Filled into the pacing status.
+    std::uint32_t VrrState() const noexcept;
     // Presentation pacing (PlayerApi exports FFF3FP_GetPresentPacingStatus). This layer only
     // produces a ceiling: the window's flip rate is bounded by min(declared panel rate,
     // per-media ceiling), and that ceiling is executed by the presenter's own schedule plus
@@ -274,6 +277,8 @@ public:
         // when an image actually goes on screen, so without it a legitimate span over two or
         // three flips reads as a 10-refresh hitch.
         std::uint64_t neverCompositedPresents = 0;
+        // FFF3FPVrrState classification, mirrored into the public pacing status.
+        std::uint32_t vrrState = 0;
     };
     PresentPacingStatus QueryPresentPacing() const noexcept;
     // Render-target diagnostics for the managed API surface
@@ -440,6 +445,19 @@ public:
         std::uint32_t& height, std::uint32_t layout, std::uint32_t format) noexcept;
     /// Bit depth of the frame produced by the most recent CopyFrame (8 or 16).
     std::uint32_t FinalReadbackBitDepth() const noexcept { return finalReadbackFormat_; }
+    /// Down-map parameters for the screenshot CPU kernel: the paper white and
+    /// the source/target peaks of the frame the shader just rendered.
+    FFFScreenshotToneMap::DownMapParams ScreenshotDownMapParams() const noexcept;
+    /// JPEG XL 10-bit HDR screenshot product (Rec.2100 PQ, BT.2020, 4:4:4).
+    /// Requires an HDR-capable output chain (scRGB / HDR10); NotSupported
+    /// otherwise or when the runtime jxl.dll is absent.
+    FFFResult SaveScreenshotJxl(const char* pathUtf8) noexcept;
+    /// Save JXL and produce the paired SDR PNG from the same locked cached
+    /// video frame. JXL captures FP16; PNG uses the established CopyFrame SDR
+    /// compositor path. A null/short buffer returns dimensions/BufferTooSmall
+    /// without capturing or creating the JXL file.
+    FFFResult SaveScreenshotJxlWithPng(const char* pathUtf8, void* pngPixels,
+        std::uint32_t pngCapacity, std::uint32_t& width, std::uint32_t& height) noexcept;
     FFFResult SetTimedTextLayer(TimedTextRenderLayer layer, TimedTextLayerSlot slot) noexcept;
     FFFResult GetTimedTextStatus(FFF3FPTimedTextStatus& status, TimedTextLayerSlot slot) noexcept;
     void GetSubtitlePresentation(std::uint64_t& sequence, std::int64_t& qpc) noexcept;
@@ -555,9 +573,32 @@ public:
     std::uint32_t HdrMetadataSource() const noexcept;
 
 private:
+    FFFResult CopyFrameLocked(void* pixels, std::uint32_t capacity, std::uint32_t& width,
+        std::uint32_t& height, std::uint32_t layout, std::uint32_t format) noexcept;
+    FFFResult SaveScreenshotJxlCore(const char* pathUtf8, void* pngPixels,
+        std::uint32_t pngCapacity, std::uint32_t& width, std::uint32_t& height,
+        bool requirePng) noexcept;
     bool VrrActive() const noexcept {
-        return vrrRequested_.load(std::memory_order_acquire) && swapAllowTearing_;
+        if (!vrrRequested_.load(std::memory_order_acquire)) return false;
+        if (!swapAllowTearing_) return false;
+        // Explicit possible=0 rejects; Unknown accepts the request but must NOT go off-vblank.
+        if (vrrCapabilityKnown_.load(std::memory_order_acquire) &&
+            !vrrPossible_.load(std::memory_order_acquire)) return false;
+        if (vrrWatchdogDowngraded_.load(std::memory_order_acquire)) return false;
+        // Tight gate: only a driver-confirmed Active state may tear. OsOff / DriverOff /
+        // Unsupported / Unknown all stay on Present(1,0). A stale enabled bit must not
+        // refuse the request, but neither may an unconfirmed state take the off-vblank path.
+        if (ClassifyVrrState() != FFF3FP_VRR_STATE_ACTIVE) return false;
+        return true;
     }
+    // Re-read NVAPI + OS capability for the window's monitor and cache the bits. Called
+    // under deviceMutex_ on the API/session thread.
+    void ProbeVrrCapabilityLocked() noexcept;
+    // Map the cached capability/driver/OS bits to an FFF3FPVrrState value.
+    std::uint32_t ClassifyVrrState() const noexcept;
+    // Presenter-thread watchdog: stall detection over the present-count window. One-way
+    // downgrade only; no automatic re-upgrade.
+    void UpdateVrrWatchdog(std::int64_t syncRefreshCount, std::int64_t presentCount) noexcept;
     // TrueHDR follows the colour mode unless the host explicitly opts out:
     // SetColorMode(MapToHdr) is the HDR switch, so it must not also require a
     // separate SetVideoAutoHdr(Auto) call. An explicit SetVideoAutoHdr(Off)
@@ -876,7 +917,10 @@ private:
     // the queue can run ahead until this object is waited on.
     HANDLE swapChainWaitable_ = nullptr;
     std::unique_ptr<D3D12VideoRenderer> d3d12_;
-    std::atomic<std::uint32_t> requestedBackend_{0};
+    // D3D12 is the default pipeline (decode D3D12VA + direct-sampled render).
+    // Device/swap-chain failures auto-fallback to the D3D11 backend via
+    // d3d12Rejected_; hosts can still pin either backend explicitly.
+    std::atomic<std::uint32_t> requestedBackend_{1};
     std::atomic<std::uint32_t> activeBackend_{0};
     std::atomic<bool> d3d12Rejected_{false};
     // Written on fallback paths; read by the lock-free diagnostics getter.
@@ -942,6 +986,9 @@ private:
     // instead of 421 KB per frame; cleared on device teardown so a recreated
     // texture always receives a fresh upload.
     std::shared_ptr<const FFF3FPColorTransformPayload> uploadedTransform_;
+    // R32G32B32_FLOAT is not samplable on this hardware; the GPU table is
+    // RGBA32_FLOAT with alpha 1 and this is its expanded upload image.
+    std::vector<float> transformLutRgba_;
     // Mirrors DynamicShaderSettings::transformEnabled of the last refresh, so the
     // SDR layout specialisation (which fixes InputLayout/ColorMode/Transfer/Gamut
     // at compile time) can be skipped while a transform is in force.
@@ -1061,6 +1108,9 @@ private:
     std::uint32_t offscreenWidth_ = 0;
     std::uint32_t offscreenHeight_ = 0;
     std::uint32_t offscreenFormat_ = 0;
+    // Temporarily render an SDR screenshot from the cached HDR frame. Protected by
+    // the renderer locks; CopyFrameLocked callers hold deviceMutex_ and presentMutex_.
+    bool sdrReadback_ = false;
     // Bit depth of the most recent CopyFrame result (8 or 16), so the host can label
     // the image it just received without inferring it from the request.
     std::uint32_t finalReadbackFormat_ = 0;
@@ -1130,6 +1180,29 @@ private:
     // presentation contract. The presenter applies SyncInterval 0 and latency 1 only
     // when this is set and the chain actually carries ALLOW_TEARING.
     std::atomic<bool> vrrRequested_{ false };
+    // ---- VRR capability / watchdog state ----
+    // Capability probe result, refreshed lazily on first SetVrrEnabled and chain creation.
+    // known=false means no source could be read: fail-open (do not reject), but the state
+    // bit stays Unknown so the missing evidence stays visible.
+    std::atomic<bool> vrrCapabilityKnown_{ false };
+    std::atomic<bool> vrrPossible_{ false };
+    std::atomic<bool> vrrRequestedDriver_{ false };
+    std::atomic<bool> vrrEnabledDriver_{ false };
+    std::atomic<bool> vrrInVrrMode_{ false };
+    std::atomic<bool> osVrrKnown_{ false };
+    std::atomic<bool> osVrrOn_{ false };
+    // Watchdog is on by default; FFF3FP_VRR_WATCHDOG=0 turns it off. It runs only in the
+    // Active state, gates every verdict on a count-ratio health check, downgrades one-way
+    // only, and never re-upgrades. Junk/unhealthy count samples are skipped and never trip it.
+    std::atomic<bool> vrrWatchdogEnabled_{ true };
+    std::atomic<bool> vrrWatchdogDowngraded_{ false };
+    // Presenter-thread-only watchdog streak and last-count pair.
+    std::int64_t watchdogLastSync_ = -1;
+    std::int64_t watchdogLastPresent_ = -1;
+    std::uint32_t watchdogStreak_ = 0;
+    // Last periodic VRR capability reprobe, QPC ticks; lets a later G-SYNC/OS toggle
+    // reclassify OFF -> Active without restarting playback.
+    std::int64_t vrrProbeQpc_ = 0;
     // Effective IDXGISwapChain2::SetMaximumFrameLatency for the current chain.
     // Stored so the presenter can restore it when VRR is switched off without
     // re-reading the environment or guessing the buffer count.

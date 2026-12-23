@@ -307,6 +307,7 @@ Public Class Form1
             Function() 播放控制器.当前媒体路径,
             Sub(文本) 信息图层呈现器?.显示操作信息(文本, &HFF69DF8BUI),
             Function() 播放控制器.读取原始帧(),
+            AddressOf 播放控制器.保存原始帧为Jxl并读取同帧Png,
             AddressOf 播放控制器.设置播放速度,
             Function() 播放控制器.当前视图旋转,
             AddressOf 播放控制器.安全读取媒体信息)
@@ -419,7 +420,9 @@ Public Class Form1
         End If
         ' 内容原始尺寸模式在打开媒体后才决定窗口；启动阶段保留设计器默认尺寸，
         ' 避免先按 854×480 落位再被媒体事件改一次。
-        If Not 设置.实例对象.内容原始尺寸模式 Then
+        ' "最大化窗口"模式的置顶动作放在 Shown（chrome Attach 之后），Load 里设的
+        ' WindowState 会被接管边界重置。
+        If Not 设置.实例对象.启动窗口最大化 AndAlso Not 设置.实例对象.内容原始尺寸模式 Then
             窗口布局控制器.应用初始画面尺寸(设置.实例对象.取得初始画面尺寸())
         End If
         PerformLayout()
@@ -653,6 +656,10 @@ Public Class Form1
                         End Sub)
             Return
         End If
+        ' "最大化窗口"模式：chrome Attach 已在 Load 完成，这里再置最大化不会被接管重置。
+        If 设置.实例对象.启动窗口最大化 AndAlso WindowState <> FormWindowState.Maximized Then
+            WindowState = FormWindowState.Maximized
+        End If
 
         启动解锁轮询()
         If 设置.实例对象.LakeUI渲染引擎 = LakeUI.RenderBackend.Direct3D12 Then
@@ -843,16 +850,18 @@ Public Class Form1
         播放控制器?.应用蓝牙音频延迟()
     End Sub
 
-    ''' <summary>输码闭环：输入 → 提交 → 错了再来（有上限）→ 接受或放弃。码不落日志。
+    ''' <summary>时间码闭环：输入 6 个英文单词 → 提交 → 错了再来（有上限）→ 接受或放弃。码不落日志。
     ''' 只由 <see cref="解锁轮询_Tick"/> 调用（每进程至多一次）。</summary>
     Private Sub 解锁对话框循环()
+        Dim 初始提示 As String =
+            "检测到可选扩展模块「" & 外部模块接口.显示名称() & "」，但尚未解锁。" & vbCrLf &
+            "请输入时间码（6 个英文单词，约 3 分钟内有效）；留空或取消则本次按基础画面播放。"
         For 尝试 As Integer = 1 To 解锁最大尝试次数
             Dim 提示文本 As String
             If 尝试 = 1 Then
-                提示文本 = "检测到可选扩展模块「" & 外部模块接口.显示名称() & "」，但尚未解锁。" & vbCrLf &
-                    "请输入解锁码；留空或取消则本次按基础画面播放。"
+                提示文本 = 初始提示
             Else
-                提示文本 = "解锁码不正确，请重新输入。（第 " & 尝试.ToString() & " / " &
+                提示文本 = "时间码不正确，请重新输入。（第 " & 尝试.ToString() & " / " &
                     解锁最大尝试次数.ToString() & " 次）" & vbCrLf &
                     "留空或取消则本次按基础画面播放。"
             End If
@@ -860,8 +869,11 @@ Public Class Form1
             Dim 码 = LakeUI.ExInputBox(Me, 提示文本, "扩展模块解锁")
             If String.IsNullOrWhiteSpace(码) Then Return   ' 取消 / 空输入 ⇒ 放弃，静默
 
+            Dim 整理 = 外部模块接口.规范六词时间码(码)
+            If 整理 Is Nothing Then Continue For
+
             Dim 详情 As String = Nothing
-            Select Case 外部模块接口.提交解锁码(码.Trim(), 详情)
+            Select Case 外部模块接口.提交解锁码(整理, 详情)
                 Case 外部模块接口.解锁结果.已接受
                     ' 泵的补装载预算可能已经用尽（用户输码慢于 60 秒）：显式唤醒，
                     ' 否则这一场播放不会开始注入，而用户已经看到“已解锁”。
@@ -874,21 +886,19 @@ Public Class Form1
                     Return
 
                 Case 外部模块接口.解锁结果.已接受未落盘
-                    ' 码是对的，但票据写不进目标位置（常见于装在不可写目录）：
-                    ' 本次进程能用，重启后要重输。这句必须说清，否则用户以为"没成功"。
-                    ' 这条路径的授权只活在本进程的内存里，唤醒同样必须做——
-                    ' 否则用户会看到"已通过"但画面毫无变化。
+                    ' 时间码是对的，但本机保险箱没能保存密钥（无 TPM 且软件保险箱也写不进）：
+                    ' 本次进程能用，重启后要重输时间码。必须说清，否则用户以为"没成功"。
                     播放控制器?.唤醒色彩变换通路()
                     If 设置窗口 IsNot Nothing AndAlso Not 设置窗口.IsDisposed Then
                         设置窗口.刷新扩展设置页(True)
                     End If
                     LakeUI.ExOverlayMsgBox(Me,
-                        "解锁码已通过，但票据无法写入目标位置：本次运行可用，重启后需要重新输入。",
+                        "时间码已通过，但本机保险箱未能保存密钥：本次运行可用，重启后需要重新输入时间码。",
                         MsgBoxStyle.Exclamation Or MsgBoxStyle.OkOnly, "扩展模块解锁")
                     Return
 
                 Case 外部模块接口.解锁结果.被拒
-                    ' 码不对：换文案再给一次机会（详情只进调试输出，不含码）。
+                    ' 时间码不对：换文案再给一次机会（详情只进调试输出，不含码）。
                     Continue For
 
                 Case Else
@@ -1189,7 +1199,10 @@ Public Class Form1
                 Dim 策略 = 解析视频打开尺寸策略(当前视频打开尺寸策略)
                 窗口布局控制器?.设置内容尺寸模式(策略 = 视频打开尺寸策略.内容原始尺寸, 立即应用:=False)
                 窗口布局控制器?.应用内容原始尺寸(内容尺寸, 播放控制器.当前视图旋转)
-                窗口布局控制器?.应用视频打开尺寸(策略, 设置.实例对象.取得初始画面尺寸())
+                ' "最大化窗口"模式：启动时已最大化，媒体打开的尺寸策略不再把窗口缩回。
+                If Not 设置.实例对象.启动窗口最大化 Then
+                    窗口布局控制器?.应用视频打开尺寸(策略, 设置.实例对象.取得初始画面尺寸())
+                End If
             End If
         Else
             当前视频打开尺寸策略 = Nothing
@@ -1198,7 +1211,9 @@ Public Class Form1
         End If
         ' 纯音频/无视频没有内容尺寸；内容模式启动时跳过了初始画面尺寸，这里补回默认画面尺寸，
         ' 否则会停在设计器默认的大窗口。图片和视频的内容尺寸非空，不会走到这里。
-        If 内容尺寸.IsEmpty AndAlso Not 播放控制器.当前媒体是视频 Then
+        ' "最大化窗口"模式下同样跳过：窗口保持启动时的最大化。
+        If 内容尺寸.IsEmpty AndAlso Not 播放控制器.当前媒体是视频 AndAlso
+            Not 设置.实例对象.启动窗口最大化 Then
             窗口布局控制器?.应用初始画面尺寸(设置.实例对象.取得初始画面尺寸())
         End If
         ' 媒体已打开事件会在“原位重开”和“会话打开完成”两条路径各触发一次；

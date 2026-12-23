@@ -87,7 +87,8 @@ try {
         $extraLicenses['ffmpeg-COPYING.LGPLv3.txt'] = 'third_party\ffmpeg\COPYING.LGPLv3'
     }
     foreach ($port in @('libass', 'libbluray', 'libudfread', 'libiconv', 'fribidi', 'freetype',
-                       'harfbuzz', 'brotli', 'bzip2', 'libpng', 'zlib', 'libxml2')) {
+                       'harfbuzz', 'brotli', 'bzip2', 'libpng', 'zlib', 'libxml2',
+                       'libjxl', 'highway', 'lcms')) {
         $extraLicenses["vcpkg-$port.txt"] = "third_party\vcpkg_installed\x64-windows\share\$port\copyright"
     }
     foreach ($entry in $extraLicenses.GetEnumerator()) {

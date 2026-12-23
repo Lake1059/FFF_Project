@@ -6,6 +6,9 @@
 #include "3FP/Render/CicpSupport.h"
 #include "3FP/Render/ShaderBytecode.h"
 #include "3FP/Render/SdrShaderBytecode.h"
+#include "3FP/Render/ColorMathCpu.h"
+#include "3FP/Render/ScreenshotJxlEncoder.h"
+#include "3FP/Render/ScreenshotToneMap.h"
 #include <emmintrin.h>
 #include <climits>
 #include <new>
@@ -22,6 +25,12 @@
 // a source-side reference is the one no configuration can miss.
 #include <avrt.h>
 #pragma comment(lib, "avrt.lib")
+
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+extern "C" void FFF_ZCWhitePoint(float, float, float, float) noexcept;
+extern "C" void FFF_LedgerPresentStamp() noexcept;
+extern "C" void FFF_LedgerPresentComplete(std::uint64_t, std::uint64_t, std::int64_t) noexcept;
+#endif
 
 namespace {
 
@@ -364,6 +373,20 @@ bool Hdr10FallbackRequested() noexcept {
         return enabled;
     }();
     return requested;
+}
+
+// HDR10 defaults to decoder-surface direct sampling + the three-plane shader
+// (PQ->nits->709->/80). The D3D11 VP hdrRgb bridge arm is an explicit fallback,
+// enabled only by this override, used for A/B against the direct path.
+bool HdrRgbBridgeForced() noexcept {
+    static const bool forced = [] {
+        wchar_t value[8]{};
+        const auto written = GetEnvironmentVariableW(L"FFF3FP_HDR_BRIDGE", value, 8);
+        const bool enabled = written > 0 && written < 8 && value[0] == L'1';
+        if (enabled) std::fprintf(stderr, "[video] HDR10 hdrRgb bridge forced on\n");
+        return enabled;
+    }();
+    return forced;
 }
 
 bool SkipPresentRequested() noexcept {
@@ -735,19 +758,28 @@ cbuffer DynamicSettings : register(b2) {
 };
 // Optional auxiliary video layer (the second, generically selected stream).
 // Its own buffer for the same reason the ST 2094 block is separate: with
-// ElComposeEnabled == 0 every branch that consults it is the original path.
+// ElComposeHeader.x == 0 every branch that consults it is the original path.
 //
-// The planes carry raw code values (R16_UINT), not normalised samples, so the
-// integer composition below is exact: base and residual are added in the coded
-// domain the caller's parameters describe, then handed to the colour path as a
-// normalised coded signal. Nothing here knows what the layer means.
+// The planes carry raw code values (R16_UINT), not normalised samples. The
+// module's v2 parameters turn those codes into a signal-domain residual;
+// this buffer holds only that neutral arithmetic and the supplied matrix.
 cbuffer ElComposition : register(b3) {
-    uint ElComposeEnabled;   // 0 = no auxiliary layer this frame
-    uint ElResidualCenter;   // neutral code of the auxiliary component
-    int  ElResidualShift;    // right shift applied to (auxiliary - centre)
-    uint ElMaxValue;         // (1 << base bit depth) - 1
+    uint4 ElComposeHeader;   // x = 0/1; remaining lanes are reserved/padding
+    uint4 ElNlqValid;         // per-component 0/1 enable
+    uint4 ElNlqOffset;        // neutral auxiliary code
+    float4 ElNlqSlope;        // Q-normalized deadzone slope
+    float4 ElNlqThreshold;    // Q-normalized deadzone threshold
+    float4 ElNlqInMax;        // Q-normalized residual magnitude clamp
+    float4 ElYccToRgb0;       // row-major residual matrix
+    float4 ElYccToRgb1;
+    float4 ElYccToRgb2;
 };
-#ifdef FFF_EL_PACKED
+#if defined(FFF_D3D12_SOURCE_ARRAY) && defined(FFF_EL_PACKED)
+// Combined: the EL surface is also a decoder array; its DPB slice arrives in the
+// spare b0 Reserved uint alongside the base slice in ImageMode.y.
+Texture2DArray<float> ElLuma : register(t5);
+Texture2DArray<float2> ElChroma : register(t6);
+#elif defined(FFF_EL_PACKED)
 // Hardware auxiliary surface. DXGI exposes a P010 surface only through normalised
 // views -- core R16/R16G16 formats carry no UINT plane of it -- so BOTH planes are
 // declared float here and the code values are recovered by ElSampleCode below. t7
@@ -763,7 +795,7 @@ Texture2D<float4> CurveLut : register(t3);
 // Kind-3 colour transform: 33^3 texels, each a float3, axes spanning the coded
 // [0,1] domain. Sampled through LinearSampler (clamped), so out-of-range coded
 // values clamp at the table edges instead of wrapping around.
-Texture3D<float3> TransformLut : register(t4);
+Texture3D<float4> TransformLut : register(t4);
 #ifdef FFF_D3D12_SOURCE_ARRAY
 // Native D3D12VA surfaces are texture arrays: the selected DPB slice is part of
 // the resource, not a separate 2D texture. The D3D12-only permutation samples
@@ -1107,6 +1139,23 @@ int ElSample(Texture2D<uint> plane,float2 uv) {
 // Both steps are exact in float32 (integers below 2^24), which is what lets the
 // integer composition below produce the same numbers as the planar path.
 int ElSampleCode(float value) { return int(round(value*65535.0))>>6; }
+#if defined(FFF_D3D12_SOURCE_ARRAY) && defined(FFF_EL_PACKED)
+int ElSampleLuma(Texture2DArray<float> plane,float2 uv) {
+    uint width,height,layers;
+    plane.GetDimensions(width,height,layers);
+    const int2 extent=int2(width,height);
+    const int2 texel=clamp(int2(floor(uv*float2(extent))),int2(0,0),extent-1);
+    return ElSampleCode(plane.Load(int4(texel,(int)Reserved,0)));
+}
+uint2 ElSampleChroma(Texture2DArray<float2> plane,float2 uv) {
+    uint width,height,layers;
+    plane.GetDimensions(width,height,layers);
+    const int2 extent=int2(width,height);
+    const int2 texel=clamp(int2(floor(uv*float2(extent))),int2(0,0),extent-1);
+    const float2 interleaved=plane.Load(int4(texel,(int)Reserved,0));
+    return uint2(ElSampleCode(interleaved.x),ElSampleCode(interleaved.y));
+}
+#else
 int ElSampleLuma(Texture2D<float> plane,float2 uv) {
     uint width,height;
     plane.GetDimensions(width,height);
@@ -1123,16 +1172,35 @@ uint2 ElSampleChroma(Texture2D<float2> plane,float2 uv) {
     return uint2(ElSampleCode(interleaved.x),ElSampleCode(interleaved.y));
 }
 #endif
-// Compose the auxiliary layer into coded components. The rounding matches the
-// reference composition exactly: round half away from zero after the shift, then
-// clamp to the base layer's code range. Luma and chroma are looked up at the
-// same coordinates the base layer samples them, so a chroma siting offset
-// applies to the residual's chroma exactly as it applies to the base. When no
-// layer is enabled the value is returned untouched, which is what keeps the
-// single-stream path identical.
-float3 ComposeEl(float2 lumaUv,float2 chromaUv,float3 coded) {
-    if(ElComposeEnabled==0) return coded;
-    const int3 baseCode=int3(round(coded*float(ElMaxValue)));
+#endif
+// The enhancement layer's grid is independent from the BL grid.  The reference
+// path treats a smaller EL as left-sited horizontally and centred vertically,
+// then uses the nearest integer scale ratio.  Keep the mapping in normalized
+// BL coordinates so the luma and chroma planes receive the same layer
+// alignment before their own 4:2:0 lookup.
+float2 AlignElLayerUv(float2 blUv) {
+    uint width,height;
+#if defined(FFF_D3D12_SOURCE_ARRAY) && defined(FFF_EL_PACKED)
+    uint layers;
+    ElLuma.GetDimensions(width,height,layers);
+#elif defined(FFF_EL_PACKED)
+    ElLuma.GetDimensions(width,height);
+#else
+    ElPlane0.GetDimensions(width,height);
+#endif
+    const float2 ratio=float2(width,height)/float2(max(SourceWidth,1.0),max(SourceHeight,1.0));
+    const float2 scale=float2(
+        ratio.x>=1.0?max(round(ratio.x),1.0):1.0/max(round(1.0/ratio.x),1.0),
+        ratio.y>=1.0?max(round(ratio.y),1.0):1.0/max(round(1.0/ratio.y),1.0));
+    const float2 layerSiting=float2(ratio.x<1.0?-0.5:0.0,0.0);
+    return blUv*scale-layerSiting*scale;
+}
+// Decode the auxiliary layer's dead-zone residual. The module supplies raw
+// code offsets and Q-normalized slope/threshold/inMax values. The residual is
+// returned in the signal domain, transformed by yccToRgb, and added
+// after the kind-3 table rather than to coded samples.
+float3 SampleElResidual(float2 lumaUv,float2 chromaUv) {
+    if(ElComposeHeader.x==0) return 0.0;
 #ifdef FFF_EL_PACKED
     const uint2 packedChroma=ElSampleChroma(ElChroma,chromaUv);
     const int3 elCode=int3(ElSampleLuma(ElLuma,lumaUv),(int)packedChroma.x,(int)packedChroma.y);
@@ -1140,26 +1208,23 @@ float3 ComposeEl(float2 lumaUv,float2 chromaUv,float3 coded) {
     const int3 elCode=int3(ElSample(ElPlane0,lumaUv),ElSample(ElPlane1,chromaUv),
         ElSample(ElPlane2,chromaUv));
 #endif
-    const int3 residual=elCode-(int3)(int)ElResidualCenter;
-    // The reference composition rounds half away from zero when it shifts right
-    // and scales exactly when it shifts left; a zero shift keeps the residual.
-    int3 scaled=residual;
-    if(ElResidualShift>0){
-        const int divisor=1<<ElResidualShift;
-        scaled=residual>=0?(residual+divisor/2)/divisor:
-            -((-residual+divisor/2)/divisor);
-    } else if(ElResidualShift<0) {
-        scaled=residual<<(-ElResidualShift);
-    }
-    return float3(clamp(baseCode+scaled,(int3)0,(int3)(int)ElMaxValue))/float(ElMaxValue);
+    const float3 centered=float3(elCode)-ElNlqOffset.xyz;
+    float3 residualRaw=sign(centered) *
+        ((abs(centered)-0.5) * ElNlqSlope.xyz + ElNlqThreshold.xyz);
+    residualRaw*=float3(ElNlqValid.xyz);
+    const float3 residual=clamp(residualRaw,-ElNlqInMax.xyz,ElNlqInMax.xyz);
+    return float3(
+        dot(ElYccToRgb0.xyz,residual),
+        dot(ElYccToRgb1.xyz,residual),
+        dot(ElYccToRgb2.xyz,residual));
 }
 float3 ReadSource(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         // Kind-3 domain 0: the table replaces the component->RGB conversion, so
         // for RGB sources its input axes are the coded R/G/B themselves.
         float3 rgb=SampleVideo(Source,uv).rgb;
-        if(TransformEnabled!=0&&TransformDomain==0)
-            return TransformLut.SampleLevel(LinearSampler,rgb,0);
+        if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
+            return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
     float2 chromaUv=uv+ChromaOffset;
@@ -1167,10 +1232,6 @@ float3 ReadSource(float2 uv) {
     float2 chroma=InputLayout==1
         ?float2(SampleChroma(ChromaU,chromaUv).r,SampleChroma(ChromaV,chromaUv).r)*SampleScale
         :SampleChroma(ChromaU,chromaUv).rg*SampleScale;
-    if(ElComposeEnabled!=0){
-        const float3 composed=ComposeEl(uv,chromaUv,float3(y,chroma));
-        y=composed.x; chroma=composed.yz;
-    }
     // Kind-3 domain 0: the table replaces the YUV->RGB matrix below, and its
     // input axes are the three CODED components (Y, Cb, Cr) in [0,1] -- the
     // published payload contract (FFF.Player.Api.h: "Input axes span the coded
@@ -1180,8 +1241,8 @@ float3 ReadSource(float2 uv) {
     // chroma would land on the edge texel, i.e. lose half the colour plane). A
     // producer bakes against the coded domain and applies whatever levels its
     // own source needs. The table's output is coded RGB.
-    if(TransformEnabled!=0&&TransformDomain==0)
-        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0);
+    if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
+        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
     return DecodeYuv(y,chroma);
@@ -1189,8 +1250,8 @@ float3 ReadSource(float2 uv) {
 float3 ReadSourceLinear(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         float3 rgb=SourceSampleLevel(Source,LinearSampler,uv).rgb;
-        if(TransformEnabled!=0&&TransformDomain==0)
-            return TransformLut.SampleLevel(LinearSampler,rgb,0);
+        if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
+            return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
     float2 chromaUv=uv+ChromaOffset;
@@ -1199,12 +1260,8 @@ float3 ReadSourceLinear(float2 uv) {
         ?float2(SourceSampleLevel(ChromaU,LinearSampler,chromaUv).r,
                 SourceSampleLevel(ChromaV,LinearSampler,chromaUv).r)*SampleScale
         :SourceSampleLevel(ChromaU,LinearSampler,chromaUv).rg*SampleScale;
-    if(ElComposeEnabled!=0){
-        const float3 composed=ComposeEl(uv,chromaUv,float3(y,chroma));
-        y=composed.x; chroma=composed.yz;
-    }
-    if(TransformEnabled!=0&&TransformDomain==0)
-        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0);
+    if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
+        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
     return DecodeYuv(y,chroma);
@@ -1224,8 +1281,8 @@ float3 ReadCoverBackdrop(float2 uv) {
 float3 ReadSourcePanorama(float2 uv) {
     if(InputLayout==0||InputLayout==3){
         float3 rgb=SamplePanorama(Source,uv).rgb;
-        if(TransformEnabled!=0&&TransformDomain==0)
-            return TransformLut.SampleLevel(LinearSampler,rgb,0);
+        if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
+            return TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
         return rgb;
     }
     float2 chromaUv=uv+ChromaOffset;
@@ -1234,12 +1291,8 @@ float3 ReadSourcePanorama(float2 uv) {
         ?float2(SampleChromaPanorama(ChromaU,chromaUv).r,
                 SampleChromaPanorama(ChromaV,chromaUv).r)*SampleScale
         :SampleChromaPanorama(ChromaU,chromaUv).rg*SampleScale;
-    if(ElComposeEnabled!=0){
-        const float3 composed=ComposeEl(uv,chromaUv,float3(y,chroma));
-        y=composed.x; chroma=composed.yz;
-    }
-    if(TransformEnabled!=0&&TransformDomain==0)
-        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0);
+    if(TransformEnabled!=0&&(TransformDomain==0||TransformDomain==2))
+        return TransformLut.SampleLevel(LinearSampler,float3(y,chroma),0).rgb;
     y=(y-YOffset)*YScale;
     chroma=(chroma-COffset)*CScale;
     return DecodeYuv(y,chroma);
@@ -1280,10 +1333,32 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
     }
     float3 rgb=Reserved==1?ReadCoverBackdrop(sampleUv):
         (Projection360!=0?ReadSourcePanorama(EquirectangularUv(sampleUv)):ReadSource(sampleUv));
+    // Version-2 auxiliary composition is defined in the signal domain.
+    // ReadSource* has already sampled the kind-3 base-layer table, so add the
+    // matrix-transformed residual here, before the source transfer decode. The
+    // same UV selection is used for the base image: cover and panorama paths
+    // must pair the EL with the pixels they actually sampled.
+    if(TransformEnabled!=0&&TransformDomain==0&&ElComposeHeader.x!=0&&
+       (InputLayout==1||InputLayout==2)){
+        const float2 blLumaUv=Reserved==1?CoverFillUv(sampleUv):
+            (Projection360!=0?EquirectangularUv(sampleUv):sampleUv);
+        rgb+=SampleElResidual(AlignElLayerUv(blLumaUv),
+            AlignElLayerUv(blLumaUv+ChromaOffset));
+    }
     // Kind-3 domain 1: the table runs on the coded RGB the kernel's own
     // conversion just produced -- input and output both coded RGB.
     if(TransformEnabled!=0&&TransformDomain==1)
-        rgb=TransformLut.SampleLevel(LinearSampler,rgb,0);
+        rgb=TransformLut.SampleLevel(LinearSampler,rgb,0).rgb;
+    // Kind-version 2 / domain 2 carries a complete display-referred BT.709
+    // SDR result. Do not reinterpret it using the source PQ/HLG transfer or
+    // primaries. SDR output is already encoded; HDR output decodes BT.709 at
+    // the table's fixed 100-nit reference.
+    if(TransformEnabled!=0&&TransformDomain==2){
+        if(ColorMode==0||ColorMode==1)return float4(rgb,1);
+        float3 rec709Nits=ToLinear709(rgb)*DynamicTargetPeak;
+        if(ColorMode==2)return float4(rec709Nits/80.0,1);
+        if(ColorMode==3)return float4(NitsToPq(max(To2020(rec709Nits),0.0)),1);
+    }
     if(ColorMode==1)return float4(rgb,1);
     if(ColorMode==0 && Transfer!=1 && Transfer!=2){
         // Preserve the established ordinary Rec.709 passthrough. Every explicit
@@ -1297,11 +1372,10 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
                 TransformMatrix2.x,TransformMatrix2.y,TransformMatrix2.z),linearRgb);
         return float4(ToSrgb(SourceTo709(linearRgb)),1);
     }
-    float3 nits=Transfer==1?PqToNits(rgb):(Transfer==2?HlgToNits(rgb):(Transfer==3?rgb*80.0:DecodeSdr(rgb)*((TransformEnabled!=0&&TransformDomain==0)?DynamicTargetPeak:PaperWhite)));
-    // Kind-3 domain-0 tables are encoded relative to the display target the
-    // host resolved (the bake tail tone-maps onto it and divides by it), so the
-    // decode white follows that same number instead of the SDR paper white.
-    // Domain-1 tables and plain SDR sources keep PaperWhite.
+    // Plain SDR decodes to the configured paper white (EffectivePaperWhiteNits():
+    // Windows SDRWhiteLevel, fallback 80 nits) -- never the display target peak.
+    // The display-target peak belongs only to the HDR tone-mapping arms below.
+    float3 nits=Transfer==1?PqToNits(rgb):(Transfer==2?HlgToNits(rgb):(Transfer==3?rgb*80.0:DecodeSdr(rgb)*PaperWhite));
     // Kind-3 output matrix: applied to the linear-light signal after transfer
     // decoding and before any gamut conversion, on both the scRGB and the
     // tone-mapped SDR paths below.
@@ -1855,6 +1929,115 @@ inline bool ResolveVrrRequested() noexcept {
     const std::string value(buffer);
     free(buffer);
     return value == "1";
+}
+
+// Test-only override: FFF3FP_VRR_FORCE_ACTIVE=1 pins the capability snapshot to Active so
+// the watchdog health gate can be exercised against the driver's junk count stream. Never
+// set in a shipping host; the real classification in ClassifyVrrState otherwise governs.
+inline bool ResolveVrrForceActive() noexcept {
+    char* buffer = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&buffer, &length, "FFF3FP_VRR_FORCE_ACTIVE") != 0 || buffer == nullptr)
+        return false;
+    const std::string value(buffer);
+    free(buffer);
+    return value == "1";
+}
+
+// Watchdog ships ON by default; FFF3FP_VRR_WATCHDOG=0 turns it off. Count-ratio health
+// gating inside the watchdog keeps junk counts from ever triggering a downgrade.
+inline bool ResolveVrrWatchdogEnabled() noexcept {
+    char* buffer = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&buffer, &length, "FFF3FP_VRR_WATCHDOG") != 0 || buffer == nullptr)
+        return true;
+    const std::string value(buffer);
+    free(buffer);
+    return value != "0";
+}
+
+// ---- VRR capability probe (dynamic NVAPI, no hard link) ----
+// nvapi64.dll exports only nvapi_QueryInterface; resolve each call by interface ID. The
+// IDs below were verified against the official NVIDIA/nvapi repository. If any step
+// fails the snapshot stays known=false and the renderer fails open (state Unknown).
+struct VrrCapabilitySnapshot {
+    bool known = false;
+    bool possible = false;
+    bool requested = false;
+    bool enabled = false;
+    bool inVrrMode = false;
+    bool osVrrKnown = false;
+    bool osVrrOn = false;
+};
+
+constexpr std::uint32_t kNvApiInitialize = 0x0150E828u;
+constexpr std::uint32_t kNvApiGetDisplayIdByName = 0xae457190u;
+constexpr std::uint32_t kNvApiGetVrrInfo = 0xdf8fda57u;
+
+#pragma pack(push, 8)
+struct NvVrrInfoBits {
+    std::uint32_t version;
+    std::uint32_t bIsVRREnabled : 1;
+    std::uint32_t bIsVRRPossible : 1;
+    std::uint32_t bIsVRRRequested : 1;
+    std::uint32_t bIsVRRIndicatorEnabled : 1;
+    std::uint32_t bIsDisplayInVRRMode : 1;
+    std::uint32_t reserved : 27;
+    std::uint32_t reservedEx[4];
+};
+#pragma pack(pop)
+static_assert(sizeof(NvVrrInfoBits) == 24, "NV_GET_VRR_INFO_V1 layout drift");
+
+inline VrrCapabilitySnapshot ProbeVrrCapability(const HWND window) noexcept {
+    VrrCapabilitySnapshot snap;
+
+    // OS variable-refresh toggle (read-only). The key is readable: a missing DWORD means
+    // the Windows default, which is off; only an unreadable registry key leaves it unknown.
+    HKEY driverKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", 0, KEY_READ, &driverKey) == ERROR_SUCCESS) {
+        snap.osVrrKnown = true;
+        DWORD type = 0, value = 0, size = sizeof(value);
+        if (RegQueryValueExW(driverKey, L"VRROptimizeEnable", nullptr, &type,
+                reinterpret_cast<BYTE*>(&value), &size) == ERROR_SUCCESS && type == REG_DWORD) {
+            snap.osVrrOn = value != 0;
+        }
+        RegCloseKey(driverKey);
+    }
+
+    const HMODULE nv = LoadLibraryW(L"nvapi64.dll");
+    if (nv == nullptr) return snap; // no NVAPI on this box -> Unknown, fail-open
+    auto query = reinterpret_cast<void* (*)(std::uint32_t)>(GetProcAddress(nv, "nvapi_QueryInterface"));
+    if (query == nullptr) return snap;
+    auto initialize = reinterpret_cast<int (*)()>(query(kNvApiInitialize));
+    auto getId = reinterpret_cast<int (*)(const char*, std::uint32_t*)>(query(kNvApiGetDisplayIdByName));
+    auto getVrr = reinterpret_cast<int (*)(std::uint32_t, NvVrrInfoBits*)>(query(kNvApiGetVrrInfo));
+    if (initialize == nullptr || getId == nullptr || getVrr == nullptr) return snap;
+    if (initialize() != 0) return snap;
+
+    char deviceName[32] = {};
+    if (window != nullptr) {
+        const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        MONITORINFOEXW monitorInfo{};
+        monitorInfo.cbSize = sizeof(monitorInfo);
+        if (monitor != nullptr && GetMonitorInfoW(monitor, &monitorInfo)) {
+            WideCharToMultiByte(CP_UTF8, 0, monitorInfo.szDevice, -1,
+                deviceName, sizeof(deviceName), nullptr, nullptr);
+        }
+    }
+    std::uint32_t displayId = 0;
+    if (deviceName[0] == '\0' || getId(deviceName, &displayId) != 0) return snap;
+
+    NvVrrInfoBits info{};
+    info.version = static_cast<std::uint32_t>(sizeof(info)) | (1u << 16);
+    if (getVrr(displayId, &info) != 0) return snap;
+
+    snap.known = true;
+    snap.possible = info.bIsVRRPossible != 0;
+    snap.requested = info.bIsVRRRequested != 0;
+    snap.enabled = info.bIsVRREnabled != 0;
+    snap.inVrrMode = info.bIsDisplayInVRRMode != 0;
+    return snap;
 }
 
 // The third buffer is worth its 66 MB at 4K because it lets the next draw
@@ -3072,6 +3255,7 @@ PlayerVideoRenderer::PlayerVideoRenderer(std::function<void()> recoveryCallback)
       timedTextAtlasSize_(0), timedTextSpriteInstanceCapacity_(0),
       timedTextSpriteCacheHits_(0), timedTextSpriteCacheMisses_(0) {
     vrrRequested_.store(ResolveVrrRequested(), std::memory_order_release);
+    vrrWatchdogEnabled_.store(ResolveVrrWatchdogEnabled(), std::memory_order_release);
 }
 
 PlayerVideoRenderer::~PlayerVideoRenderer() { Close(); }
@@ -3628,6 +3812,9 @@ std::uint32_t PlayerVideoRenderer::PreferredOutputBitDepth(
 }
 
 std::uint32_t PlayerVideoRenderer::ShaderColorMode() const noexcept {
+    // A scoped screenshot re-render must use the SDR shader arm even when the
+    // live swap chain is HDR. The request never changes the presentation mode.
+    if (sdrReadback_) return 0u;
     // hdr10Output_ is the active-chain flag, not the fallback permission.
     return hdr10Output_ && actualMode_ == FFF3FPColorMode::MapToHdr
         ? 3u : static_cast<std::uint32_t>(actualMode_);
@@ -4355,6 +4542,8 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
     swapWidth_ = width; swapHeight_ = height; swapHdr_ = hdr; swapOutputBits_ = formatBits;
     PublishSwapGeometry();
     InvalidateHdrMetadataCache();
+    // Refresh the capability view on chain creation (covers monitor move / mode change).
+    ProbeVrrCapabilityLocked();
     swapAllowTearing_ = allowTearing != FALSE;
     ReleaseTimedTextResources();
     if (hdr) {
@@ -4640,6 +4829,10 @@ FFFResult PlayerVideoRenderer::HandleD3D12Error(const long result, const char* o
 void PlayerVideoRenderer::BuildD3D12Picture(FFF3FPD3D12Picture& picture,
     const std::uint32_t width, const std::uint32_t height) noexcept {
     if (hdrInputsDirty_.exchange(false)) RefreshHdrShaderInputs();
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+    FFF_ZCWhitePoint(sdrWhiteLevelNits_, paperWhiteNits_, EffectivePaperWhiteNits(),
+        hdrProcessor_.State().targetPeakNits);
+#endif
     const auto destination = LayoutPicture(width, height);
     const bool vsrRequested =
         requestedVideoSuperResolution_.load(std::memory_order_acquire) !=
@@ -4677,21 +4870,16 @@ void PlayerVideoRenderer::BuildD3D12Picture(FFF3FPD3D12Picture& picture,
             destination.drawHeight == sourceHeight_;
         const auto targetWidth = static_cast<UINT>(std::max(destination.drawWidth, 1.0f));
         const auto targetHeight = static_cast<UINT>(std::max(destination.drawHeight, 1.0f));
-        request.rgbRequested = d3d12_->BaselineVpSizeEligible(targetWidth, targetHeight) &&
-            d3d12_->BaselineVpEnabled(
-            scalingQuality_ == FFF3FPVideoScalingQuality::Balanced || oneToOne) &&
-            decodedTransfer_.load(std::memory_order_acquire) == 0 &&
-            actualMode_ == FFF3FPColorMode::MapToSdr && !swapHdr_ &&
-            !sourceFullRange_ && !sourceInterlaced_ &&
-            viewRotation_.load(std::memory_order_acquire) == 0 &&
-            (sourceColorSpace_ == AVCOL_SPC_BT709 ||
-             sourceColorSpace_ == AVCOL_SPC_UNSPECIFIED);
         // HDR10 -> linear scRGB is a color conversion, not an AutoHDR request:
         // it must remain available even when the user has AutoHDR off. The
         // bridge's HDR-RGB path feeds the same R16F picture shader that the
         // three-plane path uses, so this only changes who performs YUV/PQ
         // conversion, not the output encoding.
-        request.hdrRgbRequested = d3d12_->HdrVpSizeEligible(targetWidth, targetHeight) &&
+        // HDR10 defaults to decoder-surface direct sampling + three-plane shader.
+        // The hdrRgb bridge arm is an explicit fallback only (FFF3FP_HDR_BRIDGE=1),
+        // for A/B against the direct path; it is not requested by default.
+        request.hdrRgbRequested = HdrRgbBridgeForced() &&
+            d3d12_->HdrVpSizeEligible(targetWidth, targetHeight) &&
             d3d12_->HdrVpEnabled() &&
             decodedTransfer_.load(std::memory_order_acquire) == 1 &&
             actualMode_ == FFF3FPColorMode::MapToHdr && swapHdr_ &&
@@ -4702,31 +4890,6 @@ void PlayerVideoRenderer::BuildD3D12Picture(FFF3FPD3D12Picture& picture,
             viewRotation_.load(std::memory_order_acquire) == 0;
         request.hdrOutputAvailable = actualMode_ == FFF3FPColorMode::MapToHdr && swapHdr_;
         request.sourceSdr = decodedTransfer_.load(std::memory_order_acquire) == 0;
-        static const bool requestTrace = [] {
-            char value[8]{};
-            const auto length = GetEnvironmentVariableA("FFF3FP_PERF_TRACE", value, 8);
-            return length > 0 && length < 8 && value[0] == '1';
-        }();
-        if (requestTrace) {
-            static bool lastRgb = false;
-            static bool lastVsr = false;
-            static bool lastHdr = false;
-            if (request.rgbRequested != lastRgb || vsrRequested != lastVsr ||
-                hdrRequested != lastHdr) {
-                lastRgb = request.rgbRequested;
-                lastVsr = vsrRequested;
-                lastHdr = hdrRequested;
-                std::fprintf(stderr,
-                    "[perf] request vsr=%d hdr=%d rgb=%d hdrRgb=%d mode=%d swap=%d full=%d "
-                    "transfer=%d cs=%d rot=%u\n",
-                    vsrRequested ? 1 : 0, hdrRequested ? 1 : 0, request.rgbRequested ? 1 : 0,
-                    request.hdrRgbRequested ? 1 : 0, static_cast<int>(actualMode_),
-                    swapHdr_ ? 1 : 0, sourceFullRange_ ? 1 : 0,
-                    decodedTransfer_.load(std::memory_order_acquire),
-                    static_cast<int>(sourceColorSpace_),
-                    viewRotation_.load(std::memory_order_acquire));
-            }
-        }
         request.sourceWidth = sourceWidth_;
         request.sourceHeight = sourceHeight_;
         request.targetWidth = targetWidth;
@@ -4814,8 +4977,11 @@ std::size_t PlayerVideoRenderer::CollectD3D12Overlays(FFF3FPD3D12Overlay* overla
             overlay.viewport = {static_cast<float>(rect.x), static_cast<float>(rect.y),
                 static_cast<float>(rect.width), static_cast<float>(rect.height), 0, 1};
         }
-        const auto flags = (timedTextRenderedHdrHighlights_[index] ? 1u : 0u) | (swapHdr_ ? 2u : 0u);
-        overlay.constants = {static_cast<std::uint32_t>(actualMode_), 0, 0, flags, 0, 0,
+        const auto hdrLinear = !sdrReadback_ && swapHdr_;
+        const auto flags = (timedTextRenderedHdrHighlights_[index] ? 1u : 0u) |
+            (hdrLinear ? 2u : 0u);
+        overlay.constants = {sdrReadback_ ? 0u : static_cast<std::uint32_t>(actualMode_),
+            0, 0, flags, 0, 0,
             std::bit_cast<std::uint32_t>(cachedVideoSettings_.paperWhite),
             std::bit_cast<std::uint32_t>(cachedVideoSettings_.targetPeak)};
     }
@@ -4917,40 +5083,6 @@ void PlayerVideoRenderer::PublishD3D12NvidiaStatus() noexcept {
             std::memory_order_release);
         videoTrueHdrOutputHeight_.store(bridge.hdrActive ? bridge.outputHeight : 0,
             std::memory_order_release);
-    }
-    static const bool perfTrace = [] {
-        char value[8]{};
-        const auto length = GetEnvironmentVariableA("FFF3FP_PERF_TRACE", value, 8);
-        return length > 0 && length < 8 && value[0] == '1';
-    }();
-    if (perfTrace) {
-        static std::uint64_t traceFrames = 0;
-        static auto traceStart = std::chrono::steady_clock::now();
-        ++traceFrames;
-        const auto now = std::chrono::steady_clock::now();
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - traceStart).count();
-        if (elapsed >= 1000) {
-            const auto stats = d3d12_->GetStats();
-            const auto perFrame = [&](std::uint64_t total) {
-                return stats.bridgeFrames != 0
-                    ? static_cast<double>(total) / static_cast<double>(stats.bridgeFrames) / 10000.0 : 0.0;
-            };
-            std::fprintf(stderr,
-                "[perf] pub=%.1ffps hdr=%d vsr=%d stage=%s hr=0x%08X init=%d out=%ux%u bridge=%llu proc=%.2f srcWait=%.2f "
-                "consWait=%.2f blt=%.2f signal=%.2f flush=%.2f ringWaits=%llu\n",
-                static_cast<double>(traceFrames) * 1000.0 / static_cast<double>(elapsed),
-                bridge.hdrActive ? 1 : 0, bridge.vsrActive ? 1 : 0,
-                bridge.lastStage != nullptr ? bridge.lastStage : "?",
-                static_cast<unsigned>(bridge.lastHr), bridge.initialized ? 1 : 0,
-                bridge.outputWidth, bridge.outputHeight,
-                static_cast<unsigned long long>(stats.bridgeFrames),
-                perFrame(stats.bridgeProcessCpu100ns), perFrame(stats.bridgeSourceWait100ns),
-                perFrame(stats.bridgeConsumedWait100ns), perFrame(stats.bridgeBltCall100ns),
-                perFrame(stats.bridgeReadySignal100ns), perFrame(stats.bridgeFlush100ns),
-                static_cast<unsigned long long>(stats.bridgeRingWaits));
-            traceFrames = 0;
-            traceStart = now;
-        }
     }
 }
 
@@ -5103,30 +5235,6 @@ FFFResult PlayerVideoRenderer::SubmitD3D12Frame(const bool compositesTimedText,
         actualVideoScalingMode_.store(FFF3FPVideoScalingMode::Shader);
     }
     PublishVideoRenderDiagnostics();
-    static const bool submitTrace = [] {
-        char value[8]{};
-        const auto length = GetEnvironmentVariableA("FFF3FP_PERF_TRACE", value, 8);
-        return length > 0 && length < 8 && value[0] == '1';
-    }();
-    if (submitTrace && video) {
-        static std::uint64_t submitFrames = 0;
-        static auto submitStart = std::chrono::steady_clock::now();
-        ++submitFrames;
-        const auto now = std::chrono::steady_clock::now();
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - submitStart).count();
-        if (elapsed >= 1000) {
-            const auto bridge = d3d12_->NvidiaStatus();
-            std::fprintf(stderr,
-                "[perf] submit=%.1ffps hdr=%d vsr=%d stage=%s out=%ux%u\n",
-                static_cast<double>(submitFrames) * 1000.0 / static_cast<double>(elapsed),
-                bridge.hdrActive ? 1 : 0, bridge.vsrActive ? 1 : 0,
-                bridge.lastStage != nullptr ? bridge.lastStage : "?",
-                bridge.outputWidth, bridge.outputHeight);
-            submitFrames = 0;
-            submitStart = now;
-        }
-    }
     return FFFResult::Success;
 }
 
@@ -5278,6 +5386,24 @@ FFFResult PlayerVideoRenderer::ReadbackTexture(ID3D11Texture2D* const source,
     return FFFResult::Success;
 }
 
+FFFScreenshotToneMap::DownMapParams
+PlayerVideoRenderer::ScreenshotDownMapParams() const noexcept {
+    FFFScreenshotToneMap::DownMapParams params{};
+    params.paperWhiteNits = EffectivePaperWhiteNits();
+    params.sdrPeakNits = sdrPeakNits_;
+    // TrueHDR retags the frame to a 1000-nit PQ/2020 contract; an ordinary
+    // stream reports its own mastering/HLG peak (floored at the paper white
+    // so a mislabelled SDR stream cannot open a brighter-than-input window).
+    params.sourcePeakNits = videoTrueHdrActive_.load(std::memory_order_acquire)
+        ? 1000.0f
+        : std::max(hdrProcessor_.State().sourcePeakNits, params.paperWhiteNits);
+    params.hdrSource = videoTrueHdrActive_.load(std::memory_order_acquire) ||
+        hdrProcessor_.IsHdrSourceStream();
+    params.sdrBt709Passthrough = cachedVideoSettings_.transfer == 0 &&
+        cachedVideoSettings_.gamut == 0;
+    return params;
+}
+
 FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     const std::uint32_t capacity, std::uint32_t& width, std::uint32_t& height,
     const std::uint32_t layout, const std::uint32_t format) noexcept {
@@ -5286,7 +5412,12 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     if (!hasCachedVideo_ || (!d3d12_ && (!device_ || !context_)))
         return FFFResult::InvalidState;
     std::lock_guard presentLock(presentMutex_);
+    return CopyFrameLocked(pixels, capacity, width, height, layout, format);
+}
 
+FFFResult PlayerVideoRenderer::CopyFrameLocked(void* const pixels,
+    const std::uint32_t capacity, std::uint32_t& width, std::uint32_t& height,
+    const std::uint32_t layout, const std::uint32_t format) noexcept {
     // Source resolution honours the view rotation: an odd quarter turn presents the
     // picture with its axes swapped, and a screenshot of a rotated photo must come
     // out portrait rather than letterboxed into a landscape frame.
@@ -5302,7 +5433,103 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     if (pixels == nullptr)
         return FFFResult::BufferTooSmall;   // size query: caller re-calls with a buffer
 
+    // Reject short buffers before drawing or changing any temporary state.
+    if (capacity < static_cast<std::uint64_t>(targetWidth) * targetHeight * (format == 1 ? 8u : 4u))
+        return FFFResult::BufferTooSmall;
+    // PNG 8-bit SDR product on the 16-bit HDR / wide-gamut chains: read the
+    // rendered FP16 frame and down-map it on the CPU with the shared
+    // TrueToneCap-style kernel (paper-white-anchored segmented curve; see
+    // ScreenshotToneMap.h). The classification-free kernel covers SDR sources,
+    // static HDR10/HLG and TrueHDR frames; a per-window ST 2094 curve or an
+    // external colour transform cannot be reproduced from the rendered frame,
+    // so those keep the scoped SDR re-render below.
+    const bool sixteenBitChain = format == 0 && ShaderColorMode() >= 2u;
+    bool scopedSdrRender = false;
+    if (sixteenBitChain) {
+        // The path decision below depends on which timed-text layers actually
+        // rendered. Refresh the current layer generation first; the ordinary
+        // presenter may not have drawn a newly submitted subtitle yet.
+        for (const auto slot : {TimedTextLayerSlot::Danmaku, TimedTextLayerSlot::Subtitle,
+            TimedTextLayerSlot::Lyrics, TimedTextLayerSlot::Disc,
+            TimedTextLayerSlot::PlayerInformation}) {
+            const auto result = DrawTimedText(slot);
+            if (result != FFFResult::Success) return result;
+        }
+        const auto hdrState = hdrProcessor_.State();
+        DynamicShaderSettings dynamicProbe{};
+        std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> curveProbe{};
+        if (hdrState.dynamic.externalTransform ||
+            BuildDynamicToneSettings(hdrState.dynamic, dynamicProbe, curveProbe))
+            scopedSdrRender = true;
+        // D2D rasterises overlay layers into the FP16 surface in linear scRGB
+        // (it applies the sRGB decode to the 8-bit source pixels), while the
+        // video underneath carries the 709 paper-white raise. No single CPU
+        // kernel can invert both transfers, so any rendered layer keeps the
+        // scoped SDR re-render, which re-rasterises text and bitmaps in the
+        // coded SDR domain the 8-bit product expects.
+        for (const auto count : timedTextRenderedCommandCounts_)
+            if (count != 0) { scopedSdrRender = true; break; }
+    }
+    const bool overrideSdr = scopedSdrRender;
+    if (overrideSdr && hdrInputsDirty_.exchange(false)) RefreshHdrShaderInputs();
+    const auto savedSettings = cachedVideoSettings_;
+    const auto restoreOutput = [this, overrideSdr, savedSettings](PlayerVideoRenderer*) noexcept {
+        if (!overrideSdr) return;
+        sdrReadback_ = false;
+        RefreshHdrShaderInputs();
+        cachedVideoSettings_ = savedSettings;
+        // Rebuild the presentation overlays before unlocking. SDR readback
+        // re-rasterises text AND bitmaps rather than guessing which transfer
+        // function produced a linear FP16 overlay pixel.
+        ReleaseTimedTextResources(true);
+        for (const auto slot : {TimedTextLayerSlot::Danmaku, TimedTextLayerSlot::Subtitle,
+            TimedTextLayerSlot::Lyrics, TimedTextLayerSlot::Disc, TimedTextLayerSlot::PlayerInformation}) {
+            if (DrawTimedText(slot) != FFFResult::Success) ReleaseTimedTextSlotResources(slot);
+        }
+        if (!d3d12_ && sourceCoverArt_) {
+            coverBackdropVideoGeneration_ = UINT64_MAX;
+            // A screenshot must not leave its SDR backdrop in the live HDR cache.
+            if (RenderCoverBackdropCache() != FFFResult::Success)
+                ReleaseCoverBackdropResources();
+            cachedVideoSettings_ = savedSettings;
+        }
+    };
+    std::unique_ptr<PlayerVideoRenderer, decltype(restoreOutput)> outputScope(this, restoreOutput);
+    if (overrideSdr) {
+        sdrReadback_ = true;
+        RefreshHdrShaderInputs();
+        ReleaseTimedTextResources(true);
+        if (!d3d12_ && sourceCoverArt_) {
+            coverBackdropVideoGeneration_ = UINT64_MAX;
+            const auto backdrop = RenderCoverBackdropCache();
+            if (backdrop != FFFResult::Success) return backdrop;
+        }
+    }
+
     if (d3d12_) {
+        if (sixteenBitChain && !scopedSdrRender) {
+            try {
+                std::vector<std::uint16_t> half(
+                    static_cast<std::size_t>(width) * height * 4u);
+                const auto read = ReadD3D12Picture(width, height,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0, width, height, half.data(),
+                    static_cast<std::uint64_t>(half.size()) * sizeof(std::uint16_t), true);
+                if (read != FFFResult::Success) return read;
+                const auto params = ScreenshotDownMapParams();
+                if (ShaderColorMode() == 3u)
+                    FFFScreenshotToneMap::PqHalfToBgra8(half.data(),
+                        static_cast<std::uint8_t*>(pixels),
+                        static_cast<std::size_t>(width) * height, params);
+                else
+                    FFFScreenshotToneMap::ScRgbHalfToBgra8(half.data(),
+                        static_cast<std::uint8_t*>(pixels),
+                        static_cast<std::size_t>(width) * height, params);
+            } catch (...) {
+                return FFFResult::NativeFailure;
+            }
+            finalReadbackFormat_ = 8u;
+            return FFFResult::Success;
+        }
         const auto result = ReadD3D12Picture(width, height, format == 1 ? DXGI_FORMAT_R16G16B16A16_FLOAT :
             DXGI_FORMAT_B8G8R8A8_UNORM, 0, 0, width, height, pixels, capacity, true);
         if (result == FFFResult::Success) finalReadbackFormat_ = format == 1 ? 16u : 8u;
@@ -5311,7 +5538,8 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
 
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> target;
-    const auto acquired = AcquireOffscreenTarget(targetWidth, targetHeight, format,
+    const auto readFormat = (sixteenBitChain && !scopedSdrRender) ? 1u : format;
+    const auto acquired = AcquireOffscreenTarget(targetWidth, targetHeight, readFormat,
         texture.GetAddressOf(), target.GetAddressOf());
     if (acquired != FFFResult::Success) return acquired;
     // AcquireOffscreenTarget hands back *borrowed* references to members it owns, and
@@ -5339,11 +5567,110 @@ FFFResult PlayerVideoRenderer::CopyFrame(void* const pixels,
     }
     context_->OMSetRenderTargets(0, nullptr, nullptr);
 
+    if (sixteenBitChain && !scopedSdrRender) {
+        try {
+            std::vector<std::uint16_t> half(
+                static_cast<std::size_t>(targetWidth) * targetHeight * 4u);
+            const auto halfRead = ReadbackTexture(texture.Get(), half.data(),
+                static_cast<std::uint32_t>(half.size() * sizeof(std::uint16_t)),
+                targetWidth, targetHeight, 1);
+            if (halfRead != FFFResult::Success) return halfRead;
+            const auto params = ScreenshotDownMapParams();
+            if (ShaderColorMode() == 3u)
+                FFFScreenshotToneMap::PqHalfToBgra8(half.data(),
+                    static_cast<std::uint8_t*>(pixels),
+                    static_cast<std::size_t>(targetWidth) * targetHeight, params);
+            else
+                FFFScreenshotToneMap::ScRgbHalfToBgra8(half.data(),
+                    static_cast<std::uint8_t*>(pixels),
+                    static_cast<std::size_t>(targetWidth) * targetHeight, params);
+        } catch (...) {
+            return FFFResult::NativeFailure;
+        }
+        finalReadbackFormat_ = 8u;
+        return FFFResult::Success;
+    }
     const auto read = ReadbackTexture(texture.Get(), pixels, capacity, targetWidth,
         targetHeight, format);
     if (read != FFFResult::Success) return read;
     finalReadbackFormat_ = format == 1 ? 16u : 8u;
     return FFFResult::Success;
+}
+
+// JPEG XL 10-bit HDR screenshot product: the raw shader FP16 output and shared
+// PQ quantization kernel. The paired PNG keeps CopyFrame's SDR compositor path.
+FFFResult PlayerVideoRenderer::SaveScreenshotJxl(const char* pathUtf8) noexcept {
+    std::uint32_t width = 0, height = 0;
+    return SaveScreenshotJxlCore(pathUtf8, nullptr, 0, width, height, false);
+}
+
+FFFResult PlayerVideoRenderer::SaveScreenshotJxlWithPng(const char* pathUtf8,
+    void* const pngPixels, const std::uint32_t pngCapacity,
+    std::uint32_t& width, std::uint32_t& height) noexcept {
+    return SaveScreenshotJxlCore(pathUtf8, pngPixels, pngCapacity, width, height, true);
+}
+
+FFFResult PlayerVideoRenderer::SaveScreenshotJxlCore(const char* pathUtf8,
+    void* const pngPixels, const std::uint32_t pngCapacity,
+    std::uint32_t& width, std::uint32_t& height, const bool requirePng) noexcept {
+    width = 0;
+    height = 0;
+    if (!FFFScreenshotJxl::RuntimeAvailable()) return FFFResult::NotSupported;
+    if (pathUtf8 == nullptr) return FFFResult::InvalidArgument;
+
+    // The size query and both product renders stay under the same device/present
+    // locks. The video cache and its color/overlay state cannot advance between
+    // the raw FP16 JXL capture and the normal SDR CopyFrame path for PNG.
+    std::lock_guard deviceLock(deviceMutex_);
+    if (!hasCachedVideo_ || (!d3d12_ && (!device_ || !context_)))
+        return FFFResult::InvalidState;
+    std::lock_guard presentLock(presentMutex_);
+    const auto captureColorMode = ShaderColorMode();
+    if (captureColorMode < 2u) return FFFResult::NotSupported;
+
+    auto result = CopyFrameLocked(nullptr, 0, width, height, 0, 1);
+    if (result != FFFResult::BufferTooSmall || width == 0 || height == 0)
+        return result == FFFResult::Success ? FFFResult::InvalidState : result;
+
+    constexpr auto maxCapacity = std::numeric_limits<std::uint32_t>::max();
+    const auto pixels64 = static_cast<std::uint64_t>(width) * height;
+    if (pixels64 > maxCapacity / 8u) return FFFResult::BufferTooSmall;
+    const auto halfBytes = pixels64 * 8u;
+    const auto pngBytes = pixels64 * 4u;
+    if (requirePng && (pngPixels == nullptr || pngBytes > pngCapacity))
+        return FFFResult::BufferTooSmall;
+
+    try {
+        const auto pixels = static_cast<std::size_t>(pixels64);
+        std::vector<std::uint16_t> capture(pixels * 4u);
+        result = CopyFrameLocked(capture.data(), static_cast<std::uint32_t>(halfBytes),
+            width, height, 0, 1);
+        if (result != FFFResult::Success) return result;
+
+        if (requirePng) {
+            auto pngWidth = width;
+            auto pngHeight = height;
+            // Preserve CopyFrame(Bgra8)'s established SDR path. It may need a
+            // scoped SDR re-render to reproduce timed text/bitmap overlays,
+            // external transforms, or dynamic ST 2094; CPU down-mapping the
+            // JXL FP16 capture cannot faithfully reconstruct those cases.
+            result = CopyFrameLocked(pngPixels, pngCapacity, pngWidth, pngHeight, 0, 0);
+            if (result != FFFResult::Success) return result;
+            if (pngWidth != width || pngHeight != height) return FFFResult::InvalidState;
+        }
+
+        std::vector<std::uint16_t> pq10(pixels * 4u);
+        if (captureColorMode == 3u)
+            FFFScreenshotToneMap::PqHalfToJxlPq10(capture.data(), pq10.data(), pixels);
+        else
+            FFFScreenshotToneMap::ScRgbHalfToJxlPq10(capture.data(), pq10.data(), pixels);
+
+        result = FFFScreenshotJxl::EncodePq10(pq10.data(), width, height, pathUtf8, 1.0f);
+        if (result != FFFResult::Success) return result;
+        return FFFResult::Success;
+    } catch (...) {
+        return FFFResult::NativeFailure;
+    }
 }
 
 // The single place that answers "does this frame upload through the staging ring".
@@ -5431,15 +5758,17 @@ FFFResult PlayerVideoRenderer::EnsurePipeline(const std::uint32_t sourceWidth,
                 dynamicCurveBuilt_ = true;
             }
         }
-        // Kind-3 colour transform: one 33^3 R32G32B32_FLOAT table, uploaded per
-        // installed table and sampled trilinearly. Optional for the same reason
-        // as the ST 2094 resources -- without it transformLutBuilt_ stays false
-        // and the kind-3 rows of b2 stay zero, i.e. the original path.
+        // Kind-3 colour transform: one 33^3 RGBA32_FLOAT table, uploaded per
+        // installed table and sampled trilinearly. The payload's RGB is padded
+        // with alpha=1 on upload: R32G32B32_FLOAT is not a samplable format on
+        // this hardware (CheckFormatSupport lists no SHADER_SAMPLE bit).
+        // Equivalent optionality to the ST 2094 resources -- without it
+        // transformLutBuilt_ stays false and the kind-3 rows of b2 stay zero.
         {
             D3D11_TEXTURE3D_DESC lut{};
             lut.Width = lut.Height = lut.Depth = kColorTransformLutResolution;
             lut.MipLevels = 1;
-            lut.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+            lut.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
             // D3D11_TEXTURE3D_DESC has no SampleDesc member: a 3-D texture
             // cannot be multisampled, so there is nothing to declare here.
             lut.Usage = D3D11_USAGE_DEFAULT;
@@ -6658,7 +6987,7 @@ FFFResult PlayerVideoRenderer::DrawWithShader(ID3D11RenderTargetView* target,
     if (transformLutView_ != nullptr)
         context_->PSSetShaderResources(4, 1, &transformLutView_);
     // Auxiliary-layer composition at b3 / t5..t7. The planes are bound only while
-    // this frame actually composed them; an all-null set with ElComposeEnabled == 0
+    // this frame actually composed them; an all-null set with ElComposeHeader.x == 0
     // is the single-stream path.
     if (elCompositionBuffer_ != nullptr)
         context_->PSSetConstantBuffers(3, 1, &elCompositionBuffer_);
@@ -7488,7 +7817,7 @@ FFFResult PlayerVideoRenderer::EnsureTimedTextResources(const TimedTextLayerSlot
     const auto slotIndex = static_cast<std::size_t>(slot);
     if (slotIndex >= ARRAYSIZE(timedTextTextures_)) return FFFResult::InvalidArgument;
     if (swapWidth_ == 0 || swapHeight_ == 0) return FFFResult::Success;
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = !sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr;
     if (timedTextTextures_[slotIndex] != nullptr &&
         timedTextWidths_[slotIndex] == swapWidth_ && timedTextHeights_[slotIndex] == swapHeight_ &&
         timedTextResourcesHdr_ == hdrLinear)
@@ -7612,7 +7941,7 @@ FFFResult PlayerVideoRenderer::EnsureTimedTextBlend() noexcept {
 FFFResult PlayerVideoRenderer::EnsureTimedTextAtlas(const std::uint32_t requestedSize) noexcept {
     const auto size = std::clamp(requestedSize, InitialTimedTextAtlasSize,
         MaximumTimedTextAtlasSize);
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = !sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr;
     if (timedTextAtlasTexture_ != nullptr && timedTextAtlasSize_ >= size &&
         timedTextAtlasHdr_ == hdrLinear)
         return FFFResult::Success;
@@ -7732,7 +8061,7 @@ FFFResult PlayerVideoRenderer::DrawTimedText(const TimedTextLayerSlot slot) noex
     d2dContext_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     d2dContext_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     d2dContext_->SetTextRenderingParams(timedTextRenderingParams_);
-    const bool hdrLinear = actualMode_ == FFF3FPColorMode::MapToHdr;
+    const bool hdrLinear = !sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr;
     // One LRU stamp per layer draw. Every visible sprite refreshes its stamp
     // before any eviction decision for this frame can run, so on-screen text
     // is never the eviction candidate.
@@ -8294,7 +8623,7 @@ void PlayerVideoRenderer::CompositeTimedText(ID3D11RenderTargetView* target,
     auto overlaySettings = cachedVideoSettings_;
     overlaySettings.colorMode = ShaderColorMode();
     overlaySettings.reserved = (timedTextRenderedHdrHighlights_[slotIndex] ? 1u : 0u) |
-        (actualMode_ == FFF3FPColorMode::MapToHdr ? 2u : 0u);
+        (!sdrReadback_ && actualMode_ == FFF3FPColorMode::MapToHdr ? 2u : 0u);
     context_->UpdateSubresource(constants_, 0, nullptr, &overlaySettings, 0, 0);
     context_->PSSetConstantBuffers(0, 1, &constants_);
     context_->PSSetShaderResources(0, ARRAYSIZE(views), views);
@@ -8542,22 +8871,41 @@ bool PlayerVideoRenderer::BuildColorTransformSettings(const HdrFrameState& hdrSt
     // checks here are the ones the GPU path depends on.
     if ((!nativeLut && (!transformLutBuilt_ || !transformLutTexture_ || !transformLutView_)) ||
         payload->lutResolution != kColorTransformLutResolution ||
-        payload->lutDomain > 1u)
+        (payload->version != 1u && payload->version != 2u) ||
+        payload->lutDomain > (payload->version == 1u ? 1u : 2u))
         return false;
     if (uploadedTransform_ != payload) {
         if (nativeLut) {
             *nativeLut = payload;
         } else {
+            // R32G32B32_FLOAT cannot be sampled on this hardware (CheckFormatSupport
+            // returns no SHADER_SAMPLE bit), so the GPU table is RGBA32_FLOAT. Pad
+            // alpha to 1 here, once per installed table.
             constexpr std::uint32_t texels = kColorTransformLutResolution;
-            constexpr std::uint32_t rowPitch = texels * 3 * static_cast<std::uint32_t>(sizeof(float));
+            transformLutRgba_.resize(static_cast<std::size_t>(texels) * texels * texels * 4u);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(texels) * texels * texels; ++i) {
+                transformLutRgba_[i * 4 + 0] = payload->curveLut[i * 3 + 0];
+                transformLutRgba_[i * 4 + 1] = payload->curveLut[i * 3 + 1];
+                transformLutRgba_[i * 4 + 2] = payload->curveLut[i * 3 + 2];
+                transformLutRgba_[i * 4 + 3] = 1.0f;
+            }
+            constexpr std::uint32_t rowPitch = texels * 4 * static_cast<std::uint32_t>(sizeof(float));
             constexpr std::uint32_t depthPitch = rowPitch * texels;
-            context_->UpdateSubresource(transformLutTexture_, 0, nullptr, payload->curveLut, rowPitch, depthPitch);
+            context_->UpdateSubresource(transformLutTexture_, 0, nullptr, transformLutRgba_.data(),
+                rowPitch, depthPitch);
             uploadedTransform_ = payload;
         }
     }
     settings.transformEnabled = 1;
     settings.transformDomain = payload->lutDomain;
     settings.transformLutBound = 1;
+    // Domain-0 tables end in coded BT.709 relative to the classic 100-nit SDR
+    // bake target (the producer's default; the P5 tail is an SDR conversion,
+    // not a display-peak HDR render). The shader has to multiply the decoded
+    // value by that same target; with the field left at zero every domain-0
+    // pixel became 0 nits -- the P5 black screen.
+    if (payload->lutDomain == 0u || payload->lutDomain == 2u)
+        settings.targetPeak = 100.0f;
     // All-zero matrix means identity (header contract). Normalised here so the
     // shader can apply the matrix unconditionally.
     bool any = false;
@@ -8591,12 +8939,29 @@ FFFResult PlayerVideoRenderer::PrepareElComposition(const AVFrame* frame,
     cachedElPacked_ = false;
     if (frame == nullptr || context_ == nullptr || device_ == nullptr)
         return FFFResult::InvalidState;
-    // Both directions are part of the contract (the caller derives the shift
-    // from two bit depths), so only the sanity range is enforced here. A
-    // negative shift scales the residual up exactly, as the CPU reference does.
-    if (composition.residualShift < -8 || composition.residualShift > 8 ||
-        composition.residualCenter == 0 || composition.maxValue == 0)
-        return FFFResult::NotSupported;
+    if (composition.enabled == 0) return FFFResult::InvalidArgument;
+    for (int c = 0; c < 3; ++c) {
+        if (composition.nlqValid[c] > 1 ||
+            !std::isfinite(composition.nlqSlope[c]) ||
+            !std::isfinite(composition.nlqThreshold[c]) ||
+            !std::isfinite(composition.nlqInMax[c]) ||
+            composition.nlqSlope[c] < 0.0f ||
+            composition.nlqThreshold[c] < 0.0f ||
+            composition.nlqInMax[c] < 0.0f)
+            return FFFResult::InvalidArgument;
+        settings.nlqValid[c] = composition.nlqValid[c];
+        settings.nlqOffset[c] = composition.nlqOffset[c];
+        settings.nlqSlope[c] = composition.nlqSlope[c];
+        settings.nlqThreshold[c] = composition.nlqThreshold[c];
+        settings.nlqInMax[c] = composition.nlqInMax[c];
+    }
+    for (float value : composition.yccToRgb) {
+        if (!std::isfinite(value)) return FFFResult::InvalidArgument;
+    }
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+            settings.yccToRgbRows[row][col] = composition.yccToRgb[row * 3 + col];
+    settings.enabled = 1;
     if (frame->format == AV_PIX_FMT_D3D11) {
         if (!CanComposeAuxiliaryFromSurfaceLocked(frame)) return FFFResult::NotSupported;
         auto* texture = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
@@ -8635,10 +9000,6 @@ FFFResult PlayerVideoRenderer::PrepareElComposition(const AVFrame* frame,
         // copy that does not fit its destination and leave the runtime to clamp it.
         const D3D11_BOX region{0, 0, 0, static_cast<UINT>(width), static_cast<UINT>(height), 1};
         context_->CopySubresourceRegion(elSurface_.texture, 0, 0, 0, 0, texture, slice, &region);
-        settings.enabled = 1;
-        settings.residualCenter = composition.residualCenter;
-        settings.residualShift = composition.residualShift;
-        settings.maxValue = composition.maxValue;
         cachedElPacked_ = true;
         return FFFResult::Success;
     }
@@ -8691,10 +9052,6 @@ FFFResult PlayerVideoRenderer::PrepareElComposition(const AVFrame* frame,
                 rowBytes);
         context_->Unmap(target.texture, 0);
     }
-    settings.enabled = 1;
-    settings.residualCenter = composition.residualCenter;
-    settings.residualShift = composition.residualShift;
-    settings.maxValue = composition.maxValue;
     return FFFResult::Success;
 }
 
@@ -8815,12 +9172,16 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
     sourcePeakNits_ = cachedVideoSettings_.hdrPeak;
     cachedVideoSettings_.paperWhite = EffectivePaperWhiteNits();
     cachedVideoSettings_.targetPeak = hdrState.targetPeakNits;
-    // Same gate as the per-frame path, so a refresh cannot enable a curve that the
-    // frame path would have refused.
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+    FFF_ZCWhitePoint(sdrWhiteLevelNits_, paperWhiteNits_, EffectivePaperWhiteNits(),
+        cachedVideoSettings_.targetPeak);
+#endif
+    // Same gate as the per-frame path. The scoped SDR screenshot is the one
+    // exception: it intentionally runs the SDR tone-map arm on a live HDR chain.
     DynamicShaderSettings dynamicSettings{};
     std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> dynamicCurves{};
     const bool useDynamicCurve = (cachedVideoSettings_.transfer == 1 || cachedVideoSettings_.transfer == 2) &&
-        actualMode_ != FFF3FPColorMode::MapToHdr &&
+        (sdrReadback_ || actualMode_ != FFF3FPColorMode::MapToHdr) &&
         actualMode_ != FFF3FPColorMode::RawHdrAsSdr &&
         BuildDynamicToneSettings(hdrState.dynamic, dynamicSettings, dynamicCurves);
     if (!useDynamicCurve) {
@@ -8848,7 +9209,8 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
             kDynamicCurveLutWidth, kHdrMaxProcessingWindows, 1, DXGI_FORMAT_R32_FLOAT};
         if (dynamicSettings.transformEnabled && nativeLut) {
             constexpr auto n = kColorTransformLutResolution;
-            planes[4] = {nativeLut->curveLut, n * 3 * sizeof(float), n, n, n, DXGI_FORMAT_R32G32B32_FLOAT};
+            planes[4] = {transformLutRgba_.data(), n * 4 * sizeof(float), n, n, n,
+                DXGI_FORMAT_R32G32B32A32_FLOAT};
         }
         if (planes[3].data || planes[4].data) {
             const auto hr = d3d12_->UpdateColorResources(planes);
@@ -9318,9 +9680,8 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     const auto d3d11Frame = frame->format == AV_PIX_FMT_D3D11;
     const auto cudaFrame = frame->format == AV_PIX_FMT_CUDA;
     const auto d3d12Frame = frame->format == AV_PIX_FMT_D3D12;
-    static bool loggedDecodedFrameFormat = false;
-    if (!loggedDecodedFrameFormat) {
-        loggedDecodedFrameFormat = true;
+    static std::atomic<bool> loggedDecodedFrameFormat{false};
+    if (!loggedDecodedFrameFormat.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
             "[d3d12] decoded frame format=%d (d3d12=%d) hw_frames=%p width=%d height=%d\n",
             static_cast<int>(frame->format), d3d12Frame ? 1 : 0,
@@ -9591,15 +9952,39 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     // views. Nothing is read back, repacked or re-uploaded, which is where the whole
     // cost of a hardware layer used to sit.
     const AVFrame* auxiliarySurface = nullptr;
+    const auto fillElSettings = [](const FFF3FPAuxiliaryComposition& composition,
+        ElCompositionSettings& settings) noexcept {
+        settings = ElCompositionSettings{};
+        if (composition.enabled == 0) return false;
+        for (int c = 0; c < 3; ++c) {
+            if (composition.nlqValid[c] > 1 ||
+                !std::isfinite(composition.nlqSlope[c]) ||
+                !std::isfinite(composition.nlqThreshold[c]) ||
+                !std::isfinite(composition.nlqInMax[c]) ||
+                composition.nlqSlope[c] < 0.0f ||
+                composition.nlqThreshold[c] < 0.0f ||
+                composition.nlqInMax[c] < 0.0f)
+                return false;
+            settings.nlqValid[c] = composition.nlqValid[c];
+            settings.nlqOffset[c] = composition.nlqOffset[c];
+            settings.nlqSlope[c] = composition.nlqSlope[c];
+            settings.nlqThreshold[c] = composition.nlqThreshold[c];
+            settings.nlqInMax[c] = composition.nlqInMax[c];
+        }
+        for (float value : composition.yccToRgb)
+            if (!std::isfinite(value)) return false;
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                settings.yccToRgbRows[row][col] = composition.yccToRgb[row * 3 + col];
+        settings.enabled = 1;
+        return true;
+    };
     const bool elComposable =
         d3d12_ && elRequested && auxiliaryFrame != nullptr && directYuv &&
-        auxiliaryComposition->residualShift >= -8 && auxiliaryComposition->residualShift <= 8 &&
-        auxiliaryComposition->residualCenter && auxiliaryComposition->maxValue;
+        fillElSettings(*auxiliaryComposition, elSettings);
     if (elComposable && d3d12_ && d3d12_->CanImportAuxiliary(auxiliaryFrame)) {
         cachedElComposeEnabled_ = true;
         auxiliarySurface = auxiliaryFrame;
-        elSettings = {1, auxiliaryComposition->residualCenter,
-            auxiliaryComposition->residualShift, auxiliaryComposition->maxValue};
     } else if (elComposable &&
         auxiliaryFrame->format == AV_PIX_FMT_YUV420P10LE && auxiliaryFrame->width > 0 && auxiliaryFrame->height > 0) {
         cachedElComposeEnabled_ = true;
@@ -9612,10 +9997,9 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
             }
             nativePlanes[i + 5] = {auxiliaryFrame->data[i], auxiliaryFrame->linesize[i], aw, ah, 1, DXGI_FORMAT_R16_UINT};
         }
-        if (cachedElComposeEnabled_) elSettings = {1, auxiliaryComposition->residualCenter,
-            auxiliaryComposition->residualShift, auxiliaryComposition->maxValue};
-        else for (UINT i = 5; i < nativePlanes.size(); ++i) nativePlanes[i] = {};
     }
+    if (!cachedElComposeEnabled_)
+        for (UINT i = 5; i < nativePlanes.size(); ++i) nativePlanes[i] = {};
     if (!cachedElComposeEnabled_) elSettings = ElCompositionSettings{};
     cachedElTransformBlocked_ = elRequested && !cachedElComposeEnabled_;
     if (cachedElTransformBlocked_) {
@@ -10152,13 +10536,99 @@ FFFResult PlayerVideoRenderer::SetPresentConfig(const bool enableTearing) noexce
 }
 
 FFFResult PlayerVideoRenderer::SetVrrEnabled(const bool enable) noexcept {
-    // Explicit opt-in, not detection. DXGI exposes tearing capability but not
-    // whether the attached panel is actually G-SYNC/FreeSync; pretending a
-    // CheckFeatureSupport bit is VRR is how the old pace-floor gate ended up
-    // tearing fixed-refresh displays. The presenter applies the policy on the
-    // next frame, including the switch to latency 1.
+    // Capability gate: probe NVAPI + OS for the window's monitor first. The gate rejects
+    // ONLY an explicit possible=0 (panel reports it is not VRR-capable). A missing/unknown
+    // capability stays fail-open so a user who just enabled G-SYNC is not locked out by a
+    // stale enabled bit; the classification in QueryPresentPacing keeps the evidence visible.
+    ProbeVrrCapabilityLocked();
+    if (vrrCapabilityKnown_.load(std::memory_order_acquire) &&
+        !vrrPossible_.load(std::memory_order_acquire)) {
+        // Fixed-refresh panel: keep the Present(1,0) path, do not tear.
+        OutputDebugStringA("3FP: VRR rejected: panel reports possible=0.\n");
+        vrrRequested_.store(false, std::memory_order_release);
+        return FFFResult::Success;
+    }
     vrrRequested_.store(enable, std::memory_order_release);
     return FFFResult::Success;
+}
+
+void PlayerVideoRenderer::ProbeVrrCapabilityLocked() noexcept {
+    VrrCapabilitySnapshot snap = ProbeVrrCapability(window_);
+    if (ResolveVrrForceActive()) {
+        snap.known = true; snap.possible = true; snap.requested = true;
+        snap.enabled = true; snap.inVrrMode = true;
+        snap.osVrrKnown = true; snap.osVrrOn = true;
+    }
+    vrrCapabilityKnown_.store(snap.known, std::memory_order_release);
+    vrrPossible_.store(snap.possible, std::memory_order_release);
+    vrrRequestedDriver_.store(snap.requested, std::memory_order_release);
+    vrrEnabledDriver_.store(snap.enabled, std::memory_order_release);
+    vrrInVrrMode_.store(snap.inVrrMode, std::memory_order_release);
+    osVrrKnown_.store(snap.osVrrKnown, std::memory_order_release);
+    osVrrOn_.store(snap.osVrrOn, std::memory_order_release);
+}
+
+std::uint32_t PlayerVideoRenderer::ClassifyVrrState() const noexcept {
+    // Order matters: unknown first, then explicit unsupported, then OS gate, then driver gate.
+    if (!vrrCapabilityKnown_.load(std::memory_order_acquire)) return FFF3FP_VRR_STATE_UNKNOWN;
+    if (!vrrPossible_.load(std::memory_order_acquire)) return FFF3FP_VRR_STATE_UNSUPPORTED;
+    if (osVrrKnown_.load(std::memory_order_acquire) && !osVrrOn_.load(std::memory_order_acquire))
+        return FFF3FP_VRR_STATE_OS_OFF;
+    if (!vrrRequestedDriver_.load(std::memory_order_acquire) ||
+        !vrrEnabledDriver_.load(std::memory_order_acquire))
+        return FFF3FP_VRR_STATE_DRIVER_OFF;
+    if (vrrEnabledDriver_.load(std::memory_order_acquire) &&
+        vrrInVrrMode_.load(std::memory_order_acquire))
+        return FFF3FP_VRR_STATE_ACTIVE;
+    return FFF3FP_VRR_STATE_DRIVER_OFF;
+}
+
+std::uint32_t PlayerVideoRenderer::VrrState() const noexcept {
+    return ClassifyVrrState();
+}
+
+void PlayerVideoRenderer::UpdateVrrWatchdog(const std::int64_t syncRefreshCount,
+    const std::int64_t presentCount) noexcept {
+    // One-way downgrade: if already tripped, never re-upgrade from the count stream.
+    if (!vrrWatchdogEnabled_.load(std::memory_order_acquire)) return;
+    if (vrrWatchdogDowngraded_.load(std::memory_order_acquire)) return;
+    // Only the Active state has an off-vblank path to protect; OsOff/DriverOff/Unknown are
+    // already on Present(1,0), so the watchdog has nothing to downgrade there.
+    if (ClassifyVrrState() != FFF3FP_VRR_STATE_ACTIVE) {
+        watchdogLastSync_ = syncRefreshCount;
+        watchdogLastPresent_ = presentCount;
+        return;
+    }
+    if (watchdogLastSync_ < 0) {
+        watchdogLastSync_ = syncRefreshCount;
+        watchdogLastPresent_ = presentCount;
+        return;
+    }
+    const std::int64_t dSync = syncRefreshCount - watchdogLastSync_;
+    const std::int64_t dPresent = presentCount - watchdogLastPresent_;
+    watchdogLastSync_ = syncRefreshCount;
+    watchdogLastPresent_ = presentCount;
+    // Count-ratio health gate. On this driver junk streams report dSync ~65.6M while dPresent
+    // is ~4600; that falls far outside the [0, 4x] window and must be skipped, never allowed
+    // to trip the downgrade. An unhealthy sample resets the streak and keeps both last counts.
+    if (dPresent <= 0 || dSync < 0 || dSync > 4 * dPresent) {
+        watchdogStreak_ = 0;
+        return;
+    }
+    // Main verdict: refresh runs >1.5x ahead of the presents (not following). Second verdict:
+    // refresh stalled (dSync == 0). Both require a healthy sample; 60 consecutive bad
+    // windows downgrade one-way to Present(1,0). This is best-effort, not an authoritative
+    // VRR verdict.
+    const bool stalled = dSync <= 0;
+    const bool ahead = 2 * dSync > 3 * dPresent;
+    if (stalled || ahead) {
+        if (++watchdogStreak_ >= 60) {
+            vrrWatchdogDowngraded_.store(true, std::memory_order_release);
+            OutputDebugStringA("3FP: VRR watchdog downgraded to Present(1,0): refresh not following over 60 presents.\n");
+        }
+    } else {
+        watchdogStreak_ = 0;
+    }
 }
 
 // ---- Presentation pacing ceiling (exported as FFF3FP_GetPresentPacingStatus) ----
@@ -10227,6 +10697,11 @@ double PlayerVideoRenderer::FrameRateBoundHz() const noexcept {
     // out is what presents every picture at a slower cadence (which a variable-refresh
     // panel follows as a lower refresh rate) instead of discarding late pictures.
     if (paceHz > 0.0 && (bound <= 0.0 || paceHz < bound)) bound = paceHz;
+    // TODO(LFC): Low-frame-rate compensation is deliberately NOT implemented here. Revisit
+    // only after enabled=1 and 24/25/30 fps measurements show no 2x/3x driver repeat and no
+    // panel floor lock. If the driver already LFCs, the application must NOT repeat frames
+    // on top of it (double repetition); the floor clamp / repeat-present path lives behind
+    // that mutual-exclusion check.
     return bound;
 }
 
@@ -10276,6 +10751,7 @@ PlayerVideoRenderer::PresentPacingStatus PlayerVideoRenderer::QueryPresentPacing
     status.holdWithinRounding = holdWithinRounding_.load(std::memory_order_acquire);
     status.holdWorstDeviationRefreshes = holdWorstDeviation_.load(std::memory_order_acquire);
     status.neverCompositedPresents = neverCompositedPresents_.load(std::memory_order_acquire);
+    status.vrrState = ClassifyVrrState();
     return status;
 }
 
@@ -10300,6 +10776,19 @@ void PlayerVideoRenderer::PublishPacingStatus() noexcept {
     // 刷新到新输出，EnsureSwapChain 每次链决策会直接重查并重建链，不需要 subclass。
     if (nowQpc - pacingPollQpc_ >= frequency) {
         pacingPollQpc_ = nowQpc;
+        // Periodic VRR capability reprobe (~2 s): a user who enables G-SYNC / the OS VRR
+        // toggle after playback starts, or a display-mode/monitor change, reclassifies the
+        // state. OFF -> Active then re-engages Present(0,ALLOW_TEARING) on the next frame;
+        // the watchdog downgrade stays one-way and is not undone here.
+        if (nowQpc - vrrProbeQpc_ >= 2 * frequency) {
+            const std::uint32_t stateBefore = ClassifyVrrState();
+            ProbeVrrCapabilityLocked();
+            vrrProbeQpc_ = nowQpc;
+            const std::uint32_t stateAfter = ClassifyVrrState();
+            if (stateBefore != stateAfter && stateAfter == FFF3FP_VRR_STATE_ACTIVE) {
+                OutputDebugStringA("3FP: VRR reclassified to Active; off-vblank path re-engaged.\n");
+            }
+        }
         if (window_ != nullptr && IsWindow(window_)) {
             const auto monitorNow = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
             if (monitorNow != nullptr &&
@@ -11117,6 +11606,9 @@ FFFResult PlayerVideoRenderer::PresentCurrentFrame(IDXGISwapChain4* chain,
     if (desiredLatency != appliedFrameLatency_ &&
         SUCCEEDED(chain->SetMaximumFrameLatency(desiredLatency)))
         appliedFrameLatency_ = desiredLatency;
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+    if (!SkipPresentRequested()) FFF_LedgerPresentStamp();
+#endif
     const auto present = SkipPresentRequested() ? S_OK
         : (offVblank
         ? chain->Present(0, DXGI_PRESENT_ALLOW_TEARING)
@@ -11144,12 +11636,21 @@ FFFResult PlayerVideoRenderer::PresentCurrentFrame(IDXGISwapChain4* chain,
     // "held 3", which is the outcome the ceiling is supposed to make predictable.
     DXGI_FRAME_STATISTICS frameStatistics{};
     const auto statisticsResult = chain->GetFrameStatistics(&frameStatistics);
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+    if (!SkipPresentRequested())
+        FFF_LedgerPresentComplete(
+            static_cast<std::uint64_t>(frameStatistics.PresentCount),
+            static_cast<std::uint64_t>(frameStatistics.SyncRefreshCount),
+            frameStatistics.SyncQPCTime.QuadPart);
+#endif
     if (!SkipPresentRequested())
         UpdatePresentGrid(static_cast<std::int64_t>(frameStatistics.SyncRefreshCount),
             frameStatistics.SyncQPCTime.QuadPart,
             static_cast<std::int64_t>(frameStatistics.PresentRefreshCount),
             static_cast<std::int64_t>(frameStatistics.PresentCount), renderedVideoGeneration,
             statisticsResult == DXGI_ERROR_FRAME_STATISTICS_DISJOINT || FAILED(statisticsResult));
+    UpdateVrrWatchdog(static_cast<std::int64_t>(frameStatistics.SyncRefreshCount),
+        static_cast<std::int64_t>(frameStatistics.PresentCount));
     presentedVideoGeneration_.store(renderedVideoGeneration);
     const auto previous = countedVideoGeneration_.exchange(renderedVideoGeneration);
     if (renderedVideoGeneration != 0 && renderedVideoGeneration != previous)

@@ -12,6 +12,9 @@ Public Class 设置
     ' 打开媒体时按内容原始像素 1:1 设置窗口；内容达到显示器工作区时最大化。
     ' 默认 False：不改变既有“初始画面尺寸”行为，旧设置文件缺键也落到 False。
     Public Property 内容原始尺寸模式 As Boolean = False
+    ' "最大化窗口"模式（下拉框索引 11）：每次启动直接把主窗体创建为最大化。
+    ' 同样默认 False，旧设置文件缺键落 False，不影响既有行为。
+    Public Property 启动窗口最大化 As Boolean = False
     Public Property 单独打开视频尺寸 As 视频打开尺寸策略
     Public Property 播放列表打开视频尺寸 As 视频打开尺寸策略
     ' 解码方式默认 GPU（2026-10-21 起，此前为 CPU）。理由：硬解不通时内核自己会回退 CPU
@@ -60,7 +63,7 @@ Public Class 设置
     ' 也是 libplacebo / mpv 的 PL_COLOR_SDR_WHITE 取值。不是面板峰值。
     Public Property HDR映射SDR参考亮度 As Integer = 203
 
-    Public Property 视频渲染引擎 As 播放器渲染引擎 = 播放器渲染引擎.Direct3D11
+    Public Property 视频渲染引擎 As 播放器渲染引擎 = 播放器渲染引擎.Direct3D12
     Public Property LakeUI渲染引擎 As LakeUI.RenderBackend = LakeUI.RenderBackend.Direct3D11
 
     Public Property 音量百分比 As Integer = 100
@@ -303,7 +306,7 @@ Public Class 设置
         HDR峰值亮度选项 = Math.Clamp(HDR峰值亮度选项, 0, 9)
         If HDR峰值亮度 < 0 OrElse HDR峰值亮度 > 10000 Then HDR峰值亮度 = 0
         HDR映射SDR参考亮度 = Math.Clamp(HDR映射SDR参考亮度, 1, 500)
-        If Not [Enum].IsDefined(视频渲染引擎) Then 视频渲染引擎 = 播放器渲染引擎.Direct3D11
+        If Not [Enum].IsDefined(视频渲染引擎) Then 视频渲染引擎 = 播放器渲染引擎.Direct3D12
         If Not [Enum].IsDefined(LakeUI渲染引擎) Then LakeUI渲染引擎 = LakeUI.RenderBackend.Direct3D11
         音量百分比 = Math.Clamp(音量百分比, 0, 100)
         If Not Single.IsFinite(视角360视场角) Then 视角360视场角 = 90.0F

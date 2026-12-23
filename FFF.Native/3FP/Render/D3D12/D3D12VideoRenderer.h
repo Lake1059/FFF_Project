@@ -1,7 +1,6 @@
 #pragma once
 
 #include "3FP/Render/VideoShaderSettings.h"
-#include "3FP/Render/D3D12/D3D12VideoProcessor.h"
 #include "3FP/Render/D3D12/NvidiaD3D12VideoBridge.h"
 
 #include <array>
@@ -70,7 +69,6 @@ public:
         UINT64 scaleCpu100ns = 0, wait100ns = 0, gpu100ns = 0, gpuSamples = 0;
         UINT64 localBytes = 0, uploadBytes = 0, readbackBytes = 0;
         UINT64 scaleBudgetSkips = 0;
-        UINT64 nativeVpDraws = 0, nativeVpSkips = 0, nativeVpCpu100ns = 0;
         // NVIDIA D3D12->D3D11 bridge, split by stage. These are cumulative and
         // copied from the bridge on the render thread; GetStats() never touches
         // the D3D11 context.
@@ -132,15 +130,7 @@ public:
     // NVIDIA VSR / TrueHDR request for the next frame. The actual state is
     // reported only after the bridge's VideoProcessorBlt succeeded.
     void SetNvidiaRequests(const NvidiaD3D12VideoBridge::Request& request) noexcept;
-    // true = force on, false = force off, otherwise follow the caller's
-    // quality-appropriate request.
-    bool BaselineVpEnabled(bool requested) noexcept;
     bool HdrVpEnabled() noexcept;
-    // Size gate for the auto mode. The video processor's RGB path costs one
-    // full-resolution intermediate (16F for HDR) plus a Blt/Flush per frame;
-    // above 1440p the three-plane shader is cheaper on the measured 4K path.
-    // Explicit FFF3FP_D3D12_BASELINE_VP/HDR_VP force-on still bypasses this.
-    bool BaselineVpSizeEligible(UINT width, UINT height) noexcept;
     bool HdrVpSizeEligible(UINT width, UINT height) noexcept;
     const NvidiaD3D12VideoBridge::Status& NvidiaStatus() const noexcept { return nvidiaStatus_; }
     void ResetNvidiaFailures() noexcept;
@@ -240,13 +230,13 @@ private:
     bool SkipPictureEnabled() noexcept;
     bool SkipClearEnabled() noexcept;
     bool DirectDecodeEnabled() noexcept;
-    bool NativeVideoProcessEnabled() noexcept;
-    bool NativeVideoProcessDirectEnabled() noexcept;
-    bool NativeVideoProcessDirectAllSubresources() noexcept;
     HRESULT RecordDirectFallbackCopy() noexcept;
     bool NeedsNvidiaBridgeSource() const noexcept {
-        return nvidiaRequest_.vsrRequested || nvidiaRequest_.hdrRequested ||
-            nvidiaRequest_.rgbRequested || nvidiaRequest_.hdrRgbRequested;
+        // The TrueHDR bit only acts on an SDR source; for an HDR10 source the
+        // bridge disables it internally, so it must not block direct sampling.
+        return nvidiaRequest_.vsrRequested ||
+            (nvidiaRequest_.hdrRequested && nvidiaRequest_.sourceSdr) ||
+            nvidiaRequest_.hdrRgbRequested;
     }
     HRESULT RecordElReadback() noexcept;
     HRESULT VerifyElImport(const AVFrame* elDecoded) noexcept;
@@ -257,12 +247,6 @@ private:
         bool& runScale) noexcept;
     HRESULT TryNvidiaBridge(const Picture* picture, std::array<View, VideoPlaneCount>& source,
         Picture& bridgePicture, bool& active) noexcept;
-    // Optional D3D12 fixed-function path: NV12/P010 SDR BT.709 -> R10G10B10A2.
-    // It deliberately runs after the NVIDIA bridge so VSR/TrueHDR keep priority,
-    // and before the shader's direct/copy source selection so a successful VP
-    // frame skips PrepareScale() and the YUV conversion in the picture shader.
-    HRESULT TryNativeVideoProcess(UINT index, const Picture& picture,
-        std::array<View, VideoPlaneCount>& source, Picture& nativePicture, bool& active) noexcept;
     void RecordScale(UINT drawIndex, UINT& viewOffset, UINT& rtvOffset,
         const Picture& picture, std::array<View, VideoPlaneCount>& inputs, bool runScale) noexcept;
     HRESULT PrepareBackdrop(const Picture* picture) noexcept;
@@ -284,14 +268,13 @@ private:
 
     ComPtr<IDXGIAdapter3> budgetAdapter_;
     ComPtr<ID3D12Device> device_;
-    std::unique_ptr<D3D12VideoProcessor> nativeVp_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12GraphicsCommandList> commands_;
     ComPtr<ID3D12Fence> fence_;
     ComPtr<ID3D12DescriptorHeap> views_, targets_;
     ComPtr<ID3D12RootSignature> pictureRoot_, overlayRoot_;
     std::array<ComPtr<ID3D12PipelineState>, 3> picturePipelines_, overlayPipelines_, backdropPipelines_,
-        elPackedPipelines_, directPipelines_;
+        elPackedPipelines_, directPipelines_, directPackedPipelines_;
     std::array<ComPtr<ID3D12PipelineState>, 4> scalePipelines_;
     ComPtr<ID3D12PipelineState> blurPipeline_;
     std::array<Slot, DrawSlots> draws_;
@@ -303,15 +286,12 @@ private:
     // Native video processing reads that texture on a different queue, so it
     // must wait for this value before issuing its input barrier and copy.
     UINT64 decodedTextureFenceValue_ = 0;
-    // One VP output per draw slot: a video-process queue may still be writing
-    // slot N while the graphics queue presents slot N-1. The renderer owns
-    // these textures so they stay in the normal VRAM ledger and cache trim.
-    std::array<Texture, DrawSlots> nativeVpOutputs_;
-    // Direct D3D12VA sampling (FFF3FP_D3D12_DIRECT_DECODE=1). The decoder's
-    // texture array is borrowed for the draw instead of copied into
-    // decodedTexture_. directFrameRef_ keeps the AVFrame alive until the draw
-    // slot signals; the copy fallback uses decodedTexture_ when scaling or a
-    // feature needs a 2D source.
+    // Direct D3D12VA sampling is the default: the decoder's texture array is
+    // borrowed for the draw instead of copied into decodedTexture_. Set
+    // FFF3FP_D3D12_DIRECT_DECODE=0 to opt out to the internal copy fallback.
+    // directFrameRef_ keeps the AVFrame alive until the draw slot signals; the
+    // copy fallback uses decodedTexture_ when scaling or a feature needs a 2D
+    // source.
     ComPtr<ID3D12Resource> directDecoded_;
     ComPtr<ID3D12Fence> directFence_;
     AVBufferRef* directFrameRef_ = nullptr;
@@ -321,15 +301,24 @@ private:
     bool directDecodeActive_ = false;
     bool directFallbackPending_ = false;
     int directDecodeSetting_ = -1;
-    int nativeVpSetting_ = -1;
-    int nativeVpDirectSetting_ = -1;
-    int nativeVpDirectAllSetting_ = -1;
     // Auxiliary layer straight off the decoder's surface (see UploadPicture's
     // elDecoded): a P010 copy of the enhancement slice, sampled as two plane views.
     // `ElPacked_` says the resident picture's layer came in that way, which is what
     // selects the packed pipeline and the plane-slice views at t5/t6.
     Texture elTexture_;
     bool elPacked_ = false;
+    // EL straight off its own decoder surface, mirroring the base direct members
+    // above. `elDirectFrameRef_` keeps the EL AVFrame alive until the draw slot
+    // signals; `elDirectFence_`/`elDirectFenceValue_` gate the draw on the EL
+    // decoder fence. The EL slice rides the spare b0 Reserved uint.
+    ComPtr<ID3D12Resource> elDirectDecoded_;
+    ComPtr<ID3D12Fence> elDirectFence_;
+    AVBufferRef* elDirectFrameRef_ = nullptr;
+    UINT64 elDirectFenceValue_ = 0;
+    UINT elDirectSlice_ = 0, elDirectWidth_ = 0, elDirectHeight_ = 0;
+    DXGI_FORMAT elDirectFormat_ = DXGI_FORMAT_UNKNOWN;
+    bool elDirectActive_ = false;
+    bool elDirectArray_ = false;
     // 诊断状态（见 ElVerifyEnabled）：读回缓冲与按帧记账。
     struct ElVerify {
         Buffer buffer;
@@ -345,7 +334,6 @@ private:
     bool scaleFastMode_ = false;
     int skipPicture_ = -1;
     int skipClear_ = -1;
-    int baselineVp_ = -1;
     int hdrVp_ = -1;
     std::array<ScaleChain, VideoPlaneCount> scales_;
     std::array<Texture, 2> backdrop_;
@@ -366,6 +354,10 @@ private:
     std::array<std::array<UINT64, RtvsPerDraw>, DrawSlots> rtvEpoch_{};
     UINT64 descriptorEpoch_ = 1;
     UINT viewStride_ = 0, targetStride_ = 0, uploadIndex_ = 0;
+    // Per-command-list viewport/scissor memo (invalidated by Begin()).
+    D3D12_VIEWPORT lastViewport_{};
+    D3D12_RECT lastScissor_{};
+    bool viewportDirty_ = true;
     HANDLE event_ = nullptr;
 
     // Shared source/ready/consumed fences for the NVIDIA bridge. The source
@@ -387,10 +379,6 @@ private:
     bool nvidiaDrawActive_ = false;
     UINT nvidiaOutputSlot_ = UINT_MAX;
     ID3D12Resource* nvidiaOutput_ = nullptr;
-    // Native D3D12 VP state for the current draw. nativeOutput_ is transitioned
-    // back to COMMON after the picture pass, like the NVIDIA bridge output.
-    ID3D12Resource* nativeVpOutput_ = nullptr;
-    bool nativeVpErrorLogged_ = false;
 
     UINT64 value_ = 0, timestampHz_ = 0, backBufferBytes_ = 0;
     UINT bufferCount_ = 2;

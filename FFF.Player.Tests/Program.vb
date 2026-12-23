@@ -54,8 +54,14 @@ Friend Module Program
             If String.Equals(项, "--decoder-fallback-toggle-regression", StringComparison.OrdinalIgnoreCase) Then
                 Return 解码器回退切换回归.运行()
             End If
+            If String.Equals(项, "--media-info-width-regression", StringComparison.OrdinalIgnoreCase) Then
+                Return 媒体信息宽度回归.运行()
+            End If
+            If String.Equals(项, "--screenshot-export-regression", StringComparison.OrdinalIgnoreCase) Then
+                Return 截图导出回归.运行()
+            End If
         Next
-        Console.WriteLine("可用套件：--bluray-drop-regression  --security-regression  --360-identification-regression  --pr57-fixes-regression  --settings-designer-regression  --settings-page-smoke  --content-size-regression  --module-abi-regression  --raw-file-association-regression  --bluetooth-latency-regression  --playback-progress-regression  --smtc-mapping-regression  --smtc-runtime-smoke  --first-frame-event-regression  --ai-pack-resource-regression  --decode-adapter-readback-regression  --decoder-fallback-toggle-regression")
+        Console.WriteLine("可用套件：--bluray-drop-regression  --security-regression  --360-identification-regression  --pr57-fixes-regression  --settings-designer-regression  --settings-page-smoke  --content-size-regression  --module-abi-regression  --raw-file-association-regression  --bluetooth-latency-regression  --playback-progress-regression  --smtc-mapping-regression  --smtc-runtime-smoke  --first-frame-event-regression  --ai-pack-resource-regression  --decode-adapter-readback-regression  --decoder-fallback-toggle-regression  --media-info-width-regression  --screenshot-export-regression")
         Return 2
     End Function
 End Module

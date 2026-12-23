@@ -113,7 +113,8 @@ Public NotInheritable Class 播放器会话
             检查结果(播放器原生接口.FFF3FP_ConfigurePlaybackPerformance(句柄,
                 配置.首选解码适配器索引, CUInt(配置.视频缓冲区策略), CUInt(配置.音频缓冲区策略)))
             检查结果(播放器原生接口.FFF3FP_SetMonoAudio(句柄, If(配置.启用单声道音频, 1UI, 0UI)))
-            If 配置.渲染引擎 = 播放器渲染引擎.Direct3D12 AndAlso 播放器原生接口.支持渲染后端 Then
+            ' 渲染后端始终显式下发：原生默认已是 D3D12，D3D11 用户同样需要显式选择。
+            If 播放器原生接口.支持渲染后端 Then
                 检查结果(播放器原生接口.设置渲染后端(句柄, 配置.渲染引擎))
             End If
         Catch
@@ -1251,6 +1252,55 @@ Public NotInheritable Class 播放器会话
         Finally
             固定.Free()
         End Try
+    End Function
+
+    ''' <summary>把当前帧存为 JPEG XL 10 位 HDR 文件（Rec.2100 PQ、BT.2020、4:4:4，
+    ''' 绝对 PQ 码——真实 HDR，不做色调映射）。HDR / 宽色域 scRGB 输出链可用；
+    ''' 仅 HDR 输出链可用；SDR 链、内核缺 jxl.dll 或旧内核不支持时返回 False。</summary>
+    Public Function 保存原始帧为Jxl(路径 As String) As Boolean
+        If String.IsNullOrWhiteSpace(路径) Then Return False
+        If Not 播放器原生接口.支持帧回读 Then Return False
+        Return 播放器原生接口.保存截图Jxl(取得句柄(), 路径)
+    End Function
+
+    ''' <summary>在同一锁定缓存帧上保存 JPEG XL，并经既有 SDR 回读路径返回配对 PNG。</summary>
+    Public Function 保存原始帧为Jxl并读取同帧Png(路径 As String) As Bitmap
+        If String.IsNullOrWhiteSpace(路径) Then Return Nothing
+        Dim 宽 As UInteger = 0UI, 高 As UInteger = 0UI
+        Dim 结果 = 播放器原生接口.保存截图Jxl并复制Png(
+            取得句柄(), 路径, IntPtr.Zero, 0UI, 宽, 高)
+        If 结果 <> 原生播放器结果.缓冲区不足 Then Return Nothing
+
+        Dim 字节数 As UInteger
+        If Not 尝试计算同帧截图缓冲区大小(宽, 高, 字节数) Then Return Nothing
+        Dim 缓冲(CInt(字节数) - 1) As Byte
+        Dim 固定 = GCHandle.Alloc(缓冲, GCHandleType.Pinned)
+        Try
+            Dim 实际宽 = 宽, 实际高 = 高
+            结果 = 播放器原生接口.保存截图Jxl并复制Png(
+                取得句柄(), 路径, 固定.AddrOfPinnedObject(), 字节数, 实际宽, 实际高)
+            If 结果 <> 原生播放器结果.成功 OrElse 实际宽 <> 宽 OrElse 实际高 <> 高 Then Return Nothing
+            Using 临时 As New Bitmap(CInt(宽), CInt(高), CInt(CULng(宽) * 4UL),
+                                     Imaging.PixelFormat.Format32bppArgb, 固定.AddrOfPinnedObject())
+                Return 临时.Clone(New Rectangle(0, 0, CInt(宽), CInt(高)),
+                    Imaging.PixelFormat.Format32bppArgb)
+            End Using
+        Finally
+            固定.Free()
+        End Try
+    End Function
+
+    ''' <summary>验证源分辨率 BGRA 缓冲尺寸，限制到 256 MiB 并避免托管数组长度溢出。</summary>
+    Friend Shared Function 尝试计算同帧截图缓冲区大小(宽 As UInteger, 高 As UInteger,
+                                                ByRef 字节数 As UInteger) As Boolean
+        字节数 = 0UI
+        If 宽 = 0UI OrElse 高 = 0UI OrElse 宽 > Integer.MaxValue OrElse 高 > Integer.MaxValue Then
+            Return False
+        End If
+        Dim 像素数 = CULng(宽) * 高
+        If 像素数 > 67108864UL Then Return False
+        字节数 = CUInt(像素数 * 4UL)
+        Return 字节数 > 0UI
     End Function
 
     Public Function 读取SDR合成帧(Optional 仅光盘层 As Boolean = False) As Bitmap
