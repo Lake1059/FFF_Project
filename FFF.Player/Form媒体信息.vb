@@ -310,16 +310,24 @@ Public Class Form媒体信息
         添加分组(group, groupText) : 添加条目(group, name, value)
     End Sub
     Private Sub 调整左栏宽度()
-        If 输出音频响度计 Is Nothing OrElse 输出音频响度计.ClientSize.Width <= 0 Then Return
-        Dim contentWidth = 输出音频响度计.Controls.OfType(Of Control)().Where(Function(x) x.Dock = DockStyle.Left).Sum(Function(x) x.Width)
+        If 输出音频响度计 Is Nothing OrElse Panel1 Is Nothing Then Return
+        Dim 输出布局 = 输出音频响度计.DeviceLayout
+        If 输出布局 Is Nothing OrElse 输出布局.ClientSize.Width <= 0 Then Return
+        Dim contentWidth = 输出音频响度计.Controls.OfType(Of Control)().
+            Where(Function(x) x.Dock = DockStyle.Left).Sum(Function(x) x.Width)
         If contentWidth <= 0 Then Return
-        Dim targetWidth = Math.Max(Panel1.Padding.Horizontal + contentWidth,
-                                   Panel1.Width + contentWidth - 输出音频响度计.ClientSize.Width)
+        ' Control.Width / Padding / ClientSize 是设备像素，LakeUI 逻辑 Width 不是；
+        ' 混用会在高 DPI 下把左栏放大约一倍，在卡片右侧留下大量空白并挤占右栏。
+        Dim 左栏布局 = Panel1.DeviceLayout
+        Dim targetWidth = Math.Max(左栏布局.Padding.Horizontal + contentWidth,
+                                   左栏布局.Width + contentWidth - 输出布局.ClientSize.Width)
         ' Keep the panel wide enough for its fixed-width meters, but don't pin
         ' MinimumSize to a previous DPI's width: that prevented shrinking after
         ' moving the window back to a lower-DPI monitor.
-        If Panel1.MinimumSize.Width <> targetWidth Then Panel1.MinimumSize = New Size(targetWidth, Panel1.MinimumSize.Height)
-        If Panel1.Width <> targetWidth Then Panel1.Width = targetWidth
+        If 左栏布局.MinimumSize.Width <> targetWidth Then
+            左栏布局.MinimumSize = New Size(targetWidth, 左栏布局.MinimumSize.Height)
+        End If
+        If 左栏布局.Width <> targetWidth Then 左栏布局.Width = targetWidth
     End Sub
 
     Private Sub 调整列表列宽()

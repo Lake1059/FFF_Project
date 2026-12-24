@@ -647,7 +647,9 @@ Friend NotInheritable Class 播放器界面呈现器
         ' 字体、DPI 或定时刷新也必须按当前模式测量，不能沿用时间字符占位。
         If 图片模式已启用 Then 测量文本 = 图片时间戳文本
         If Not 强制 AndAlso String.Equals(上次时间戳测量文本, 测量文本, StringComparison.Ordinal) Then Return
-        时间标签.Width = Math.Max(1, 时间标签.GetPreferredSizeForText(测量文本, Size.Empty).Width)
+        ' GetPreferredSizeForText 返回设备像素；LakeUI 控件的 Width 是逻辑像素，
+        ' 直接写入会在高 DPI/缩放环境下再乘一次倍率，导致时间戳两侧多出大片空白。
+        时间标签.DeviceLayout.Width = Math.Max(1, 时间标签.GetPreferredSizeForText(测量文本, Size.Empty).Width)
         上次时间戳测量文本 = 测量文本
     End Sub
 
