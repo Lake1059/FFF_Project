@@ -31,6 +31,7 @@ def main() -> int:
     native = root / "FFF.Native"
     release = native / "x64" / "Release"
     vcpkg = root / "third_party" / "vcpkg_installed" / "x64-windows"
+    libjxl = root / "third_party" / "libjxl"
     runtime = [release, root / "third_party/ffmpeg/bin/x64",
                vcpkg / "bin"]
     with tempfile.TemporaryDirectory(prefix="3fp_screenshot_") as folder:
@@ -57,9 +58,10 @@ def main() -> int:
         batch.write_text(
             "@echo off\r\n"
             f'call "{find_vcvars()}" >nul\r\n'
-            f'cl /nologo /std:c++20 /EHsc /W4 /utf-8 /I"{native}" /I"{vcpkg / "include"}" '
+            f'cl /nologo /std:c++20 /EHsc /W4 /utf-8 /MD /DJXL_STATIC_DEFINE=1 /I"{native}" /I"{libjxl / "include"}" '
             f'"{root / "FFF.Native.Tests/ScreenshotReadbackTests.cpp"}" /Fe:"{exe}" '
-            f'/link /LIBPATH:"{release}" /LIBPATH:"{vcpkg / "lib"}" FFF.Native.lib jxl.lib user32.lib\r\n'
+            f'/link /LIBPATH:"{release}" /LIBPATH:"{libjxl / "lib/x64"}" /LIBPATH:"{vcpkg / "lib"}" '
+            "FFF.Native.lib jxl.lib jxl_cms.lib hwy.lib user32.lib\r\n"
             "exit /b %ERRORLEVEL%\r\n", encoding="utf-8")
         build = subprocess.run(["cmd", "/c", str(batch)], cwd=work, capture_output=True, text=True, timeout=120)
         if build.returncode:

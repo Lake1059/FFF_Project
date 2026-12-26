@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <!-- 只保留 x64。Win32 配置早已无法构建（缺 3FP 包含目录、缺 iamf.lib），
@@ -71,20 +71,23 @@
     <!-- 未准备 libiamf 时禁用 IAMF；设置 FFF_FORCE_LIBIAMF=true 可要求构建时必须具备此功能。 -->
     <HaveLibiamf Condition="'$(HaveLibiamf)'=='' And Exists('$(LibiamfRoot)\include\IAMF_decoder.h') And Exists('$(LibiamfLibraryDirectory)\iamf.lib')">true</HaveLibiamf>
     <HaveLibiamf Condition="'$(HaveLibiamf)'==''">false</HaveLibiamf>
-    <!-- JPEG XL 10-bit HDR 截图产品（FFF3FP_SaveScreenshotJxl）。库来自 vcpkg 的
-         libjxl；缺失时该导出退化为 NotSupported，不阻塞其余功能。 -->
-    <LibjxlRoot>$(ProjectDir)..\third_party\vcpkg_installed\x64-windows</LibjxlRoot>
-    <HaveLibjxl Condition="'$(HaveLibjxl)'=='' And Exists('$(LibjxlRoot)\include\jxl\encode.h') And Exists('$(LibjxlRoot)\lib\jxl.lib')">true</HaveLibjxl>
+    <!-- JPEG XL 10-bit HDR 截图产品（FFF3FP_SaveScreenshotJxl）。编码器静态链接自
+         third_party\libjxl（只含编码所需的 jxl/skcms/highway；盒压缩 brotli 路径已剔除，
+         见 tools\准备Libjxl.ps1）；缺失时该导出退化为 NotSupported，不阻塞其余功能。 -->
+    <LibjxlRoot>$(ProjectDir)..\third_party\libjxl</LibjxlRoot>
+    <LibjxlLibraryDirectory>$(LibjxlRoot)\lib\x64</LibjxlLibraryDirectory>
+    <LibjxlLibraryDirectory Condition="'$(Configuration)'=='Debug'">$(LibjxlRoot)\lib\x64\debug</LibjxlLibraryDirectory>
+    <HaveLibjxl Condition="'$(HaveLibjxl)'=='' And Exists('$(LibjxlRoot)\include\jxl\encode.h') And Exists('$(LibjxlLibraryDirectory)\jxl.lib')">true</HaveLibjxl>
     <HaveLibjxl Condition="'$(HaveLibjxl)'==''">false</HaveLibjxl>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Platform)'=='x64' And '$(HaveLibjxl)'=='true'">
     <ClCompile>
-      <PreprocessorDefinitions>FFF_WITH_LIBJXL=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>FFF_WITH_LIBJXL=1;JXL_STATIC_DEFINE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(LibjxlRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>jxl.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>jxl.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+      <AdditionalLibraryDirectories>$(LibjxlLibraryDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>jxl.lib;jxl_cms.lib;hwy.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -103,7 +106,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalLibraryDirectories>$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\debug\lib;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(LibjxlLibraryDirectory);$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\debug\lib;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>ass.lib;avcodec-63.lib;avformat-63.lib;avutil-61.lib;swresample-7.lib;swscale-10.lib;avfilter-12.lib;delayimp.lib;libraw.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;dxguid.lib;d2d1.lib;dwrite.lib;ole32.lib;runtimeobject.lib;propsys.lib;avrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>ass-9.dll;avcodec-63.dll;avformat-63.dll;avutil-61.dll;swresample-7.dll;swscale-10.dll;avfilter-12.dll;libraw.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
@@ -129,7 +132,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalLibraryDirectories>$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(LibjxlLibraryDirectory);$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>ass.lib;avcodec-63.lib;avformat-63.lib;avutil-61.lib;swresample-7.lib;swscale-10.lib;avfilter-12.lib;delayimp.lib;libraw.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;dxguid.lib;d2d1.lib;dwrite.lib;ole32.lib;runtimeobject.lib;propsys.lib;avrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>ass-9.dll;avcodec-63.dll;avformat-63.dll;avutil-61.dll;swresample-7.dll;swscale-10.dll;avfilter-12.dll;libraw.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>

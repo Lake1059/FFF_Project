@@ -78,10 +78,6 @@
     <LibassRuntime Include="@(LibassMainRuntime);$(LibassRuntimeDirectory)\brotlicommon.dll;$(LibassRuntimeDirectory)\brotlidec.dll;$(LibassRuntimeDirectory)\fribidi-0.dll;$(LibassRuntimeDirectory)\harfbuzz.dll" />
     <LibassRuntime Include="$(LibassRuntimeDirectory)\bz2d.dll;$(LibassRuntimeDirectory)\freetyped.dll;$(LibassRuntimeDirectory)\libpng16d.dll;$(LibassRuntimeDirectory)\zd.dll" Condition="'$(Configuration)' == 'Debug'" />
     <LibassRuntime Include="$(LibassRuntimeDirectory)\bz2.dll;$(LibassRuntimeDirectory)\freetype.dll;$(LibassRuntimeDirectory)\libpng16.dll;$(LibassRuntimeDirectory)\z.dll" Condition="'$(Configuration)' != 'Debug'" />
-    <!-- The delay-loaded libjxl encoder imports this complete runtime closure.
-         Keep the config-specific vcpkg DLLs beside FFF.Native in both dev and
-         product output, and feed the same item into loose and single-file publish. -->
-    <LibjxlRuntime Include="$(LibassRuntimeDirectory)\jxl.dll;$(LibassRuntimeDirectory)\jxl_cms.dll;$(LibassRuntimeDirectory)\jxl_threads.dll;$(LibassRuntimeDirectory)\hwy.dll;$(LibassRuntimeDirectory)\brotlidec.dll;$(LibassRuntimeDirectory)\brotlienc.dll;$(LibassRuntimeDirectory)\brotlicommon.dll;$(LibassRuntimeDirectory)\lcms2-2.dll" />
   </ItemGroup>
 
   <ItemGroup>
@@ -90,8 +86,10 @@
        【2026-11-01 修复】曾移除本 PackageReference 以减包体，但在含 upstream PR #49 的合并构建
        （PublishReadyToRun）下触发启动 ~417ms CLR FailFast（0xC0000602，三无：stderr/事件日志/WER 全空）；
        恢复引用后消融验证双向成立（移除=崩、恢复=活、事后拷 DLL 不救，属构建期差异而非运行时缺文件）。
-       故保留该引用（代价仅输出目录被动文件 ~0.6MB，启动路径不加载），烘焙收益全部保留。 -->
-  <PackageReference Include="Svg" Version="3.4.8" />
+       故保留引用本身；2026-12-25：加 ExcludeAssets="runtime"，Svg.dll+ExCSS.dll 不再进输出/单文件
+       （-1.05 MB；冷/暖启动与稳定存活实测与基线同级）。 -->
+  <PackageReference Include="Svg" Version="3.4.8" ExcludeAssets="runtime" />
+  <PackageReference Include="ExCSS" Version="4.2.3" ExcludeAssets="runtime" />
     <!-- The Windows-specific Mathematics asset only adds WinRT overloads that
          3FP and LakeUI do not use. Use the same package's portable assembly. -->
     <PackageReference Include="Vortice.Mathematics" Version="2.1.0" ExcludeAssets="compile;runtime" GeneratePathProperty="true" />
@@ -128,7 +126,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PlayerBundledNative Include="@(ProductNative);@(LibRawRuntime);@(LibassRuntime);@(LibjxlRuntime)" />
+    <PlayerBundledNative Include="@(ProductNative);@(LibRawRuntime);@(LibassRuntime)" />
     <PlayerNativeRuntime Include="@(PlayerBundledNative);@(PrefetchHelper)" />
     <PlayerNativeRuntime Include="@(DevelopmentRuntime)" Condition="'$(BodyOnly)' != 'true' and '$(PublishSingleFile)' != 'true'" />
   </ItemGroup>
@@ -242,10 +240,6 @@
     <Error Condition="!Exists('@(ProductNative)')" Text="请先构建 FFF.Native 的 x64 $(Configuration) 配置。" />
     <Error Condition="'@(LibassMainRuntime)' == ''" Text="缺少 libass 运行库；请先运行 tools\准备Libass.ps1。" />
     <Error Condition="'@(LibRawRuntime)' == ''" Text="缺少 LibRaw 运行库；请先运行 tools\准备LibRaw.ps1。" />
-    <ItemGroup>
-      <_MissingLibjxlRuntime Include="@(LibjxlRuntime)" Condition="!Exists('%(Identity)')" />
-    </ItemGroup>
-    <Error Condition="'@(_MissingLibjxlRuntime)' != ''" Text="缺少 JPEG XL 运行时闭包：@(_MissingLibjxlRuntime)。请运行 tools\准备Libass.ps1 同步 vcpkg manifest 依赖。" />
   </Target>
 
   <Target Name="CopyNativeRuntime" AfterTargets="Build" Condition="'$(SkipNativeRuntime)' != 'true'">

@@ -450,7 +450,7 @@ public:
     FFFScreenshotToneMap::DownMapParams ScreenshotDownMapParams() const noexcept;
     /// JPEG XL 10-bit HDR screenshot product (Rec.2100 PQ, BT.2020, 4:4:4).
     /// Requires an HDR-capable output chain (scRGB / HDR10); NotSupported
-    /// otherwise or when the runtime jxl.dll is absent.
+    /// otherwise or when the build lacks the libjxl encoder.
     FFFResult SaveScreenshotJxl(const char* pathUtf8) noexcept;
     /// Save JXL and produce the paired SDR PNG from the same locked cached
     /// video frame. JXL captures FP16; PNG uses the established CopyFrame SDR

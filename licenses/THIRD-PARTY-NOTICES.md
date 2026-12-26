@@ -51,18 +51,19 @@
 
 LGPL 组件如随完整包分发，应保留许可文本，并提供对应源码/可重新链接的获取方式。**已补齐**：`licenses/LGPL-2.1-only.txt`、`licenses/LGPL-CREDITS.md` 与 `licenses/LIBASS-SOURCE-OFFER.md`；后者列明上游源码、动态 DLL 替换方式和三年书面提供承诺，前者保留 libbluray/libudfread/libiconv/fribidi 的版权归属。vcpkg 的 `libbluray`、`libudfread`、`libiconv`、`libxml2` 共享目录 `copyright` 在本机为 0 字节，本仓已用上游 `COPYING` / `Copyright` 回退文本补齐到 `licenses/vcpkg-*.txt`，发布脚本按回退件收集，避免 0 字节缺件。
 
-## 2.2 JPEG XL 截图运行时（vcpkg，随本体包）
+## 2.2 JPEG XL 截图编码器（静态链入 FFF.Native.dll）
 
-`FFF.Native.dll` 对 `jxl.dll` 使用 delay-load；发布时除主 DLL 外还必须带齐其 PE 依赖闭包及其许可证。Debug/Release 分别取 vcpkg 对应的 `debug/bin` 与 `bin`：
+`FFF.Native.dll` 静态链接 `third_party\libjxl` 中只含编码路径的静态库（由 `tools\准备Libjxl.ps1` 从 libjxl v0.11.2 构建：`BUILD_SHARED_LIBS=OFF`、`JPEGXL_ENABLE_SKCMS=ON`、内置 highway、剔除 brotli 盒压缩路径，关闭 decoder boxes/transcode_jpeg/tools 等）。发布包不再包含 `jxl.dll`、`jxl_cms.dll`、`jxl_threads.dll`、`hwy.dll`、`brotlienc.dll`、`lcms2-2.dll`：
 
-| port | 许可 | 随包件 |
+| 组件 | 许可 | 链接方式 |
 |---|---|---|
-| libjxl | BSD-3-Clause | `jxl.dll`、`jxl_cms.dll`、`jxl_threads.dll` |
-| highway | Apache-2.0 OR BSD-3-Clause（上游随包版权文本含两份许可） | `hwy.dll` |
-| brotli | MIT | `brotlidec.dll`、`brotlienc.dll`、`brotlicommon.dll`（与 libass 运行时共享） |
-| lcms | MIT | `lcms2-2.dll` |
+| libjxl 0.11.2 | BSD-3-Clause | 静态（`jxl.lib`、`jxl_cms.lib`） |
+| skcms | BSD-3-Clause | 静态编入 `jxl_cms.lib`（替代 lcms2） |
+| highway | Apache-2.0 OR BSD-3-Clause（上游随包版权文本含两份许可） | 静态（`hwy.lib`） |
 
-对应原文随包保存在 `licenses/vcpkg-libjxl.txt`、`vcpkg-highway.txt`、`vcpkg-brotli.txt`、`vcpkg-lcms.txt`；`tools/发布3FP.ps1` 也会从当前 vcpkg manifest 安装重新校验并收集这些文本。准备脚本同时校验 `vcpkg.json` 声明和已安装包状态，旧安装缺 libjxl 时会走 vcpkg manifest 准备步骤。
+libjxl 的 brotli 盒压缩路径不启用，`FFF.Native.dll` 不再静态链接 brotli 编码器（`brotlienc.lib`/`brotlicommon.lib`）；libass 仍需动态 `brotlidec.dll`/`brotlicommon.dll`（见 2.1 前表），其许可原文仍在包内。
+
+对应原文保存在 `licenses/vcpkg-libjxl.txt`、`licenses/vcpkg-highway.txt`、`licenses/vcpkg-brotli.txt`、`licenses/skcms-LICENSE.txt`；许可原文随包分发。`tools\Resolve-NativeDependencies.ps1` 在缺少 `third_party\libjxl` 时调用 `tools\准备Libjxl.ps1` 重新构建。
 
 ## 2.1 LibRaw（libraw.dll，动态链接）
 
@@ -142,7 +143,7 @@ AI 字幕的宿主侧集成代码（控制器、菜单、设置页、worker 启�
 
 ## 7. 许可文本目录与发布门禁
 
-- `licenses/`：本仓第一方收集的第三方许可原文（abseil、libiamf、OAR/OBR、pffft、FLAC、opus、LibRaw 双许可、GPLv2/GPLv3、LGPL-2.1、LGPL 版权归属、LakeUI GPL-3.0、vcpkg 回退文本（含 JPEG XL 运行时闭包）、NuGet 汇总等）。
+- `licenses/`：本仓第一方收集的第三方许可原文（abseil、libiamf、OAR/OBR、pffft、FLAC、opus、LibRaw 双许可、GPLv2/GPLv3、LGPL-2.1、LGPL 版权归属、LakeUI GPL-3.0、vcpkg 回退文本（含 JPEG XL 静态库组件许可）、NuGet 汇总等）。
 - `licenses/ai/`：AI 扩展包用的 Apache-2.0、MIT、BSD-3-Clause、PSF-2.0 与 AI NOTICE。
 - `tools/发布3FP.ps1` **已实现**在打包时收集 `ASSETS.md`、`NOTICE`、本文件、`LICENSING.md`、`licenses/`（含 `LIBASS-SOURCE-OFFER.md`、`NUGET-NOTICES.md`、`LakeUI-COMMERCIAL-AUTHORIZATION-NOTICE.md`、`libraw-*`）与 vcpkg/LakeUI 文本；缺件默认中止，`FFF_ALLOW_MISSING_LICENSES=1` 只能显式放行。
 - 默认 `发布3FP.ps1` 生成本体包。`-IncludeExternalRuntime` 检查并复制 FFmpeg 运行库，生成完整运行时包。

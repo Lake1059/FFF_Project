@@ -1,0 +1,57 @@
+diff --git a/lib/jxl/encode.cc b/lib/jxl/encode.cc
+index 12e6f2b..3d46cb9 100644
+--- a/lib/jxl/encode.cc
++++ b/lib/jxl/encode.cc
+@@ -474,6 +474,7 @@ void QueueBox(JxlEncoder* enc,
+ }
+ 
+ // TODO(lode): share this code and the Brotli compression code in enc_jpeg_data
++#if JPEGXL_ENABLE_BOXES
+ JxlEncoderStatus BrotliCompress(int quality, const uint8_t* in, size_t in_size,
+                                 jxl::PaddedBytes* out) {
+   JxlMemoryManager* memory_manager = out->memory_manager();
+@@ -519,6 +520,15 @@ JxlEncoderStatus BrotliCompress(int quality, const uint8_t* in, size_t in_size,
+ 
+   return JxlErrorOrStatus::Success();
+ }
++#else
++// Player builds encode screenshots only (no compressed boxes); the box
++// compression path is compiled out so the Brotli encoder is not linked.
++JxlEncoderStatus BrotliCompress(int /*quality*/, const uint8_t* /*in*/,
++                                size_t /*in_size*/,
++                                jxl::PaddedBytes* /*out*/) {
++  return JXL_API_ERROR_NOSET("Compressed boxes are disabled in this build");
++}
++#endif
+ 
+ // The JXL codestream can have level 5 or level 10. Levels have certain
+ // restrictions such as max allowed image dimensions. This function checks the
+diff --git a/lib/jxl/jpeg/enc_jpeg_data.cc b/lib/jxl/jpeg/enc_jpeg_data.cc
+index 3aeeb68..dfde4be 100644
+--- a/lib/jxl/jpeg/enc_jpeg_data.cc
++++ b/lib/jxl/jpeg/enc_jpeg_data.cc
+@@ -314,6 +314,16 @@ Status SetColorTransformFromJpegData(const JPEGData& jpg,
+ Status EncodeJPEGData(JxlMemoryManager* memory_manager, JPEGData& jpeg_data,
+                       std::vector<uint8_t>* bytes,
+                       const CompressParams& cparams) {
++#if !JPEGXL_ENABLE_TRANSCODE_JPEG
++  // Player builds never transcode JPEG (JPEGXL_ENABLE_TRANSCODE_JPEG=0);
++  // keep this path free of Brotli references so the encoder library drops
++  // Brotli entirely.
++  (void)memory_manager;
++  (void)jpeg_data;
++  (void)bytes;
++  (void)cparams;
++  return JXL_FAILURE("JPEG transcoding is disabled in this build");
++#else
+   bytes->clear();
+   jpeg_data.app_marker_type.resize(jpeg_data.app_data.size(),
+                                    AppMarkerType::kUnknown);
+@@ -387,6 +397,7 @@ Status EncodeJPEGData(JxlMemoryManager* memory_manager, JPEGData& jpeg_data,
+   BrotliEncoderDestroyInstance(brotli_enc);
+   bytes->resize(initial_size + enc_size);
+   return true;
++#endif
+ }
+ 
+ Status DecodeImageJPG(const Span<const uint8_t> bytes, CodecInOut* io) {

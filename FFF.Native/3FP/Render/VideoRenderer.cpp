@@ -5665,7 +5665,7 @@ FFFResult PlayerVideoRenderer::SaveScreenshotJxlCore(const char* pathUtf8,
         else
             FFFScreenshotToneMap::ScRgbHalfToJxlPq10(capture.data(), pq10.data(), pixels);
 
-        result = FFFScreenshotJxl::EncodePq10(pq10.data(), width, height, pathUtf8, 1.0f);
+        result = FFFScreenshotJxl::EncodePq10(pq10.data(), width, height, pathUtf8);
         if (result != FFFResult::Success) return result;
         return FFFResult::Success;
     } catch (...) {

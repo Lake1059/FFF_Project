@@ -123,7 +123,7 @@ function Initialize-NativeDependencies {
     }
     if ($missing.Count) { throw "Incomplete LibRaw dependencies. Run tools/准备LibRaw.ps1. Missing: $($missing -join ', ')" }
 
-    $requiredManifestPackages = @('libass', 'libbluray', 'libjxl')
+    $requiredManifestPackages = @('libass', 'libbluray')
     $manifestPackages = @(Get-VcpkgManifestDependencyNames -ProjectRoot $ProjectRoot)
     $missingManifestPackages = @($requiredManifestPackages | Where-Object {
         $_ -notin $manifestPackages
@@ -141,9 +141,6 @@ function Initialize-NativeDependencies {
         'brotlicommon.dll', 'brotlidec.dll', 'fribidi-0.dll', 'harfbuzz.dll')
     $runtimeNames += if ($Configuration -eq 'Debug') { @('bz2d.dll', 'freetyped.dll', 'libpng16d.dll', 'zd.dll') } `
         else { @('bz2.dll', 'freetype.dll', 'libpng16.dll', 'z.dll') }
-    $vcpkgFiles += @('include\jxl\encode.h', "$libDirectory\jxl.lib")
-    $runtimeNames += @('jxl.dll', 'jxl_cms.dll', 'jxl_threads.dll', 'hwy.dll',
-        'brotlidec.dll', 'brotlienc.dll', 'brotlicommon.dll', 'lcms2-2.dll')
     $vcpkgFiles += @($runtimeNames | ForEach-Object { "$binDirectory\$_" })
     $missing = @(Get-MissingDependencyFiles -Root $vcpkgRoot -RelativePaths $vcpkgFiles)
     $missing += @(Get-MissingVcpkgPackages -ProjectRoot $ProjectRoot -PackageNames $requiredManifestPackages)
@@ -152,7 +149,20 @@ function Initialize-NativeDependencies {
         $missing = @(Get-MissingDependencyFiles -Root $vcpkgRoot -RelativePaths $vcpkgFiles)
         $missing += @(Get-MissingVcpkgPackages -ProjectRoot $ProjectRoot -PackageNames $requiredManifestPackages)
     }
-    if ($missing.Count) { throw "Incomplete libass/disc/libjxl vcpkg dependencies for $Configuration. Run tools/准备Libass.ps1. Missing: $($missing -join ', ')" }
+    if ($missing.Count) { throw "Incomplete libass/disc vcpkg dependencies for $Configuration. Run tools/准备Libass.ps1. Missing: $($missing -join ', ')" }
+
+    $libjxlRoot = Join-Path $ProjectRoot 'third_party\libjxl'
+    $libjxlLibDirectory = if ($Configuration -eq 'Debug') { 'lib\x64\debug' } else { 'lib\x64' }
+    $libjxlFiles = @('include\jxl\encode.h', 'include\jxl\color_encoding.h',
+        'include\jxl\codestream_header.h',
+        "$libjxlLibDirectory\jxl.lib", "$libjxlLibDirectory\jxl_cms.lib",
+        "$libjxlLibDirectory\hwy.lib")
+    $missing = @(Get-MissingDependencyFiles -Root $libjxlRoot -RelativePaths $libjxlFiles)
+    if ($missing.Count -and -not $SkipPreparation) {
+        & (Join-Path $toolsDirectory '准备Libjxl.ps1')
+        $missing = @(Get-MissingDependencyFiles -Root $libjxlRoot -RelativePaths $libjxlFiles)
+    }
+    if ($missing.Count) { throw "Incomplete JPEG XL dependencies for $Configuration. Run tools\准备Libjxl.ps1. Missing: $($missing -join ', ')" }
 
     if (-not $SkipIamf) {
         $missing = @(Get-MissingDependencyFiles -Root (Join-Path $ProjectRoot 'third_party\libiamf') `

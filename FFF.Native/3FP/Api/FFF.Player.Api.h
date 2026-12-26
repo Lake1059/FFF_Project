@@ -2040,10 +2040,10 @@ FFF3FP_API FFFResult FFF3FP_CopyFrame(FFF3FPHandle player, void* pixels,
 FFF3FP_API FFFResult FFF3FP_GetLastCopyFrameBitDepth(FFF3FPHandle player,
     std::uint32_t* bitDepth) noexcept;
 
-// JPEG XL 10-bit HDR screenshot (Rec.2100 PQ over BT.2020, 4:4:4, absolute PQ
-// codes -- real HDR, no tone mapping). Appended after the readback exports, so
-// PlayerApiVersion is unchanged and hosts resolve this dynamically. Requires
-// an HDR-capable output chain (scRGB / HDR10) and the runtime jxl.dll;
+// JPEG XL 10-bit HDR screenshot (Rec.2100 PQ over BT.2020, 4:4:4, lossless,
+// absolute PQ codes -- real HDR, no tone mapping). Appended after the readback
+// exports, so PlayerApiVersion is unchanged and hosts resolve this dynamically. Requires
+// an HDR-capable output chain (scRGB / HDR10) and a build with the static libjxl encoder;
 // returns NotSupported when either is absent. An SDR display of the same
 // content keeps using FFF3FP_CopyFrame(Bgra8).
 FFF3FP_API FFFResult FFF3FP_SaveScreenshotJxl(FFF3FPHandle player,

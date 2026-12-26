@@ -2,9 +2,10 @@
 
 // JPEG XL 10-bit HDR screenshot encoder over the libjxl C API. In-process on
 // purpose: a screenshot save must not outlive the session's lifetime tracking
-// the way a helper process would. jxl.dll is delay-loaded and probed at call
-// time so a deployment without it degrades to FFFResult::NotSupported instead
-// of failing to load the whole player.
+// the way a helper process would. The encoder is linked statically from
+// third_party/libjxl (encoder-only build: skcms CMS, bundled highway/brotli,
+// no decoder/tools), so the export is simply absent when FFF_WITH_LIBJXL is
+// not defined and no runtime DLL probe is needed.
 
 #include "3FP/Render/ScreenshotJxlEncoder.h"
 
@@ -40,27 +41,7 @@ struct EncoderHandle {
 
 bool RuntimeAvailable() noexcept {
 #if FFF_WITH_LIBJXL
-    // The import library is delay-loaded: resolve jxl.dll explicitly so the
-    // answer is a return code instead of a loader hard-fail. In a single-file
-    // publish the .NET host extracts native payloads to a private directory;
-    // resolve the sibling of this already-loaded module first instead of
-    // assuming the process executable directory is the extraction directory.
-    if (GetModuleHandleW(L"jxl.dll") != nullptr) return true;
-    if (const auto native = GetModuleHandleW(L"FFF.Native.dll"); native != nullptr) {
-        std::wstring modulePath(32768, L'\0');
-        const auto length = GetModuleFileNameW(native, modulePath.data(),
-            static_cast<DWORD>(modulePath.size()));
-        if (length > 0 && length < modulePath.size()) {
-            modulePath.resize(length);
-            const auto separator = modulePath.find_last_of(L"\\/");
-            if (separator != std::wstring::npos) {
-                modulePath.resize(separator + 1);
-                modulePath += L"jxl.dll";
-                if (LoadLibraryW(modulePath.c_str()) != nullptr) return true;
-            }
-        }
-    }
-    return LoadLibraryW(L"jxl.dll") != nullptr;
+    return true;
 #else
     return false;
 #endif
@@ -68,10 +49,8 @@ bool RuntimeAvailable() noexcept {
 
 #if FFF_WITH_LIBJXL
 FFFResult EncodePq10(const std::uint16_t* const rgba10, const std::uint32_t width,
-    const std::uint32_t height, const char* const pathUtf8,
-    const float qualityDistance) noexcept {
-    if (rgba10 == nullptr || width == 0 || height == 0 || pathUtf8 == nullptr ||
-        !(qualityDistance >= 0.0f) || qualityDistance > 25.0f)
+    const std::uint32_t height, const char* const pathUtf8) noexcept {
+    if (rgba10 == nullptr || width == 0 || height == 0 || pathUtf8 == nullptr)
         return FFFResult::InvalidArgument;
     if (!RuntimeAvailable()) return FFFResult::NotSupported;
 
@@ -96,7 +75,9 @@ FFFResult EncodePq10(const std::uint16_t* const rgba10, const std::uint32_t widt
     basic.num_color_channels = 3;
     basic.num_extra_channels = 1;
     basic.alpha_bits = 10;
-    basic.uses_original_profile = qualityDistance <= 0.0f ? JXL_TRUE : JXL_FALSE;
+    // Lossless product only: the original profile is required for the modular
+    // lossless path (a perceptual XYB profile would make the encoder lossy).
+    basic.uses_original_profile = JXL_TRUE;
     if (JxlEncoderSetBasicInfo(guard.encoder, &basic) != JXL_ENC_SUCCESS)
         return FFFResult::NativeFailure;
 
@@ -116,8 +97,18 @@ FFFResult EncodePq10(const std::uint16_t* const rgba10, const std::uint32_t widt
     JxlEncoderFrameSettings* const settings =
         JxlEncoderFrameSettingsCreate(guard.encoder, nullptr);
     if (settings == nullptr) return FFFResult::NativeFailure;
-    JxlEncoderFrameSettingsSetOption(settings, JXL_ENC_FRAME_SETTING_EFFORT, 5);
-    JxlEncoderSetFrameDistance(settings, qualityDistance);
+    // Lossless parameters (2026-12-25 sweep, 1080p RGBA16 PQ):
+    //   EFFORT=7 is the knee (UI-like e6 202.6 KB -> e7 180.8 KB, e8 175.8,
+    //   e9 171.6; photo-like e6 2690 -> e7 2599, e8 2567, e9 2493 KB);
+    //   MODULAR_NB_PREV_CHANNELS=2 adds -1.7% (UI-like) / -11.3% (photo-like)
+    //   at effort 7. Predictor 15 and effort 8+ buy <1.5% more for multiples
+    //   of the encode time. Other modular options measured no gain or worse.
+    JxlEncoderFrameSettingsSetOption(settings, JXL_ENC_FRAME_SETTING_EFFORT, 7);
+    JxlEncoderFrameSettingsSetOption(settings, JXL_ENC_FRAME_SETTING_MODULAR, 1);
+    JxlEncoderFrameSettingsSetOption(settings,
+        JXL_ENC_FRAME_SETTING_MODULAR_NB_PREV_CHANNELS, 2);
+    if (JxlEncoderSetFrameLossless(settings, JXL_TRUE) != JXL_ENC_SUCCESS)
+        return FFFResult::NativeFailure;
 
     JxlPixelFormat pixelFormat{};
     pixelFormat.num_channels = 4;   // RGBA: the capture carries opaque alpha
@@ -162,7 +153,7 @@ FFFResult EncodePq10(const std::uint16_t* const rgba10, const std::uint32_t widt
 }
 #else
 FFFResult EncodePq10(const std::uint16_t*, const std::uint32_t width,
-    const std::uint32_t height, const char*, const float) noexcept {
+    const std::uint32_t height, const char*) noexcept {
     (void)width; (void)height;
     return FFFResult::NotSupported;
 }
