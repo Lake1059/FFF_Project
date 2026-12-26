@@ -191,10 +191,8 @@ bool BuildReferenceWhiteCurves(const float hBaseline,
             if (!std::isfinite(xs[c]) || !std::isfinite(ys[c]) || !std::isfinite(ms[c]))
                 return false;
         }
-        const auto last = kApp5CurveLutSize - 1;
         for (std::uint32_t i = 0; i < kApp5CurveLutSize; ++i) {
-            const float x = static_cast<float>(i) * (kApp5GainCurveMaxInput / static_cast<float>(last));
-            alt.gainCurve[i] = HdrApp5::EvaluateGainCurve(xs, ys, ms, 8, x);
+            alt.gainCurve[i] = HdrApp5::EvaluateGainCurve(xs, ys, ms, 8, HdrApp5::LutSampleX(i));
         }
     }
     return true;
@@ -271,9 +269,12 @@ void ComputePchipSlopes(const float* xs, const float* ys, const std::uint32_t nc
         } else if (i >= 1u && xs[i - 1] < xs[i]) {
             // Right endpoint.
             if (i >= 2u && xs[i - 2] < xs[i - 1]) {
+                // C.3.9 Formula (C.10): h_{i-1} is the interval adjacent to point i
+                // (h[i-1] = hp) and h_{i-2} the one before it (h[i-2] = hm):
+                // m = ((2*h_{i-1} + h_{i-2})*s_{i-1} - h_{i-1}*s_{i-2}) / (h_{i-1} + h_{i-2}).
                 const double hm = h[i - 2], hp = h[i - 1];
                 const double smm = s[i - 2], sm = s[i - 1];
-                m = ((2.0 * hm + hp) * sm - hm * smm) / (hm + hp);
+                m = ((2.0 * hp + hm) * sm - hp * smm) / (hp + hm);
                 if (std::signbit(m) != std::signbit(sm)) m = 0.0;
                 if (m != 0.0 && std::signbit(m) != std::signbit(smm) && std::abs(m) > 3.0 * std::abs(sm))
                     m = 3.0 * sm;
@@ -404,10 +405,8 @@ bool Build(const AVDynamicHDRSmpte2094App5& src, HdrApp5ToneMap& out) noexcept {
                     ms[c] = static_cast<float>(std::tan(static_cast<double>(theta - 18000) * kPi / 36000.0));
                 }
             }
-            const auto last = kApp5CurveLutSize - 1;
             for (std::uint32_t i = 0; i < kApp5CurveLutSize; ++i) {
-                const float x = static_cast<float>(i) * (kApp5GainCurveMaxInput / static_cast<float>(last));
-                alt.gainCurve[i] = EvaluateGainCurve(xs, ys, ms, ncp, x);
+                alt.gainCurve[i] = EvaluateGainCurve(xs, ys, ms, ncp, HdrApp5::LutSampleX(i));
             }
         }
     }

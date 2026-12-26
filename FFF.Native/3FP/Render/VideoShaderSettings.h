@@ -34,7 +34,7 @@ static_assert(sizeof(VideoShaderSettings) == 128);
 inline constexpr std::uint32_t kDynamicCurveLutWidth = kHdrToneCurveLutSize;
 // CurveLut layout: rows 0..2 hold F_N(s) for windows 0..2, rows 3..5 hold the
 // B.5 saturation gain f_SCSM(s) for windows 0..2. Rows 6..9 hold ST 2094-50
-// alternate gain curves (x in [0,64]) and row 10 holds the App5 parameter block
+// alternate gain curves on quadratic grid x = 64*u^2 (u in [0,1]) and row 10 holds the App5 parameter block
 // (read with CurveLut.Load so linear filtering never mixes parameters).
 // The HLSL divides row centres by the literal 12.0 and texel x by
 // (1023+0.5)/1024; pinned below.

@@ -37,7 +37,8 @@ struct HdrApp5Alternate {
     float headroom = 0.0f;                              ///< H_alt,a (stops)
     /// Component mixing coefficients normalised by k_sum: [kr, kg, kb, kmax, kmin, kcomponent].
     float k[6] = {};
-    /// GainCurve_a(x) in log2 stops, sampled uniformly at x = i/(N-1) * 64.
+    /// GainCurve_a(x) in log2 stops on the non-uniform quadratic grid x = 64*u^2,
+    /// u = i/(N-1) (dense in shadows where curvature is high; shader inverts via sqrt).
     float gainCurve[kApp5CurveLutSize] = {};
 };
 
@@ -66,6 +67,15 @@ struct HdrApp5ToneMap {
 };
 
 namespace HdrApp5 {
+
+/// Input luminance (relative to reference white) of LUT slot `index` on the
+/// quadratic grid x = kApp5GainCurveMaxInput * u^2, u = index/(N-1). HLSL inverts
+/// with u = sqrt(x / kApp5GainCurveMaxInput) before sampling with linear filter.
+inline float LutSampleX(const std::uint32_t index) noexcept {
+    const float u = static_cast<float>(index) /
+        static_cast<float>(kApp5CurveLutSize - 1u);
+    return kApp5GainCurveMaxInput * u * u;
+}
 
 /// Exact 6.5 Formula (11)/(12) gain curve evaluation. Exposed for unit tests.
 float EvaluateGainCurve(const float* xs, const float* ys, const float* ms,

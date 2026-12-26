@@ -977,7 +977,9 @@ float SampleCurveRow(float row,float value) {
 // L_white,target * M_gain,target * T (A.4).
 float App5Param(uint index) { return CurveLut.Load(int3(int(index),10,0)).r; }
 float App5GainCurve(uint a,float x) {
-    const float texel=(saturate(x/64.0)*1023.0+0.5)/1024.0;
+    // Non-uniform quadratic LUT grid x = 64*u^2 (dense in shadows where toe curvature is high).
+    const float u=sqrt(saturate(x/64.0));
+    const float texel=(u*1023.0+0.5)/1024.0;
     return CurveLut.SampleLevel(LinearSampler,float2(texel,(float(a)+6.0+0.5)/12.0),0).r;
 }
 float3 MapSmpte2094App5(float3 nits2020) {
