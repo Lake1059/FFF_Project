@@ -3,15 +3,12 @@ Imports System.Threading.Tasks
 
 Public Class Form播放列表
 
-    <Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function GetDpiForWindow(hwnd As IntPtr) As UInteger
-    End Function
-
     Private 列表数据 As 播放列表
     Private 播放请求 As Action(Of Integer)
     Private 当前媒体路径提供器 As Func(Of String)
     Private 显示项目 As New List(Of 播放列表项)()
     Private 正在刷新 As Boolean
+    Private 列宽校准已排队 As Boolean
 
     Friend Sub 连接(数据 As 播放列表, 请求播放 As Action(Of Integer), 当前媒体路径 As Func(Of String))
         ArgumentNullException.ThrowIfNull(数据)
@@ -51,6 +48,7 @@ Public Class Form播放列表
         更新列表列宽()
         MCB_播放模式.SelectedIndex = 播放模式到选项(If(列表数据?.播放模式, 列表播放模式.顺序播放))
         应用字体(设置.实例对象.字体)
+        AddHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
     End Sub
 
     Private Sub UltraDetailListView1_SizeChanged(sender As Object, e As EventArgs) Handles UltraDetailListView1.SizeChanged
@@ -58,27 +56,62 @@ Public Class Form播放列表
     End Sub
 
     Private Sub Form播放列表_DpiChanged(sender As Object, e As DpiChangedEventArgs) Handles Me.DpiChanged
-        If IsHandleCreated Then BeginInvoke(AddressOf 更新列表列宽)
+        请求列宽校准()
+    End Sub
+
+    Private Sub UI倍率变化(sender As Object, e As EventArgs)
+        请求列宽校准()
+    End Sub
+
+    Private Sub 请求列宽校准()
+        If IsDisposed OrElse Not IsHandleCreated OrElse 列宽校准已排队 Then Return
+        列宽校准已排队 = True
+        Try
+            BeginInvoke(Sub()
+                            列宽校准已排队 = False
+                            If IsDisposed Then Return
+                            更新列表列宽()
+                        End Sub)
+        Catch ex As InvalidOperationException
+            列宽校准已排队 = False
+        End Try
     End Sub
 
     Private Sub 更新列表列宽()
-        If UltraDetailListView1.Columns.Count = 0 OrElse UltraDetailListView1.ClientSize.Width <= 0 Then Return
-        Dim DPI = Math.Max(1, UltraDetailListView1.DeviceDpi)
-        If UltraDetailListView1.IsHandleCreated Then
-            Dim 窗口DPI = CInt(GetDpiForWindow(UltraDetailListView1.Handle))
-            If 窗口DPI > 0 Then DPI = 窗口DPI
-        End If
+        If UltraDetailListView1.Columns.Count = 0 OrElse UltraDetailListView1.DeviceLayout.Width <= 0 Then Return
+        Dim dpi = Math.Max(1, LakeUI.D3D_D2DInterop.GetCurrentDpi(UltraDetailListView1))
+        Dim scale = CSng(dpi) / 96.0F * LakeUI.GlobalOptions.UIScale
         UltraDetailListView1.Columns(0).Width = 计算列表列宽(
-            UltraDetailListView1.ClientSize.Width, UltraDetailListView1.Padding.Horizontal,
-            UltraDetailListView1.BorderSize, UltraDetailListView1.BorderRadius, DPI)
+            UltraDetailListView1.DeviceLayout.Width, UltraDetailListView1.DeviceLayout.Padding.Horizontal,
+            UltraDetailListView1.BorderSize, UltraDetailListView1.BorderRadius,
+            UltraDetailListView1.ScrollBarWidth, scale)
     End Sub
 
+    ''' <summary>
+    ''' 按 LakeUI UltraDetailListView 的设备像素口径计算唯一列表列的宽度：
+    ''' 从内容区（客户区宽度 - 两侧 Dpi(边框宽度) - 水平内边距）中扣除竖向滚动条占位
+    ''' （滚动条宽度 + max(边框内缩, Dpi(圆角半径)\2) + TrackRect 命中边距 - 边框内缩），
+    ''' 使选中/悬停高亮恰好铺满滚动条左侧的可视区域且不触发横向滚动条。
+    ''' </summary>
     Friend Shared Function 计算列表列宽(客户区宽度 As Integer, 水平内边距 As Integer,
-                                  边框宽度 As Integer, 圆角半径 As Integer, DPI As Integer) As Integer
-        If DPI <= 0 Then Throw New ArgumentOutOfRangeException(NameOf(DPI))
-        Dim DPI比例 = CSng(DPI) / 96.0F
-        Dim 边界内缩 = CInt(Math.Max(边框宽度 * DPI比例, 圆角半径 * DPI比例 / 2.0F))
-        Return Math.Max(1, 客户区宽度 - 水平内边距 - 边界内缩 * 2)
+                                  边框宽度 As Integer, 圆角半径 As Integer,
+                                  滚动条宽度 As Integer, 有效缩放比例 As Single) As Integer
+        If Not Single.IsFinite(有效缩放比例) OrElse 有效缩放比例 <= 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(有效缩放比例))
+        End If
+        If 客户区宽度 < 0 OrElse 水平内边距 < 0 OrElse 边框宽度 < 0 OrElse
+           圆角半径 < 0 OrElse 滚动条宽度 < 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(客户区宽度), "布局尺寸不能为负数。")
+        End If
+        Dim 边框内缩 = CInt(边框宽度 * 有效缩放比例)
+        Dim 内容宽度 = 客户区宽度 - 边框内缩 * 2 - 水平内边距
+        Dim 滚动条像素宽度 = CInt(滚动条宽度 * 有效缩放比例)
+        Dim 滚动条内缩 = Math.Max(边框内缩, CInt(圆角半径 * 有效缩放比例) \ 2)
+        ' D3D_ScrollBarRenderer.ComputeLayout 把 VisualLeft 放在 containerW - 滚动条宽度 - 滚动条内缩 - Margin，
+        ' UltraDetailListView.获取垂直滚动条占位宽度 = DeviceLayout.Width - 边框内缩 - VisualLeft。
+        Dim 滚动条占位 = If(滚动条像素宽度 > 0,
+                           滚动条像素宽度 + 滚动条内缩 + LakeUI.D3D_ScrollBarRenderer.Margin - 边框内缩, 0)
+        Return Math.Max(1, 内容宽度 - 滚动条占位)
     End Function
 
     Private Sub 列表数据_列表变化(sender As Object, e As EventArgs)
@@ -341,6 +374,7 @@ Public Class Form播放列表
     End Sub
 
     Private Sub Form播放列表_FormClosed(sender As Object, e As FormClosedEventArgs) Handles Me.FormClosed
+        RemoveHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
         If 列表数据 IsNot Nothing Then RemoveHandler 列表数据.列表变化, AddressOf 列表数据_列表变化
     End Sub
 End Class

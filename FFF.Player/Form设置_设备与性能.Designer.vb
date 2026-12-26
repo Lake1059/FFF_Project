@@ -348,7 +348,7 @@ Partial Class Form设置_设备与性能
         ' 
         ' ETB_蓝牙额外延迟补偿
         ' 
-        ETB_蓝牙额外延迟补偿.BackColor = Color.Transparent
+        ETB_蓝牙额外延迟补偿.BackColor = Color.FromArgb(0, 0, 0, 0)
         ETB_蓝牙额外延迟补偿.Dock = DockStyle.Fill
         ETB_蓝牙额外延迟补偿.LabelColor = Color.FromArgb(CByte(120), CByte(255), CByte(255), CByte(255))
         ETB_蓝牙额外延迟补偿.LabelLineColor = Color.FromArgb(CByte(120), CByte(255), CByte(255), CByte(255))
