@@ -210,7 +210,7 @@ Partial Class Form设置_视频超分辨率
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_视频超分辨率"
-        Text = "Form设置_视频超分辨率"
+        Text = "视频超分辨率"
         MCM_VSR调整.IconSize = 0
         MCM_VSR调整.MenuFont = New Font("Microsoft YaHei UI", 10F)
         MCM_VSR读数.IconSize = 0

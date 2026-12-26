@@ -544,7 +544,7 @@ Partial Class Form设置_个性化
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_个性化"
-        Text = "Form设置_个性化"
+        Text = "个性化"
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         Panel1.ResumeLayout(False)

@@ -389,13 +389,13 @@ Partial Class Form设置_AI字幕
         MCB_推理线程.Items.Add("8（全大核）")
         MCB_推理线程.Items.Add("12（全大核）")
         ToolTipEntry1.ItemText = "自动（最多 6）"
-        ToolTipEntry1.ToolTipText = "worker 取 min(6, 核数) —— 混合架构上的最优解"
+        ToolTipEntry1.ToolTipText = "最多使用 6 个线程；在大小核混合的处理器上通常更稳妥"
         ToolTipEntry2.ItemText = "4"
         ToolTipEntry2.ToolTipText = "4 线程：把核留给播放与系统"
         ToolTipEntry3.ItemText = "6"
         ToolTipEntry3.ToolTipText = "6 线程：默认上限"
         ToolTipEntry4.ItemText = "8（全大核）"
-        ToolTipEntry4.ToolTipText = "8 线程：P+E 混合架构上通常更慢；全大核机器可以试"
+        ToolTipEntry4.ToolTipText = "8 线程：大小核混合的处理器上可能更慢；全大核机器可以试"
         ToolTipEntry5.ItemText = "12（全大核）"
         ToolTipEntry5.ToolTipText = "12 线程：只有全大核且核数足够时才可能有用"
         MCB_推理线程.ItemToolTips.AddRange(New LakeUI.ModernComboBox.ToolTipEntry() {ToolTipEntry1, ToolTipEntry2, ToolTipEntry3, ToolTipEntry4, ToolTipEntry5})
@@ -441,15 +441,15 @@ Partial Class Form设置_AI字幕
         MCB_节奏预置.Items.Add("低延迟 2.0×")
         MCB_节奏预置.Items.Add("自定义")
         ToolTipEntry6.ItemText = "跟随包清单"
-        ToolTipEntry6.ToolTipText = "用清单里的 window / step，不覆盖"
-        ToolTipEntry7.ItemText = "不重叠 1.0×"
-        ToolTipEntry7.ToolTipText = "窗 6s · 步长 6s：窗口等于步长，每段音频只算一次 —— CPU 上唯一追得上实时的组合"
+        ToolTipEntry6.ToolTipText = "使用模型包清单中的窗口和步长设置"
+        ToolTipEntry7.ItemText = "省资源"
+        ToolTipEntry7.ToolTipText = "窗口 8 秒、步长 6 秒：相邻窗口重叠 2 秒，计算量约为 1.33 倍；相较更高倍率预置更省资源"
         ToolTipEntry8.ItemText = "均衡 1.5×"
-        ToolTipEntry8.ToolTipText = "窗 6s · 步长 4s：每 4 秒要处理 6 秒音频（1.5 倍），rtf 需 ≤ 0.67"
+        ToolTipEntry8.ToolTipText = "窗口 6 秒、步长 4 秒：每 4 秒处理 6 秒音频（约 1.5 倍）；实时系数（处理耗时÷音频时长）需不高于 0.67"
         ToolTipEntry9.ItemText = "长句 1.6×"
-        ToolTipEntry9.ToolTipText = "窗 8s · 步长 5s：窗更大、上下文更完整，倍率 1.6"
+        ToolTipEntry9.ToolTipText = "窗口 8 秒、步长 5 秒：窗口更大、上下文更完整；计算量约为 1.6 倍"
         ToolTipEntry10.ItemText = "低延迟 2.0×"
-        ToolTipEntry10.ToolTipText = "窗 4s · 步长 2s：出字最快，算力翻倍（2.0×），建议配显卡"
+        ToolTipEntry10.ToolTipText = "窗口 4 秒、步长 2 秒：出字更快，计算量约为 2 倍；建议配合显卡"
         ToolTipEntry11.ItemText = "自定义"
         ToolTipEntry11.ToolTipText = "当前值与任何预置都对不上（手填的）"
         MCB_节奏预置.ItemToolTips.AddRange(New LakeUI.ModernComboBox.ToolTipEntry() {ToolTipEntry6, ToolTipEntry7, ToolTipEntry8, ToolTipEntry9, ToolTipEntry10, ToolTipEntry11})
@@ -479,7 +479,7 @@ Partial Class Form设置_AI字幕
         HCL_使用说明.Padding = New Padding(0, 0, 0, 10)
         HCL_使用说明.Size = New Size(589, 27)
         HCL_使用说明.TabIndex = 7
-        HCL_使用说明.Text = "播放时从字幕来源菜单选择 AI 实时字幕。语言筛选需要推理后端提供识别语言。"
+        HCL_使用说明.Text = "播放时从字幕来源菜单选择 AI 实时字幕。窗口是每次送入识别的音频时长，步长是相邻识别窗口的间隔；步长小于窗口时会重复分析重叠部分。实时系数为处理耗时除以音频时长，低于 1 才有机会跟上实时播放。语言筛选需要推理后端提供识别语言。"
         ' 
         ' MP_语言
         ' 
@@ -869,7 +869,7 @@ Partial Class Form设置_AI字幕
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_AI字幕"
-        Text = "Form设置_AI字幕"
+        Text = "AI 字幕"
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         MP_高级时间.ResumeLayout(False)

@@ -1,4 +1,4 @@
-﻿<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
+<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
 Partial Class Form设置_HDR
     Inherits System.Windows.Forms.Form
 
@@ -223,7 +223,7 @@ Partial Class Form设置_HDR
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_HDR"
-        Text = "Form设置_HDR"
+        Text = "HDR"
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         Panel1.ResumeLayout(False)
