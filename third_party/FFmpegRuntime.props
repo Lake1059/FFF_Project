@@ -1,6 +1,7 @@
 <Project>
   <PropertyGroup>
-    <FFmpegRoot>$(MSBuildThisFileDirectory)ffmpeg</FFmpegRoot>
+    <NativeDependencyRoot Condition="'$(NativeDependencyRoot)'==''">$(MSBuildThisFileDirectory)..\.deps\native</NativeDependencyRoot>
+    <FFmpegRoot Condition="'$(FFmpegRoot)'==''">$(NativeDependencyRoot)\ffmpeg</FFmpegRoot>
     <FFmpegRuntimeDirectory>$(FFmpegRoot)\bin\x64</FFmpegRuntimeDirectory>
   </PropertyGroup>
   <ItemGroup>

@@ -2,12 +2,15 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 
 using namespace FFFPlayer::Io;
 
 int main() {
-    const std::string url = "http://127.0.0.1:18865/test.mp4";
+    const char* origin = std::getenv("FFF_TEST_BASE_URL");
+    const std::string baseUrl = origin && *origin ? origin : "http://127.0.0.1:18865";
+    const std::string url = baseUrl + "/test.mp4";
     IoOptions options;
     options.openDeadlineMs = 15000;
     options.readIdleTimeoutMs = 30000;
@@ -72,13 +75,13 @@ int main() {
         auto probeSource = HttpMediaSource::Create(url, probeOptions, probeResult, probeError);
         return probeResult;
     };
-    const auto auth = classify("http://127.0.0.1:18865/__auth/test.mp4", 5000);
+    const auto auth = classify(baseUrl + "/__auth/test.mp4", 5000);
     if (auth.status != Status::Fatal || auth.error != Error::AuthRequired) {
         std::fprintf(stderr, "auth classify status=%u error=%u\n",
             static_cast<unsigned>(auth.status), static_cast<unsigned>(auth.error));
         return 1;
     }
-    const auto limited = classify("http://127.0.0.1:18865/__rate429/test.mp4", 2000);
+    const auto limited = classify(baseUrl + "/__rate429/test.mp4", 2000);
     if (limited.status != Status::Retryable || limited.error != Error::Http429) {
         std::fprintf(stderr, "429 classify status=%u error=%u\n",
             static_cast<unsigned>(limited.status), static_cast<unsigned>(limited.error));

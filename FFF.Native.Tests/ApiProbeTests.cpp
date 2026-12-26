@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <windows.h>
 
@@ -106,6 +107,120 @@ int main() {
         const auto badRead = FFF3FP_GetDecodeAdapterInfo(player, &badVersion);
         std::printf("badVersionAdapter=%d\n", static_cast<int>(badRead));
         if (badRead != FFFResult::InvalidArgument) ++failures;
+        FFF3FPSpatialScene scene{};
+        const auto sceneRead = FFF3FP_GetSpatialScene(player, &scene);
+        std::printf("spatialScene=%d route=%u sources=%u\n", static_cast<int>(sceneRead),
+            static_cast<unsigned>(scene.route), scene.sourceCount);
+        if (sceneRead != FFFResult::Success || scene.size != sizeof(scene) ||
+            scene.version != FFF3FP_SPATIAL_API_VERSION || scene.sourceCount != 0)
+            ++failures;
+
+        // Kernel-native render tuning: defaults, clamping and rejection are all
+        // host-visible contract, independent of any media or audio endpoint.
+        FFF3FPSpatialRenderConfig render{};
+        render.size = sizeof(render);
+        const auto renderRead = FFF3FP_GetSpatialRenderConfig(player, &render);
+        std::printf("renderConfig=%d size=%u version=%u master=%.1f bass=%u xover=%.1f limiter=%u\n",
+            static_cast<int>(renderRead), render.size, render.version, render.masterGainDb,
+            render.bassManagement, render.bassCrossoverHz, render.limiter);
+        if (renderRead != FFFResult::Success ||
+            render.size != sizeof(render) ||
+            render.version != FFF3FP_SPATIAL_RENDER_API_VERSION ||
+            render.masterGainDb != 0.0f || render.bassManagement != 0u ||
+            render.bassCrossoverHz != 80.0f || render.limiter != 0u ||
+            render.limiterThresholdDb != -1.0f || render.limiterReleaseMs != 120.0f ||
+            render.hrtfHeadWidthScale != 1.0f || render.hrtfItdScale != 1.0f ||
+            render.bedPolicy != 0u || render.hoaMaxOrder != 2u ||
+            render.objectWidthScale != 1.0f || render.objectDivergenceScale != 1.0f ||
+            render.monoMonitor != 0u)
+            ++failures;
+
+        FFF3FPSpatialRenderConfig badRenderVersion = render;
+        badRenderVersion.version = FFF3FP_SPATIAL_RENDER_API_VERSION + 1;
+        if (FFF3FP_SetSpatialRenderConfig(player, &badRenderVersion) != FFFResult::InvalidArgument)
+            ++failures;
+
+        FFF3FPSpatialRenderConfig nanConfig = render;
+        nanConfig.bassManagement = 1;
+        nanConfig.bassCrossoverHz = std::numeric_limits<float>::quiet_NaN();
+        if (FFF3FP_SetSpatialRenderConfig(player, &nanConfig) != FFFResult::InvalidArgument)
+            ++failures;
+
+        FFF3FPSpatialRenderConfig tuned = render;
+        tuned.bassManagement = 1;
+        tuned.bassCrossoverHz = 120.0f;
+        tuned.bassGainDb = 3.0f;
+        tuned.limiter = 1;
+        tuned.limiterThresholdDb = -3.0f;
+        tuned.limiterReleaseMs = 200.0f;
+        tuned.hrtfHeadWidthScale = 1.25f;
+        tuned.hrtfCrossfeed = 0.2f;
+        tuned.masterGainDb = 999.0f;   // clamped to +24
+        tuned.bedPolicy = 2;           // downmix
+        tuned.hoaMaxOrder = 9;         // clamped to 2
+        tuned.objectWidthScale = 3.0f; // clamped to 2
+        tuned.objectDivergenceScale = 1.5f;
+        tuned.monoMonitor = 1;
+        const auto renderWrite = FFF3FP_SetSpatialRenderConfig(player, &tuned);
+        FFF3FPSpatialRenderConfig echo{};
+        echo.size = sizeof(echo);
+        const auto echoRead = FFF3FP_GetSpatialRenderConfig(player, &echo);
+        std::printf("renderWrite=%d echo=%d master=%.1f bass=%u xover=%.1f limiter=%u release=%.0f\n",
+            static_cast<int>(renderWrite), static_cast<int>(echoRead), echo.masterGainDb,
+            echo.bassManagement, echo.bassCrossoverHz, echo.limiter, echo.limiterReleaseMs);
+        if (renderWrite != FFFResult::Success || echoRead != FFFResult::Success ||
+            echo.masterGainDb != 24.0f || echo.bassManagement != 1u ||
+            echo.bassCrossoverHz != 120.0f || echo.bassGainDb != 3.0f ||
+            echo.limiter != 1u || echo.limiterThresholdDb != -3.0f ||
+            echo.limiterReleaseMs != 200.0f || echo.hrtfHeadWidthScale != 1.25f ||
+            echo.hrtfCrossfeed != 0.2f || echo.bedPolicy != 2u ||
+            echo.hoaMaxOrder != 2u || echo.objectWidthScale != 2.0f ||
+            echo.objectDivergenceScale != 1.5f || echo.monoMonitor != 1u)
+            ++failures;
+
+        FFF3FPSpatialRenderCapabilities capabilities{};
+        capabilities.size = sizeof(capabilities);
+        const auto capabilityRead = FFF3FP_GetSpatialRenderCapabilities(player, &capabilities);
+        std::printf("renderCaps=%d bass=%u limiter=%u hrtf=%u headphone=%u\n",
+            static_cast<int>(capabilityRead), capabilities.bassManagement,
+            capabilities.limiter, capabilities.hrtf, capabilities.headphone);
+        if (capabilityRead != FFFResult::Success ||
+            capabilities.size != sizeof(capabilities) ||
+            capabilities.version != FFF3FP_SPATIAL_RENDER_API_VERSION ||
+            capabilities.bassManagement != 0u || capabilities.limiter != 0u ||
+            capabilities.hrtf != 0u || capabilities.headphone != 0u ||
+            capabilities.hrtfPersonalization != 0u || capabilities.outputChannels != 0u ||
+            capabilities.renderChannels != 0u || capabilities.sampleRate != 0u ||
+            capabilities.headTracking != 0u || capabilities.roomCorrection != 0u ||
+            capabilities.loudness != 0u || capabilities.bedPolicy != 0u ||
+            capabilities.hoa != 0u || capabilities.objectWidth != 0u ||
+            capabilities.objectDivergence != 0u || capabilities.meter != 0u ||
+            capabilities.monoMonitor != 0u)
+            ++failures;
+
+        FFF3FPSpatialRenderMeter meter{};
+        meter.size = sizeof(meter);
+        const auto meterRead = FFF3FP_GetSpatialRenderMeter(player, &meter);
+        std::printf("renderMeter=%d size=%u channels=%u peak=%.3f clip=%u\n",
+            static_cast<int>(meterRead), meter.size, meter.channelCount,
+            meter.inputPeak, meter.clipCount);
+        if (meterRead != FFFResult::Success ||
+            meter.size != sizeof(meter) ||
+            meter.version != FFF3FP_SPATIAL_RENDER_API_VERSION ||
+            meter.channelCount != 0u || meter.inputPeak != 0.0f ||
+            meter.clipCount != 0u)
+            ++failures;
+        if (FFF3FP_ResetSpatialRenderMeter(player) != FFFResult::Success)
+            ++failures;
+        if (FFF3FP_GetSpatialRenderMeter(player, nullptr) != FFFResult::InvalidArgument)
+            ++failures;
+
+        if (FFF3FP_SetSpatialRenderConfig(player, nullptr) != FFFResult::InvalidArgument)
+            ++failures;
+        if (FFF3FP_GetSpatialRenderConfig(player, nullptr) != FFFResult::InvalidArgument)
+            ++failures;
+        if (FFF3FP_GetSpatialRenderCapabilities(player, nullptr) != FFFResult::InvalidArgument)
+            ++failures;
         FFF3FP_Close(player);
         FFF3FP_Destroy(player);
     }

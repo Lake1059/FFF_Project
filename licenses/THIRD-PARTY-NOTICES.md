@@ -2,7 +2,7 @@
 
 适用范围：`FFF.Player`（3FP）、`FFF.Native.dll`、随包运行库与 AI 字幕扩展包。
 本文件是**事实与分发边界清单**，不是法律意见；许可条款以各组件原文为准。
-最后核对：2026-12-09。
+最后核对：2026-12-17。
 
 文件位置：仓库内 `LICENSE.txt` 位于根目录，`NOTICE`、`LICENSING.md`、`THIRD-PARTY-NOTICES.md`、`ASSETS.md` 位于 `licenses/`。散装发布包会把后四者复制到包根，并保留 `licenses/` 子树；下文对这些文件的引用在仓库与发布包两种布局中均按同名文件解析。
 
@@ -25,19 +25,19 @@
 - **3FP 本体包**：`FFF.Player.exe`、`FFF.Native.dll`、`libraw.dll`、本仓第一方代码、libass 字幕栈与 .NET 运行依赖。**本体不内嵌、不随包 FFmpeg**；FFmpeg 是用户自备或另行分发的**外部/独立运行时**。
 - **完整运行时包（可选）**：仅在显式使用 `发布3FP.ps1 -IncludeExternalRuntime` 时，才会检查并复制 `avcodec-*` / `avformat-*` / `avutil-*` / `avfilter-*` / `swresample-*` / `swscale-*` 六个 DLL；该模式是“外部运行时打包”，不是 3FP 本体的一部分。
 - 默认 `发布3FP.ps1` 生成本体包，并在暂存目录校验 FFmpeg 的 `av*.dll` 和 `sw*.dll`；不得把开发输出目录 `bin` 直接当发布包分发。
-- 单文件形态（`tools/发布3FP单文件.ps1`）按项目分发策略只产出 `FFF.Player.exe`。AI 字幕扩展包所需的许可文本随资源内嵌。程序“关于”页提供本仓主页链接（<https://github.com/Lake1059/FFF_Project>），许可入口以仓库主页与 `licenses/LICENSING.md` 为准。散装本体包仍按上一款保留上述文件。
-- 开发用 FFmpeg DLL 位于 `third_party/ffmpeg/bin/x64/`。完整运行时包以实际 DLL 的构建选项为准，发布脚本会检查 `--enable-nonfree`。`third_party/ffmpeg/` 有 `COPYING.LGPLv2.1`、`COPYING.LGPLv3`；GPLv2/GPLv3 原文已补到 `licenses/GPL-2.0-only.txt`、`licenses/GPL-3.0-only.txt`（完整运行时包适用）。
+- 单文件形态（`tools/发布3FP单文件.ps1`）按项目分发策略只产出 `FFF.Player.exe`。AI 字幕扩展包所需的许可文本随资源内嵌；本清单及 SOFA 静态依赖的完整许可原文内嵌为 `FFF.Player.Licenses/` 下的程序集资源。程序“关于”页提供本仓主页链接（<https://github.com/Lake1059/FFF_Project>），许可入口以仓库主页与 `licenses/LICENSING.md` 为准。散装本体包仍按上一款保留上述文件。
+- 开发用 FFmpeg DLL 位于 `.deps/native/ffmpeg/bin/x64/`。完整运行时包以实际 DLL 的构建选项为准，发布脚本会检查 `--enable-nonfree`。`.deps/native/ffmpeg/` 有 `COPYING.LGPLv2.1`、`COPYING.LGPLv3`；GPLv2/GPLv3 原文已补到 `licenses/GPL-2.0-only.txt`、`licenses/GPL-3.0-only.txt`（完整运行时包适用）。
 - 因此：**本体包不得出现 FFmpeg DLL**；若另行分发完整运行时包，必须补齐对应 GPL/LGPL 文本、源码获取方式，并按 `--enable-nonfree` 构建的实际条件处理。`FFF_ALLOW_NONFREE=1` 只能作为显式承担后果的放行，不是正常公开 Release 开关。
 - FFmpeg 许可说明：<https://ffmpeg.org/legal.html>。
 
-## 2. libass 字幕栈（vcpkg 传递依赖，随完整包 12 个 DLL）
+## 2. libass 字幕栈（vcpkg 传递依赖）
 
-证据源：`third_party/vcpkg_installed/x64-windows/share/<port>/vcpkg.spdx.json` 的 `licenseConcluded` 与 `copyright` 文件。
+证据源：`.deps/native/vcpkg_installed/x64-windows/share/<port>/vcpkg.spdx.json` 的 `licenseConcluded` 与 `copyright` 文件。
 
 | port | 许可 | 随包件 |
 |---|---|---|
 | libass | ISC | `ass-9.dll` |
-| libbluray | LGPL-2.1-or-later | `bluray-3.dll` |
+| libbluray | LGPL-2.1-or-later | `bluray-4.dll` |
 | libudfread | LGPL-2.1-or-later | `udfread-3.dll` |
 | libiconv | LGPL（其 `COPYING.LIB` 自述） | `iconv-2.dll`、`charset-1.dll` |
 | fribidi | LGPL-2.1-or-later | `fribidi-0.dll` |
@@ -46,7 +46,7 @@
 | brotli | MIT | `brotlicommon.dll`、`brotlidec.dll` |
 | bzip2 | bzip2-1.0.6 | `bz2.dll` |
 | libpng | libpng-2.0 | `libpng16.dll` |
-| zlib | Zlib | `z.dll` |
+| zlib | Zlib | `libz.dll`（Debug：`libzd.dll`） |
 | libxml2 | MIT | `libxml2.dll` |
 
 LGPL 组件如随完整包分发，应保留许可文本，并提供对应源码/可重新链接的获取方式。**已补齐**：`licenses/LGPL-2.1-only.txt`、`licenses/LGPL-CREDITS.md` 与 `licenses/LIBASS-SOURCE-OFFER.md`；后者列明上游源码、动态 DLL 替换方式和三年书面提供承诺，前者保留 libbluray/libudfread/libiconv/fribidi 的版权归属。vcpkg 的 `libbluray`、`libudfread`、`libiconv`、`libxml2` 共享目录 `copyright` 在本机为 0 字节，本仓已用上游 `COPYING` / `Copyright` 回退文本补齐到 `licenses/vcpkg-*.txt`，发布脚本按回退件收集，避免 0 字节缺件。
@@ -81,9 +81,16 @@ LibRaw 以 DLL 形式独立分发，用户可用同版本或兼容构建替换�
 
 `iamf.lib` 的 AAC 适配对象仍存在，但不再拉入 fdk-aac 实现；公开本体不支持 AAC-in-IAMF，Opus/FLAC/PCM IAMF 不受影响。若未来重新引入 AAC，必须先取得并随包附上上游许可原文，重新评估分发条件。
 
+## 3.1 SOFA / HRTF 空间渲染
+
+- `libmysofa 1.3.5`（BSD-3-Clause）与 `zlib 1.4`（zlib License）通过 `x64-windows-static-md` 静态链接进 `FFF.Native.dll`，供本体解析、重采样和插值用户导入的 SOFA 头相关传递函数。
+- 3FP 不附带任何 SOFA/HRTF 数据模型；模型由用户选择并保存在本机。引擎在工作线程准备模型和 7.1.4→双耳 FIR 矩阵，播放线程使用预分配的分区卷积。未配置或模型不可用时仍走本体参数化 HRTF。
+- SOFA 渲染不再要求用户的 FFmpeg 运行时编入 `sofalizer` 滤镜。上游版权与再分发文本见 `licenses/libmysofa-copyright.txt`（包含其所带 resampler/kdtree 声明）和 `licenses/zlib-copyright.txt`。
+
 ## 4. LakeUI
 
 - 3FP 和 3FR 通过项目引用使用同级仓库 `../LakeUI` 中的 LakeUI 源码。3FR 另通过 NuGet 引用 `LakeUI.Notifications`。
+- 已验证 LakeUI `5.602`，上游仓库 `Lake1059/LakeUI` 的提交为 `ebe64550729d4c848ae2137c8b7d634484b4b1bb`（2026-12-17）；LakeUI 源码仍作为项目外的同级依赖提供，不纳入本仓库提交。
 - 上游 `LICENSE.txt` 为 **GPL-3.0-only**，README 说明公开产品使用需取得许可。
 - 项目权利人已确认**已取得上游商业授权**，覆盖 `FFF.Player`、`FFF.Recorder`、`LakeUI.Notifications` 与当前分发方式；授权凭证由权利人另行归档，不随公开仓库发布。记录见 `licenses/LakeUI-COMMERCIAL-AUTHORIZATION-NOTICE.md`。
 - 许可原文：`licenses/LakeUI-GPL-3.0.txt`（由发布脚本从 `third_party/LakeUI/LICENSE.txt` 收集）；商业授权记录用于说明实际分发依据，不替代授权合同。

@@ -30,8 +30,15 @@ Public Class Form设置_播放行为
 
     Friend Sub 刷新进度数量()
         Dim 数量 = 播放进度存储.统计条目数()
-        MB_清除播放进度.Text = If(数量 > 0, $"清除已记录的 {数量} 个视频文件的进度", "当前没有记录的视频播放进度")
-        MB_清除播放进度.Enabled = 数量 > 0 OrElse File.Exists(播放进度存储.文件路径)
+        Dim 文件存在 = File.Exists(播放进度存储.文件路径)
+        ' 这是操作按钮，不把空状态塞进按钮文案；没有记录时改为禁用，避免误以为仍有可清除内容。
+        MB_清除播放进度.Text = "清除已记录的播放进度"
+        MB_清除播放进度.Enabled = 数量 > 0 OrElse 文件存在
+        HCL_细节说明.Text = If(
+            数量 > 0,
+            $"已记录 {数量} 个视频文件的续播位置。",
+            If(文件存在, "发现旧的播放进度文件，可以清除。", "尚未记录任何视频播放进度。")) &
+            " 关闭开关时立即清空已有记录，之后不再读写。"
     End Sub
 
     Private Sub 视频打开尺寸_SelectedIndexChanged(sender As Object, e As EventArgs) Handles MCB_单独打开视频时自动将渲染大小调整为.SelectedIndexChanged,

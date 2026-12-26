@@ -68,7 +68,7 @@ Partial Class Form设置_播放行为
         MB_清除播放进度.PressedBackColor1 = Color.FromArgb(CByte(80), CByte(220), CByte(220), CByte(220))
         MB_清除播放进度.Size = New Size(573, 34)
         MB_清除播放进度.TabIndex = 3
-        MB_清除播放进度.Text = "当前没有记录的视频播放进度"
+        MB_清除播放进度.Text = "清除已记录的播放进度"
         '
         ' HCL_细节说明
         '
@@ -227,7 +227,7 @@ Partial Class Form设置_播放行为
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_播放行为"
-        Text = "Form设置_播放行为"
+        Text = "播放行为"
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         ModernPanel2.ResumeLayout(False)

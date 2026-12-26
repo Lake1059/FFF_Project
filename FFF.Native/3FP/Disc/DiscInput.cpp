@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "3FP/Disc/DiscInput.h"
 #include <libbluray/bluray.h>
+#include <libbluray/player_settings.h>
 #include <libbluray/overlay.h>
 #include <libbluray/keys.h>
 extern "C" {

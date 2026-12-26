@@ -36,7 +36,7 @@ Friend Module 解码适配器读取回归
             AppContext.BaseDirectory, "..\..\..\..\..\..\", 仓内样片相对路径))
     End Function
 
-    ' 解析可用的 ffmpeg.exe：先查 PATH，再查工作树 third_party 与常见安装位置。
+    ' 解析可用的 ffmpeg.exe：先查 PATH，再查指定依赖根、工作树默认根与常见安装位置。
     ' 找不到返回 Nothing，由调用方按 SKIP 处理，不伪造通过、也不硬红。
     Private Function 解析FFmpeg() As String
         Dim 名称 = If(Environment.OSVersion.Platform = PlatformID.Win32NT, "ffmpeg.exe", "ffmpeg")
@@ -45,9 +45,16 @@ Friend Module 解码适配器读取回归
             Dim 候选 = Path.Combine(路径.Trim(), 名称)
             If File.Exists(候选) Then Return 候选
         Next
+        Dim 指定依赖根 = Environment.GetEnvironmentVariable("FFF_NATIVE_DEPENDENCY_ROOT")
+        If Not String.IsNullOrWhiteSpace(指定依赖根) Then
+            For Each 子 In {"ffmpeg\bin\x64", "ffmpeg\bin"}
+                Dim 候选 = Path.Combine(指定依赖根, 子, 名称)
+                If File.Exists(候选) Then Return 候选
+            Next
+        End If
         Dim 目录 As New DirectoryInfo(AppContext.BaseDirectory)
         Do While 目录 IsNot Nothing
-            For Each 子 In {"third_party\ffmpeg\bin\x64", "third_party\ffmpeg\bin"}
+            For Each 子 In {".deps\native\ffmpeg\bin\x64", ".deps\native\ffmpeg\bin"}
                 Dim 候选 = Path.Combine(目录.FullName, 子, 名称)
                 If File.Exists(候选) Then Return 候选
             Next
@@ -153,7 +160,7 @@ Friend Module 解码适配器读取回归
                 Dim ffmpeg = 解析FFmpeg()
                 If ffmpeg Is Nothing Then
                     Console.WriteLine("SKIP: 缺 ffmpeg 且仓内无样片")
-                    Console.WriteLine("      已检索仓内 " & 仓内样片相对路径 & "，以及 PATH / third_party\ffmpeg\bin\x64 / 常见安装目录下的 ffmpeg.exe，均未命中。")
+                    Console.WriteLine("      已检索仓内 " & 仓内样片相对路径 & "，以及 PATH / .deps\native\ffmpeg\bin\x64 / 常见安装目录下的 ffmpeg.exe，均未命中。")
                     Console.WriteLine("      环境证据：BaseDirectory=" & AppContext.BaseDirectory)
                     Return 3
                 End If

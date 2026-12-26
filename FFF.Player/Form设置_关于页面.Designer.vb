@@ -1,4 +1,4 @@
-﻿<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
+<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
 Partial Class Form设置_关于页面
     Inherits System.Windows.Forms.Form
 
@@ -79,7 +79,7 @@ Partial Class Form设置_关于页面
         HtmlColorLabel3.Padding = New Padding(0, 20, 0, 20)
         HtmlColorLabel3.Size = New Size(545, 103)
         HtmlColorLabel3.TabIndex = 21
-        HtmlColorLabel3.Text = "<span style=""font-size:13; color:Silver"">技术声明</span><br>3FP 不是套壳播放器，其渲染管线完全独立搭建<br>不会支持任何外部渲染器和特效插件"
+        HtmlColorLabel3.Text = "<span style=""font-size:13; color:Silver"">技术特点</span><br>视频呈现由 3FP 自身的渲染管线负责。<br>当前版本不提供外部渲染器或视频特效插件接口。"
         ' 
         ' HtmlColorLabel2
         ' 
@@ -94,7 +94,7 @@ Partial Class Form设置_关于页面
         HtmlColorLabel2.Padding = New Padding(0, 20, 0, 0)
         HtmlColorLabel2.Size = New Size(545, 103)
         HtmlColorLabel2.TabIndex = 20
-        HtmlColorLabel2.Text = "<span style=""font-size:13; color:Silver"">核心用途和发展方向</span><br>3FP 最初只是为了向 3FUI 提供帧级精确的剪辑区间时间戳<br>后续开发不是为了对标市面上任何播放器产品，而是完全技术测试方向<br>因此不要提任何舒适度的需求，也不要幻想任何花里胡哨的功能"
+        HtmlColorLabel2.Text = "<span style=""font-size:13; color:Silver"">项目定位</span><br>3FP 侧重本地播放、帧级剪辑时间戳与播放管线技术验证。<br>功能会围绕这些目标持续迭代。"
         ' 
         ' HtmlColorLabel1
         ' 
@@ -108,7 +108,7 @@ Partial Class Form设置_关于页面
         HtmlColorLabel1.Name = "HtmlColorLabel1"
         HtmlColorLabel1.Size = New Size(545, 63)
         HtmlColorLabel1.TabIndex = 19
-        HtmlColorLabel1.Text = "<span style=""font-size:13; color:Silver"">3FP 极简本地播放器</span><br>确保将 Shared FFmpeg 的所有 dll 放在程序目录或环境变量中才可正常播放<br>理论上编码是否支持取决于该版本的 FFmpeg 能否支持"
+        HtmlColorLabel1.Text = "<span style=""font-size:13; color:Silver"">3FP 本地播放器</span><br>播放能力取决于所使用版本的 FFmpeg。<br>启动前请确保完整且版本一致的 Shared FFmpeg DLL 位于程序目录、FFF3FP_HOST_DIR 指向的目录或 PATH 中。"
         ' 
         ' HtmlColorLabel4
         ' 
@@ -123,7 +123,7 @@ Partial Class Form设置_关于页面
         HtmlColorLabel4.Padding = New Padding(0, 5, 0, 0)
         HtmlColorLabel4.Size = New Size(545, 22)
         HtmlColorLabel4.TabIndex = 23
-        HtmlColorLabel4.Text = "此产品没有检查更新功能，请定期访问仓库来获取新版本"
+        HtmlColorLabel4.Text = "目前需手动检查更新；请访问项目仓库获取新版本。"
         ' 
         ' Form设置_关于页面
         ' 
@@ -135,7 +135,7 @@ Partial Class Form设置_关于页面
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = SystemColors.Control
         Name = "Form设置_关于页面"
-        Text = "Form设置_关于页面"
+        Text = "关于 3FP"
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         ResumeLayout(False)

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 
@@ -83,8 +84,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const char* origin = std::getenv("FFF_TEST_BASE_URL");
+    const std::string baseUrl = origin && *origin ? origin : "http://127.0.0.1:18865";
     HlsSegment segment;
-    segment.uri = "http://127.0.0.1:18865/test.mp4";
+    segment.uri = baseUrl + "/test.mp4";
     segment.sequence = 100;
     FFFPlayer::Io::IoOptions options;
     options.openDeadlineMs = 15000;
@@ -120,7 +123,7 @@ int main(int argc, char** argv) {
     // AES-256 / SAMPLE-AES must return a dedicated UNSUPPORTED_METHOD error
     // before any fetch, so the upper layer can show a readable prompt.
     HlsSegment unsupported;
-    unsupported.uri = "http://127.0.0.1:18865/test.mp4";
+    unsupported.uri = baseUrl + "/test.mp4";
     unsupported.sequence = 100;
     unsupported.key.valid = true;
     unsupported.key.method = "AES-256";

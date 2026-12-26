@@ -3,8 +3,11 @@
 #include "3FR/Api/FFF.Native.Api.h"
 #include "3FP/Api/FFF.Player.AudioRenderPlug.h"
 #include "3FP/Api/FFF.Player.AudioPassthrough.h"
-#include "3FP/Audio/AsrAudioTap.h"
 #include "3FP/Audio/RealtimeLoudness.h"
+#include "3FP/Audio/MonitorSession.h"
+#include "3FP/Audio/MonitorAnalyzer.h"
+#include "3FP/Audio/MonitorDevicePipeline.h"
+#include "3FP/Audio/MonitorPlaybackClock.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -15,6 +18,7 @@ extern "C" {
 #include <array>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -38,6 +42,8 @@ struct PlayerAudioRuntimeState final {
     // internal storage, not the API contract.
     static constexpr std::uint32_t MaximumChannels = 24;
 
+    MonitorSession monitor;
+    MonitorAnalyzer analyzer;
     PlayerAudioRuntimeState() noexcept { ClearAll(); }
 
     void SetChannels(const std::uint32_t channels) noexcept {
@@ -55,6 +61,7 @@ struct PlayerAudioRuntimeState final {
     void ResetDiagnostics() noexcept {
         buffered100ns.store(0, std::memory_order_relaxed);
         underruns.store(0, std::memory_order_relaxed);
+        pcmPoolCompactedFrames.store(0, std::memory_order_relaxed);
         timestampJitterFrames.store(0, std::memory_order_relaxed);
         discontinuities.store(0, std::memory_order_relaxed);
         insertedSilenceFrames.store(0, std::memory_order_relaxed);
@@ -81,6 +88,8 @@ struct PlayerAudioRuntimeState final {
     std::array<std::atomic<float>, MaximumChannels> inputValues{};
     std::atomic<std::int64_t> buffered100ns{0};
     std::atomic<std::uint64_t> underruns{0};
+    // Legacy diagnostic retained for existing readers; PCM is never compacted.
+    std::atomic<std::uint64_t> pcmPoolCompactedFrames{0};
     std::atomic<std::uint64_t> timestampJitterFrames{0};
     std::atomic<std::uint64_t> discontinuities{0};
     std::atomic<std::uint64_t> insertedSilenceFrames{0};
@@ -118,6 +127,62 @@ struct PlayerAudioRuntimeState final {
     std::atomic<std::uint32_t> endpointFormFactor{0};
     std::atomic<std::uint32_t> endpointChannels{0};
     std::atomic<std::uint32_t> plugInstalled{0};
+    // Device-consumed graph, never the worker's ahead-of-playback preparation.
+    // IDs are opaque processor addresses; readers use Session-owned pins under
+    // its mutex and may never dereference an ID. Only common latency belongs in
+    // the Session A/V ledger, once; this renderer's media clock stays unadjusted.
+    // Publish only after ReleaseBuffer succeeds. Reading a processor directly
+    // would expose DSP state already advanced by an unsubmitted packet.
+    void PublishMonitorProcessingSnapshot(const FFF3FPMonitorProcessingSnapshot* snapshot,
+        const std::uint64_t id, const std::uint32_t commonFrames,
+        const std::int64_t common100ns, const std::uint64_t gainEpoch) noexcept {
+        std::array<std::uint32_t, sizeof(FFF3FPMonitorProcessingSnapshot) / sizeof(std::uint32_t)> words{};
+        if (snapshot) std::memcpy(words.data(), snapshot, sizeof(*snapshot));
+        monitorProcessingPublication.fetch_add(1, std::memory_order_seq_cst);
+        for (std::size_t index = 0; index < words.size(); ++index)
+            monitorProcessingSnapshot[index].store(words[index], std::memory_order_seq_cst);
+        monitorProcessingLatencyFrames.store(commonFrames, std::memory_order_seq_cst);
+        monitorProcessingLatency100ns.store(common100ns, std::memory_order_seq_cst);
+        monitorProcessingGainEpoch.store(gainEpoch, std::memory_order_seq_cst);
+        monitorProcessingActiveId.store(id, std::memory_order_seq_cst);
+        monitorProcessingPublication.fetch_add(1, std::memory_order_seq_cst);
+    }
+    // API readers retry; the serialized worker/device producer never retries.
+    // All actual fields come from the same successful endpoint submission.
+    bool ReadMonitorProcessingRuntime(FFF3FPMonitorProcessingSnapshot& snapshot,
+        std::uint64_t& id, std::uint32_t& commonFrames, std::int64_t& common100ns,
+        std::uint64_t& gainEpoch) const noexcept {
+        std::array<std::uint32_t, sizeof(FFF3FPMonitorProcessingSnapshot) / sizeof(std::uint32_t)> words{};
+        for (;;) {
+            const auto before = monitorProcessingPublication.load(std::memory_order_seq_cst);
+            if (before & 1u) continue;
+            for (std::size_t index = 0; index < words.size(); ++index)
+                words[index] = monitorProcessingSnapshot[index].load(std::memory_order_seq_cst);
+            id = monitorProcessingActiveId.load(std::memory_order_seq_cst);
+            commonFrames = monitorProcessingLatencyFrames.load(std::memory_order_seq_cst);
+            common100ns = monitorProcessingLatency100ns.load(std::memory_order_seq_cst);
+            gainEpoch = monitorProcessingGainEpoch.load(std::memory_order_seq_cst);
+            if (before == monitorProcessingPublication.load(std::memory_order_seq_cst)) break;
+        }
+        std::memcpy(&snapshot, words.data(), sizeof(snapshot));
+        return snapshot.size == sizeof(snapshot);
+    }
+    bool ReadMonitorProcessingSnapshot(FFF3FPMonitorProcessingSnapshot& snapshot) const noexcept {
+        std::uint64_t id = 0, gainEpoch = 0;
+        std::uint32_t commonFrames = 0;
+        std::int64_t common100ns = 0;
+        return ReadMonitorProcessingRuntime(snapshot, id, commonFrames, common100ns, gainEpoch);
+    }
+    std::atomic<std::uint32_t> monitorProcessingPublication{0};
+    std::array<std::atomic<std::uint32_t>, sizeof(FFF3FPMonitorProcessingSnapshot) / sizeof(std::uint32_t)>
+        monitorProcessingSnapshot{};
+    std::atomic<std::uint64_t> monitorProcessingActiveId{0};
+    std::atomic<std::uint32_t> monitorProcessingLatencyFrames{0};
+    std::atomic<std::int64_t> monitorProcessingLatency100ns{0};
+    std::atomic<std::uint64_t> monitorProcessingGainEpoch{0};
+    // Finish may still have an unsubmitted FIR/delay tail after queue_ empties.
+    // True only after that tail AND the endpoint's submitted frames have drained.
+    std::atomic<bool> monitorProcessingDrained{true};
 };
 
 // Bed-route rule (product decision 2026-11-12, supersedes the old "headphone
@@ -149,20 +214,37 @@ public:
         std::int64_t timestampResolution100ns = 0) noexcept;
     FFFResult Finish() noexcept;
     void SetPaused(bool paused) noexcept;
-    void Reset(std::int64_t position100ns) noexcept;
+    void Reset(std::int64_t position100ns, bool preserveProgramme = false) noexcept;
     void SetVolume(float volume, bool muted) noexcept;
     void SetLoudness(bool enabled, int targetLufs, int rangeLu) noexcept;
     void SetMonoAudio(bool enabled) noexcept;
-    // A-02: dynamic pool ceiling for resident decoded-PCM bytes. Unlike the old
-    // hard cap, exceeding the ceiling never rejects a decoded frame: the pool
-    // compacts the oldest queued PCM into logical silence (timeline preserved) and
-    // keeps accepting. poolLimitBytes == 0 disables the ceiling and restores the
-    // historical unbounded queue; targetBytes is the adaptive drain watermark the
-    // pool compacts back to after crossing the ceiling. Called on the session worker.
+    // Worker only, before queueing the next PCM. Preparation does not mutate
+    // graphs already captured by older chunks. nullptr restores the legacy path.
+    bool SetMonitorProcessing(std::shared_ptr<MonitorProcessor> processor) noexcept;
+    // Worker request; the device fixes one value for the complete next packet,
+    // including already queued PCM, latency boundaries and audition.
+    void SetMonitorProcessingBypass(bool bypassed) noexcept;
+    bool ApplyMonitorProcessingCommand(const FFF3FPMonitorProcessingCommand& command) noexcept;
+    void CollectMonitorProcessing() noexcept; // worker: reclaim retired graph pins
+    // Capture upstream gain/normalization/limiter changes in the next PCM epoch.
+    // Reset/Notify/Process on the graph itself are exclusively device producer calls.
+    void NotifyMonitorExternalGainChange() noexcept;
+    // Soft admission budget for unconsumed queued PCM, not a hard RSS/capacity
+    // limit. Each Enqueue/Finish batch is accepted in full; the session checks
+    // PcmFeedBlocked before producing the next batch. poolLimitBytes == 0 disables
+    // pressure; otherwise high is max(poolLimitBytes, targetBytes) for preroll.
+    // Once high is reached, pressure clears at min(targetBytes, high * 3 / 4),
+    // or high * 3 / 4 when targetBytes is 0. Logical gaps consume no PCM budget.
+    // Idle reusable-buffer capacity is limited separately. Session worker only.
     void SetPcmBudgetBytes(std::uint64_t poolLimitBytes, std::uint64_t targetBytes) noexcept;
-    // Legacy aliases kept for existing callers/probes. `PcmHardCapBytes` now
-    // reports the dynamic pool ceiling, and `PcmCapRejectedFrames` reports frames
-    // compacted by the pool (never enqueue rejections).
+    // Thread-safe snapshot of the admission latch.
+    bool PcmFeedBlocked() const noexcept;
+    // True when this is the PCM route and no application PCM is waiting to be
+    // submitted. The endpoint may still own frames from before a pause, so this
+    // is narrower than Buffered100ns().
+    bool PcmQueueEmpty() const noexcept;
+    // Legacy diagnostics: the current effective budget and two constant-zero
+    // counters. Budget pressure never rejects frames or replaces PCM with silence.
     std::uint64_t PcmHardCapBytes() const noexcept;
     std::uint64_t PcmCapRejectedFrames() const noexcept;
     std::uint64_t PcmPoolCompactedFrames() const noexcept;
@@ -184,6 +266,12 @@ public:
     // Raw EndpointFormFactor read when this instance opened its device.
     std::uint32_t EndpointFormFactor() const noexcept;
     std::int64_t Position100ns() const noexcept;
+    std::int64_t Position100ns(std::int64_t& commonLatency100ns) const noexcept;
+    // One clock sample and its safe interpolation limit, each with the latency
+    // of the PCM covering that position. No second lookup across a graph seam.
+    void ReadPlaybackClock(std::int64_t& position100ns, std::int64_t& commonLatency100ns,
+        std::int64_t& linearLimit100ns, std::int64_t& linearLimitLatency100ns,
+        std::int64_t* epochOrigin100ns = nullptr) const noexcept;
     /// True once the endpoint has started and the media clock is advancing. A
     /// session must not treat Position100ns() as the clock before this, or an
     /// endpoint that is slow to open freezes video at the resume position.
@@ -191,6 +279,7 @@ public:
         return clockRunning_.load(std::memory_order_acquire);
     }
     std::int64_t TimelineLimit100ns() const noexcept;
+    std::int64_t TimelineLimit100ns(std::int64_t& commonLatency100ns) const noexcept;
     std::int64_t Buffered100ns() const noexcept;
     std::uint64_t UnderrunCount() const noexcept;
     // The buffer duration WASAPI actually granted at Initialize time (both modes,
@@ -202,6 +291,7 @@ public:
     std::uint64_t DroppedOverlapFrames() const noexcept;
     std::uint32_t OutputSampleRate() const noexcept;
     std::uint16_t OutputChannels() const noexcept;
+    std::uint32_t OutputChannelMask() const noexcept;
     std::uint16_t OutputBitsPerSample() const noexcept;
     std::uint16_t OutputValidBitsPerSample() const noexcept;
     bool OutputIsFloat() const noexcept;
@@ -231,7 +321,6 @@ public:
     // never race a Produce, exactly like SetAudioRenderPlug. The tap is held by
     // reference for as long as it is installed, which is what lets the session
     // replace or free it across a device switch without a retire list.
-    void SetAsrTap(std::shared_ptr<AsrAudioTap> tap) noexcept;
 
     // ---- bitstream passthrough (FFF.Player.AudioPassthrough.h) ----
     // Arms the non-PCM exclusive route with the module's format decision. Must
@@ -258,6 +347,9 @@ public:
     bool BitstreamFormatRejected() const noexcept { return bitstreamFormatRejected_; }
 
 private:
+#if defined(FFF_SECURITY_REGRESSION_TESTS)
+    friend struct PlayerSecurityRegression;
+#endif
     // Which route one decoded frame takes through the seam.
     enum class BedRoute {
         // Outside the seam: no plug, a 2.0 bed (the device is already stereo), or a
@@ -281,14 +373,22 @@ private:
         std::vector<std::uint8_t> bytes;
         std::size_t offset = 0;
         std::size_t silenceBytes = 0;
+        MonitorDevicePipeline::GraphRef processing;
+        MonitorOutputStage::Metadata output;
+        std::uint32_t processingSegment = 1;
+        bool processingCounted = false;
     };
     void RenderThread() noexcept;
-    void ApplyGain(std::vector<std::uint8_t>& converted) noexcept;
+    void ApplyLoudness(std::vector<std::uint8_t>& converted) noexcept;
+    MonitorOutputStage::Metadata CaptureOutputStage(std::size_t frames) noexcept;
+    void PublishMonitorProcessing() noexcept; // mutex_ held; device producer only
+    void ClearMonitorProcessingRuntime() noexcept;
+    void UpdateProcessingDrained(bool endpointEmpty) noexcept; // mutex_ held; device only
+    std::uint32_t QueuedProcessingTailFrames() const noexcept; // mutex_ held
     FFFResult EnsureResampler(const AVFrame* frame, const BedRoute route) noexcept;
-    // The same swr allocation the non-seam path builds, but kept in its own slot so
-    // a plug that bails out mid-stream can fold exactly the way today's code folds
-    // (same layout, same rate, same rematrix options) without tearing down the
-    // plug-fed slot. Only ever created for a frame the plug declined.
+    // For a per-frame plug decline, fold the decoded bed to stereo planar float at
+    // the source rate. Its output then enters resampler_, shared with plug output,
+    // so alternating plug/fold frames retain one final rate-conversion history.
     FFFResult EnsureFoldResampler(const AVFrame* frame) noexcept;
     // Bed in its codec format -> the same bed as planar float32, channel layout and
     // sample rate untouched. Skipped entirely when the frame already is FLTP.
@@ -306,14 +406,13 @@ private:
     void CloseEvents() noexcept;
     void SetError(std::string message) noexcept;
     // Current logical queued bytes (PCM + logical silence), used for buffering
-    // duration and external observation. This is NOT the pool's resident-memory
-    // gauge: long edit gaps are represented as silence and allocate no PCM.
-    // Caller must hold mutex_ for a precise value.
+    // duration and external observation. Long edit gaps allocate no PCM.
     std::size_t QueuedPcmBytes() const noexcept;
-    // Convert the oldest queued PCM to logical silence until residentBytes_ is at
-    // or below the dynamic pool ceiling. Caller must hold mutex_. Never rejects
-    // or drops timeline duration; only the audio content becomes silence.
-    void CompactPoolLocked() noexcept;
+    // These helpers require mutex_. Pressure only gates future producer batches;
+    // trimming/recycling touches idle buffers, never queued PCM.
+    void UpdatePcmPressureLocked() noexcept;
+    void TrimReusableBuffersLocked() noexcept;
+    void CacheReusableBufferLocked(std::vector<std::uint8_t>& bytes) noexcept;
 
     std::wstring endpointId_;
     bool exclusive_;
@@ -332,36 +431,44 @@ private:
     // Chunked SPSC queue avoids vector compaction and represents long edit gaps
     // as logical silence instead of allocating several seconds of zero-filled PCM.
     std::deque<AudioChunk> queue_;
+    MonitorDevicePipeline processing_; // queue mutex protects capture/producer/collection
+    bool processingBypassRequested_ = false; // mutex_; worker writes, device samples
+    // Last genuine queued PCM, retained on worker for resampler-drain ownership.
+    MonitorDevicePipeline::GraphRef lastQueuedProcessing_;
+    MonitorOutputStage::Metadata lastQueuedOutput_{};
+    std::uint32_t lastQueuedSegment_ = 1;
+    std::uint32_t processingSegment_ = 1;
+    std::uint64_t processingGainEpoch_ = 1; // worker-owned, captured into chunks
+    std::size_t processingQueuedChunks_ = 0; // mutex_; keeps test signals excluded
+    bool processingInstallPending_ = false; // mutex_; keeps preview gated around worker Install
     std::deque<std::vector<std::uint8_t>> reusableBuffers_;
     // Logical timeline bytes (PCM + silence); drives Buffered100ns and the
     // water-level policy.
     std::size_t queuedBytes_;
-    // Actual resident decoded-PCM bytes, excluding logical silence. This is the
-    // only gauge the dynamic pool may compact against, so a multi-second TrueHD
-    // timestamp gap can never masquerade as allocated memory.
+    // Unconsumed queued PCM bytes, excluding logical silence and consumed prefixes.
+    // This is an admission gauge, not allocated capacity: queued vectors can retain
+    // consumed prefixes/spare capacity, and idle buffers have their own limit.
     std::size_t residentBytes_;
-    // Dynamic pool ceiling and the adaptive target watermark. The ceiling is
-    // atomic because PcmHardCapBytes() may be read on any thread; Enqueue reads
-    // it under mutex_. pcmTargetBytes_ is the high-load drain watermark: crossing
-    // the ceiling compacts back to it, so the pool is not pinned at the ceiling.
+    // Dynamic high watermark and adaptive target. The budget is atomic for the
+    // legacy PcmHardCapBytes accessor; target and pressure latch require mutex_.
     std::atomic<std::uint64_t> pcmPoolLimitBytes_{0};
     std::uint64_t pcmTargetBytes_ = 0;
-    std::atomic<std::uint64_t> pcmPoolCompactedFrames_{0};
-    // A-06 reuse-pool targets, rescaled by SetPcmBudgetBytes_. Defaults reproduce
-    // the historical 8 x 1 MiB pool. The pool itself is never evicted here: a
-    // lower target only stops storing future returns past the cap, so buffers
-    // already lent out drain naturally on their next use.
+    bool pcmFeedBlocked_ = false;
+    // Independent idle-cache limits for count, per-buffer capacity and total
+    // capacity. Budget changes immediately trim idle buffers; queued PCM drains
+    // normally and is cached only if it fits all current limits.
     std::size_t reusableBufferTargetCount_;
     std::size_t reusableBufferTargetBytes_;
+    std::uint64_t reusableBufferCapacityLimit_;
     SwrContext* resampler_;
     bool monoAudio_ = false; // Only accessed by the session worker, like resampler_.
     AVChannelLayout inputChannelLayout_;
     std::int32_t inputSampleRate_;
     std::int32_t inputSampleFormat_;
-    // Seam slots. foldResampler_ mirrors resampler_'s role for one declined frame;
-    // bedConverter_ only ever changes sample format, never layout or rate, because
-    // the plug's contract is planar float32 and handing it the codec's native
-    // format would push av_sample_fmt knowledge across the module boundary.
+    // Seam slots. foldResampler_ only downmixes a declined source frame to stereo
+    // planar float at its original rate; resampler_ owns the shared final rate
+    // conversion for both fallback and plug output. bedConverter_ only changes
+    // sample format, never layout or rate, for the plug's planar-float contract.
     SwrContext* foldResampler_ = nullptr;
     AVChannelLayout foldInputLayout_{};
     std::int32_t foldSampleRate_ = 0;
@@ -395,7 +502,6 @@ private:
     // device switch re-installs it into the successor instead of inheriting an
     // instance's ownership). Touched only on the session worker, like the plug
     // view above; Enqueue reads it there and nowhere else.
-    std::shared_ptr<AsrAudioTap> asrTap_;
     // ---- bitstream passthrough state ----------------------------------------
     // The decision is armed before Start() and never flipped on a live renderer
     // (engagement re-creates the renderer), so the render thread may read
@@ -431,6 +537,7 @@ private:
     std::vector<float> plugRightScratch_;
     std::size_t bedPlaneStrideFrames_ = 0;
     std::uint32_t outputSampleRate_;
+    std::uint32_t outputChannelMask_ = 0;
     std::int64_t deviceBufferDuration100ns_ = 0;
     std::uint16_t outputChannels_;
     std::uint16_t outputBlockAlign_;
@@ -438,6 +545,9 @@ private:
     std::uint16_t outputValidBitsPerSample_;
     bool outputFloat_;
     RealtimeLoudness loudness_;
+    bool loudnessEnabled_ = false; // worker-owned control cache for gain epochs
+    int loudnessTargetLufs_ = -18;
+    int loudnessRangeLu_ = 7;
     std::atomic<float> volume_;
     std::atomic<bool> muted_;
     std::atomic<bool> running_;
@@ -459,6 +569,16 @@ private:
     std::int64_t clockSampleQpc100ns_;
     std::int64_t clockLimitPosition100ns_;
     std::uint64_t clockEpoch_;
+    // The latency selector never round-trips endpoint frames through 100 ns.
+    // Readers interpolate these samples and select one graph under clockMutex_.
+    MonitorPlaybackClock processingClock_;
+    std::uint64_t clockSampleFrames_ = 0;
+    std::uint64_t clockSubmittedFrames_ = 0;
+    std::uint64_t clockProgrammeEndFrames_ = 0;
+    std::uint32_t clockLastRealCommonFrames_ = 0;
+    std::uint32_t clockOutputRate_ = 0;
+    std::int64_t clockAnchor100ns_ = 0;
+    bool clockProgrammeEnded_ = false;
     std::atomic<std::uint64_t> pendingMediaFrames_;
     std::atomic<std::uint64_t> playedMediaFrames_;
     // Count once per starvation episode after media has actually arrived;
