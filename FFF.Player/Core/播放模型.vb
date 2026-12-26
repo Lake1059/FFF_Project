@@ -215,6 +215,8 @@ Public NotInheritable Class 播放器快照
         动态HDR元数据应用版本 = CInt(值.动态HDR元数据应用版本)
         动态HDR元数据窗口数 = CInt(值.动态HDR元数据窗口数)
         动态HDR元数据目标尼特 = CInt(值.动态HDR元数据目标尼特)
+        动态色调映射特性 = 值.动态色调映射特性
+        动态窗口目标曲线峰值尼特 = CInt(Math.Min(值.动态窗口目标曲线峰值尼特, CUInt(Integer.MaxValue)))
         源峰值尼特 = 值.源峰值尼特
         已解码音频帧数 = 值.已解码音频帧数
         音频位置 = TimeSpan.FromTicks(值.音频位置100纳秒)
@@ -334,6 +336,10 @@ Public NotInheritable Class 播放器快照
     Public ReadOnly Property 动态HDR元数据窗口数 As Integer
     ''' <summary>ST 2094-40 目标显示峰值（cd/m²）；0=未知。</summary>
     Public ReadOnly Property 动态HDR元数据目标尼特 As Integer
+    ''' <summary>片内动态映射实际生效特性位（原生动态色调映射特性.*）；0=回退静态路径。</summary>
+    Public ReadOnly Property 动态色调映射特性 As UInteger
+    ''' <summary>窗口 0 曲线目标峰值（cd/m²），未应用曲线时为 0。</summary>
+    Public ReadOnly Property 动态窗口目标曲线峰值尼特 As Integer
     Public ReadOnly Property 源峰值尼特 As UInteger
     Public ReadOnly Property 已解码音频帧数 As ULong
     ''' <summary>床由外部渲染器拥有；缺席或未解锁时为假。</summary>

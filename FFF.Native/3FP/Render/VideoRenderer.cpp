@@ -746,9 +746,9 @@ cbuffer Settings : register(b0) {
 // original path.
 cbuffer DynamicSettings : register(b2) {
     uint DynamicEnabled;      // 0 = use the original mapping only
-    uint DynamicWindowCount;  // 1 or 3
-    uint DynamicFlags;        // reserved, currently 0
-    float WindowBlend;        // half-width of the cross-window transition band
+    uint DynamicWindowCount;  // 1..3 ST 2094 processing windows
+    uint DynamicFlags;        // bits 0..2: window 0..2 applies B.5 saturation mapping
+    float WindowBlend;        // half-width of the rectangle cross-fade band
     float DynamicSourcePeak;  // content peak for this frame (nits)
     float DynamicTargetPeak;  // the content's targeted display peak (nits)
     float2 DynamicPad0;
@@ -764,6 +764,14 @@ cbuffer DynamicSettings : register(b2) {
     float4 TransformMatrix0;
     float4 TransformMatrix1;
     float4 TransformMatrix2;
+    // Rows 9..15 (ST 2094-40 Annex B), matching DynamicShaderSettings field-for-field.
+    float4 WindowInputScale;  // xyz = 1/S_norm for windows 0..2, w = nominal TML T (nits)
+    float4 WindowTargetPeak;  // xyz = per-window TP_w (nits), w = display peak D (nits)
+    float4 DynamicLocalInfo;  // xy = picture W/H (pixels), z = overlap option, w = 0
+    float4 Ellipse1PosRot;    // xy = centre (px), z = cos(theta), w = sin(theta)
+    float4 Ellipse1Axes;      // x = a1, y = a2, z = b2, w = 1 ellipse / 0 rectangle
+    float4 Ellipse2PosRot;
+    float4 Ellipse2Axes;
 };
 // Optional auxiliary video layer (the second, generically selected stream).
 // Its own buffer for the same reason the ST 2094 block is separate: with
@@ -955,58 +963,105 @@ float3 ToneHdrToSdr(float3 rec2020Nits,float sourcePeak,float targetPeak) {
     }
     return IptToLinear2020Nits(ipt);
 }
-// Sample one ST 2094 window curve. The table is a 256-entry 1-D ramp laid out
-// along x, holding the reconstructed mapping of the normalised PQ signal.
-float SampleCurve(float windowIndex,float normalized) {
-    float x=saturate(normalized);
-    float texel=(x*255.0+0.5)/256.0;
-    // windowIndex is a row number; the table is kHdrMaxProcessingWindows rows tall
-    // (a C++ static_assert below pins that to the 3.0 here). Passing the raw index
-    // clamps rows 1 and 2 onto the last row, which handed the middle window the
-    // third window's curve.
-    return CurveLut.SampleLevel(LinearSampler,float2(texel,(windowIndex+0.5)/3.0),0).r;
+// ST 2094-40 Annex B evaluation. CurveLut has 6 rows of 1024 samples (pinned by
+// C++ static_asserts): rows 0..2 = exact 8.7.4 F_N(s) for windows 0..2, rows
+// 3..5 = B.5 saturation gain f_SCSM(s) for windows 0..2.
+float SampleCurveRow(float row,float value) {
+    const float texel=(saturate(value)*1023.0+0.5)/1024.0;
+    return CurveLut.SampleLevel(LinearSampler,float2(texel,(row+0.5)/6.0),0).r;
 }
-// Resolve the ST 2094 window for this pixel and evaluate its curve.
-//
-// Windows do not tile the frame seamlessly in practice: adjacent windows carry
-// independently mastered parameters, so switching at a hard edge draws a visible
-// seam. The weight therefore ramps across a band of width WindowBlend *centred
-// on the border*, so that on the border itself both neighbours contribute half.
-//
-// Centring matters. An earlier version ramped from the window's own edge inward
-// (`smoothstep(min, min+blend, uv)`), which meant that at the border the outgoing
-// window had already fallen to 0 while the incoming one had not yet risen: the
-// weights never overlapped, the total collapsed toward 0 and the picture showed
-// a step. Each window's ramp must extend *outside* its own rectangle so the sum
-// stays ~1 everywhere.
-float DynamicCurveWeight(float2 uv,float2 minimum,float2 maximum,out float weight) {
-    // Eight-wide smoothstep, so the ramp is symmetric about each border:
-    // the lower edge ramps over [min-blend, min+blend], the upper over
-    // [max-blend, max+blend]. Adjacent windows therefore cross-fade exactly.
-    const float2 lower=smoothstep(minimum-WindowBlend,minimum+WindowBlend,uv);
-    const float2 upper=1.0-smoothstep(maximum-WindowBlend,maximum+WindowBlend,uv);
-    weight=saturate(min(lower.x,lower.y)*min(upper.x,upper.y));
-    return weight;
+// B.5.2 saturation correction on normalised linear BT.2020 RGB with the B.12
+// gamut limiter (eta <= 4, NCL luma weights 0.2627/0.6780/0.0593 in the BT.1886
+// intermediate domain). Since Cb/Cr are linear in (V - Y'), the YCbCr round
+// trip of the chroma vector reduces exactly to k * (V - Y').
+float3 DynamicMapSaturation(float3 rgbNorm,float gain) {
+    const float3 v=pow(saturate(rgbNorm),1.0/2.4);
+    const float y=dot(v,float3(0.2627,0.6780,0.0593));
+    const float3 c=v-float3(y,y,y);
+    float eta=4.0;
+    if(c.r>0.0)eta=min(eta,(1.0-y)/c.r);else if(c.r<0.0)eta=min(eta,-y/c.r);
+    if(c.g>0.0)eta=min(eta,(1.0-y)/c.g);else if(c.g<0.0)eta=min(eta,-y/c.g);
+    if(c.b>0.0)eta=min(eta,(1.0-y)/c.b);else if(c.b<0.0)eta=min(eta,-y/c.b);
+    const float k=min(gain,max(0.0,eta));
+    return pow(saturate(y+k*c),2.4);
 }
-float EvaluateDynamicCurve(float2 uv,float normalized) {
-    if(DynamicWindowCount<=1)
-        return SampleCurve(0.0,normalized);
-    float weight0,weight1,weight2;
-    DynamicCurveWeight(uv,WindowMin0,WindowMax0,weight0);
-    DynamicCurveWeight(uv,WindowMin1,WindowMax1,weight1);
-    DynamicCurveWeight(uv,WindowMin2,WindowMax2,weight2);
-    const float total=weight0+weight1+weight2;
-    // A pixel can legitimately fall outside every rectangle once the ramps are
-    // symmetric (the corners of a multi-window layout, for instance). Falling
-    // back to window 0 there is right: window 0 is the full-frame window in the
-    // single-window shape, and in the three-window shape it is the left region,
-    // which is no worse than the static mapping.
-    if(total<=0.000001)
-        return SampleCurve(0.0,normalized);
-    const float c0=SampleCurve(0.0,normalized);
-    const float c1=SampleCurve(1.0,normalized);
-    const float c2=SampleCurve(2.0,normalized);
-    return (c0*weight0+c1*weight1+c2*weight2)/total;
+// Render one window on linear BT.2020 rgb01 (1.0 = 10000 nits) -> linear nits
+// on that window's targeted display (B.3, B.4, B.5).
+float3 RenderDynamicWindow(float invScale,float tpW,float curveRow,float gainRow,
+    bool applySat,float3 rgb01) {
+    if(invScale<=0.0||tpW<=0.0)return float3(0.0,0.0,0.0);
+    // (B.3) normalise by S_norm and clamp to 1.
+    const float3 normalized=min(float3(1.0,1.0,1.0),max(float3(0.0,0.0,0.0),rgb01)*invScale);
+    const float s=max(normalized.r,max(normalized.g,normalized.b));
+    const float f=SampleCurveRow(curveRow,s);
+    // (B.4) r(s) = F_N(s)/s, r(0) = 0 (black stays black even when Ks=0).
+    const float r=s>0.0?(f/s):0.0;
+    const float3 toneMapped=min(float3(1.0,1.0,1.0),max(float3(0.0,0.0,0.0),r*normalized));
+    const float3 mapped=applySat?DynamicMapSaturation(toneMapped,SampleCurveRow(gainRow,s)):toneMapped;
+    return max(float3(0.0,0.0,0.0),mapped*tpW);
+}
+// Smooth rectangle weight used for injected multi-window tables (no ellipse).
+// Ramps symmetrically around each border by WindowBlend so adjacent rectangles
+// cross-fade instead of leaving a seam.
+float DynamicLocalRectWeight(float2 sampleUv,float2 minimum,float2 maximum) {
+    const float b=max(WindowBlend,0.001);
+    const float2 lower=smoothstep(minimum-b,minimum+b,sampleUv);
+    const float2 upper=1.0-smoothstep(maximum-b,maximum+b,sampleUv);
+    return saturate(min(lower.x,lower.y)*min(upper.x,upper.y));
+}
+// ST 2094-40 6.1/6.3/(B.13)-(B.15) elliptical pixel selector in picture pixel
+// coordinates. Rotation follows normative 6.3 (clockwise from +x, y down).
+float DynamicEllipseWeight(float2 px,float2 rectMin,float2 rectMax,
+    float2 center,float cs,float sn,float a1,float a2,float b2) {
+    if(px.x<rectMin.x||px.x>rectMax.x||px.y<rectMin.y||px.y>rectMax.y)return 0.0;
+    if(a2<=0.0||b2<=0.0)return 0.0;
+    const float2 d=px-center;
+    const float along=cs*d.x+sn*d.y;
+    const float across=cs*d.y-sn*d.x;
+    const float dist=sqrt((along/a2)*(along/a2)+(across/b2)*(across/b2));
+    if(dist>=1.0)return 0.0;
+    if(a2*dist<a1||a2<=a1)return 1.0;
+    return saturate(0.5+0.5*cos((a2*dist-a1)*3.14159265359/(a2-a1)));
+}
+float DynamicLocalWeight(int slot,float2 sampleUv) {
+    const float2 picSpan=max(DynamicLocalInfo.xy,float2(2.0,2.0))-1.0;
+    const float2 px=sampleUv*picSpan;
+    if(slot==1) {
+        if(Ellipse1Axes.w>0.5)
+            return DynamicEllipseWeight(px,WindowMin1*picSpan,WindowMax1*picSpan,
+                Ellipse1PosRot.xy,Ellipse1PosRot.z,Ellipse1PosRot.w,Ellipse1Axes.x,Ellipse1Axes.y,Ellipse1Axes.z);
+        return DynamicLocalRectWeight(sampleUv,WindowMin1,WindowMax1);
+    }
+    if(slot==2) {
+        if(Ellipse2Axes.w>0.5)
+            return DynamicEllipseWeight(px,WindowMin2*picSpan,WindowMax2*picSpan,
+                Ellipse2PosRot.xy,Ellipse2PosRot.z,Ellipse2PosRot.w,Ellipse2Axes.x,Ellipse2Axes.y,Ellipse2Axes.z);
+        return DynamicLocalRectWeight(sampleUv,WindowMin2,WindowMax2);
+    }
+    return 0.0;
+}
+// B.6.4 combination of window 0's base rendering with local windows 1 and 2,
+// performed in linear nits on the targeted display (linear combinations of
+// renderings commute with linear gamut/gamma-free scaling).
+float3 MapHdr10PlusAnnexB(float2 sampleUv,float3 rgb01) {
+    const float3 base=RenderDynamicWindow(WindowInputScale.x,WindowTargetPeak.x,
+        0.0,3.0,(DynamicFlags&1u)!=0u,rgb01);
+    if(DynamicWindowCount<=1u)return base;
+    const float w1=saturate(DynamicLocalWeight(1,sampleUv));
+    const float w2=DynamicWindowCount>2u?saturate(DynamicLocalWeight(2,sampleUv)):0.0;
+    if(w1<=0.0&&w2<=0.0)return base;
+    const float3 p1=w1>0.0?RenderDynamicWindow(WindowInputScale.y,WindowTargetPeak.y,
+        1.0,4.0,(DynamicFlags&2u)!=0u,rgb01):base;
+    const float3 p2=w2>0.0?RenderDynamicWindow(WindowInputScale.z,WindowTargetPeak.z,
+        2.0,5.0,(DynamicFlags&4u)!=0u,rgb01):base;
+    if(DynamicLocalInfo.z>0.5) {
+        // (B.17) Layering: first window with non-zero weight over window 0.
+        return w1>0.0?(w1*p1+(1.0-w1)*base):(w2*p2+(1.0-w2)*base);
+    }
+    // (B.16) Weighted average: sum_j [w_j psi_j + (1-w_j) psi_0] * w_j / sum(w).
+    const float total=w1+w2;
+    if(total<=0.000001)return base;
+    return (w1*p1+(1.0-w1)*base)*(w1/total)+(w2*p2+(1.0-w2)*base)*(w2/total);
 }
 float Sinc(float value) {
     value=abs(value);
@@ -1394,6 +1449,35 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
             TransformMatrix1.x,TransformMatrix1.y,TransformMatrix1.z,
             TransformMatrix2.x,TransformMatrix2.y,TransformMatrix2.z),nits);
     }
+    // ST 2094-40 dynamic path (CPU gate: DynamicEnabled != 0 only for PQ input
+    // and ShaderColorMode != 1, covering SDR, MapToHdr scRGB and HDR10 PQ):
+    //   Stage 1 (Annex B): per-window B.3/B.4/B.5 renderings combined per pixel
+    //     by B.6.4 into linear BT.2020 nits on the targeted display.
+    //   Stage 2 (B.4.1 display adaptation, left to the playback device): map
+    //     from nominal targeted peak T to presentation peak D on maxRGB with
+    //     BT.2390 PQ (identity whenever D >= T, since the window curve output
+    //     peaks TP_w never exceed T).
+    if(DynamicEnabled!=0) {
+        float3 nits2020=Gamut!=1?To2020(SourceTo709(nits)):nits;
+        const float tNominal=max(WindowInputScale.w,1.0);
+        const float dPeak=max(WindowTargetPeak.w,1.0);
+        float3 targetNits=max(float3(0.0,0.0,0.0),MapHdr10PlusAnnexB(sampleUv,nits2020/10000.0));
+        const float maxTarget=max(targetNits.r,max(targetNits.g,targetNits.b));
+        float3 mappedNits2020=float3(0.0,0.0,0.0);
+        if(maxTarget>0.00001) {
+            const float pqIn=NitsToPq(float3(maxTarget,maxTarget,maxTarget)).x;
+            const float pqOut=Bt2390HdrToSdrPq(pqIn,tNominal,dPeak);
+            const float mappedMax=PqToNits(float3(pqOut,pqOut,pqOut)).x;
+            mappedNits2020=targetNits*(mappedMax/maxTarget);
+        }
+        // scRGB swap-chain contract: linear Rec.709, 1.0 = 80 nits.
+        if(ColorMode==2)return float4(To709(mappedNits2020)/80.0,1);
+        // HDR10 PQ swap-chain contract: absolute PQ-encoded BT.2020.
+        if(ColorMode==3)return float4(NitsToPq(max(mappedNits2020,0.0)),1);
+        // SDR contract: sRGB-encoded Rec.709 anchored to SdrPeak, same as the
+        // static tone-mapping tail below.
+        return float4(ToSrgb(To709(mappedNits2020)/max(SdrPeak,1.0)),1);
+    }
     if(ColorMode==2){
         // scRGB swap-chain contract: linear Rec.709 primaries, 1.0 = 80 nits.
         // Tone mapping is delegated to the display via the HDR metadata.
@@ -1408,53 +1492,6 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
         // the scRGB arm this does not divide by the 80-nit reference; the
         // display's HDR10 metadata carries the mastering/content peaks.
         return float4(NitsToPq(max(nits,0.0)),1);
-    }
-    // BT.2390 operates on IPT intensity before Rec.2020-to-Rec.709 gamut
-    // conversion. Chroma follows the reduced IPT gamut hull.
-    if(DynamicEnabled!=0) {
-        // ST 2094 dynamic metadata path, composed in two stages.
-        //
-        //   1. The reconstructed curve maps the *content* signal to what the
-        //      content's own targeted display would show. This is the part that
-        //      varies per frame (and per window).
-        //   2. That targeted display is still not this display, so the result is
-        //      compressed onto our SDR peak with the same BT.2390 mapping the
-        //      static path uses.
-        //
-        // Applying the curve on its own (skipping step 2) would leave the source
-        // range uncompressed and clip highlights to white; using the static
-        // source peak alone (skipping step 1) is the behaviour this feature
-        // exists to replace.
-        //
-        // Domain note: in this renderer `ipt.x` (the IPT intensity of the nits
-        // vector) is the quantity Bt2390HdrToSdrPq consumes, exactly as the
-        // static path does via ToneHdrToSdr. The curve is defined on that same
-        // normalised signal, so multiplying back by sourcePq before the BT.2390
-        // call keeps both stages in one domain.
-        float3 ipt=Linear2020NitsToIpt(nits);
-        const float originalIntensity=ipt.x;
-        const float sourcePeak=max(DynamicSourcePeak,1.0);
-        const float sourcePq=NitsToPq(sourcePeak.xxx).r;
-        float mapped=originalIntensity;
-        if(sourcePq>0.000001) {
-            const float normalized=saturate(originalIntensity/sourcePq);
-            // Step 1: the per-window curve, in the normalised signal domain.
-            mapped=EvaluateDynamicCurve(uv,normalized)*sourcePq;
-            // Step 2: compress the content's targeted range onto this display.
-            mapped=Bt2390HdrToSdrPq(mapped,DynamicTargetPeak,SdrPeak);
-        }
-        ipt.x=mapped;
-        if(originalIntensity<=0.000001||mapped<=0.000001) {
-            ipt.yz=0.0;
-        } else {
-            float2 hull=float2(IptChromaHull(originalIntensity),IptChromaHull(mapped));
-            float chromaScale=saturate(min(mapped/originalIntensity,
-                hull.y/max(hull.x,0.000001)));
-            ipt.yz*=chromaScale;
-        }
-        float3 mapped2020=IptToLinear2020Nits(ipt);
-        float3 sdr=ToSrgb(To709(mapped2020)/SdrPeak);
-        return float4(sdr,1);
     }
     float3 sdr=ToSrgb(To709(ToneHdrToSdr(nits,HdrPeak,SdrPeak))/SdrPeak);
     return float4(sdr,1);
@@ -5518,7 +5555,7 @@ FFFResult PlayerVideoRenderer::CopyFrameLocked(void* const pixels,
         }
         const auto hdrState = hdrProcessor_.State();
         DynamicShaderSettings dynamicProbe{};
-        std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> curveProbe{};
+        std::array<float, kDynamicCurveLutWidth * kDynamicCurveLutRows> curveProbe{};
         if (hdrState.dynamic.externalTransform ||
             BuildDynamicToneSettings(hdrState.dynamic, dynamicProbe, curveProbe))
             scopedSdrRender = true;
@@ -5807,7 +5844,7 @@ FFFResult PlayerVideoRenderer::EnsurePipeline(const std::uint32_t sourceWidth,
         if (SUCCEEDED(device_->CreateBuffer(&dynamicBuffer, nullptr, &dynamicConstants_))) {
             D3D11_TEXTURE2D_DESC curve{};
             curve.Width = kDynamicCurveLutWidth;
-            curve.Height = kHdrMaxProcessingWindows;
+            curve.Height = kDynamicCurveLutRows;
             curve.MipLevels = curve.ArraySize = 1;
             curve.Format = DXGI_FORMAT_R32_FLOAT;
             curve.SampleDesc.Count = 1;
@@ -8848,25 +8885,48 @@ void PlayerVideoRenderer::SetHdrMetadata() noexcept {
 // mapping, so the failure mode is "as before" rather than "wrong picture".
 bool PlayerVideoRenderer::BuildDynamicToneSettings(const HdrDynamicMetadata& metadata,
     DynamicShaderSettings& settings, std::array<float, kDynamicCurveLutWidth *
-        kHdrMaxProcessingWindows>& curves) noexcept {
+        kDynamicCurveLutRows>& curves, std::uint32_t pictureWidth,
+    std::uint32_t pictureHeight, float displayPeakNits, bool hdrOutput,
+    std::uint32_t* toneFeatureFlags) noexcept {
     settings = DynamicShaderSettings{};
+    if (toneFeatureFlags != nullptr) *toneFeatureFlags = 0;
     if ((!d3d12_ && (!dynamicCurveBuilt_ || dynamicConstants_ == nullptr || !dynamicCurveView_)) ||
         metadata.windowCount == 0 ||
-        metadata.kind == HdrMetadataKind::None) {
+        metadata.kind != HdrMetadataKind::Hdr10Plus) {
         return false;
     }
     // A stream whose metadata was rejected carries no usable curve; stay on the
     // static path rather than applying a degenerate mapping.
     if (IsBlockingDegrade(metadata.degrade)) return false;
 
+    // Nominal targeted display peak T (stage-2 source range). When the payload
+    // names no targeted display, fall back to window 0's signal peak.
+    const float nominalT = metadata.hasTargetedDisplay && metadata.targetedDisplayNits > 0.0f
+        ? std::clamp(metadata.targetedDisplayNits, 1.0f, 10000.0f)
+        : std::clamp(metadata.windows[0].signalPeakNits, 1.0f, 10000.0f);
+    const float presentationD = displayPeakNits > 0.0f
+        ? std::clamp(displayPeakNits, 1.0f, 10000.0f) : nominalT;
+
     std::uint32_t built = 0;
+    std::uint32_t featureFlags = FFF3FP_DYNAMIC_TONE_CURVE_APPLIED;
+    std::uint32_t shaderSatFlags = 0;
     for (std::uint32_t index = 0; index < metadata.windowCount &&
         index < kHdrMaxProcessingWindows; ++index) {
         const auto& window = metadata.windows[index];
         HdrToneCurve curve{};
-        if (!HdrToneCurveBuild::BuildFromWindow(window, curve)) break;
-        for (std::uint32_t sample = 0; sample < kDynamicCurveLutWidth; ++sample)
+        if (!HdrToneCurveBuild::BuildFromWindow(window, curve, &metadata, nominalT))
+            break;
+        for (std::uint32_t sample = 0; sample < kDynamicCurveLutWidth; ++sample) {
             curves[index * kDynamicCurveLutWidth + sample] = curve.lut[sample];
+            curves[(index + kHdrMaxProcessingWindows) * kDynamicCurveLutWidth + sample] =
+                curve.saturationGain[sample];
+        }
+        settings.windowInputScale[index] = 1.0f / curve.inputNormalization;
+        settings.windowTargetPeak[index] = curve.targetCurvePeakNits;
+        if (curve.saturationMapping) {
+            shaderSatFlags |= (1u << index);
+            featureFlags |= FFF3FP_DYNAMIC_TONE_SATURATION;
+        }
         ++built;
     }
     // Require every declared window to have produced a curve: applying a curve
@@ -8876,28 +8936,27 @@ bool PlayerVideoRenderer::BuildDynamicToneSettings(const HdrDynamicMetadata& met
 
     settings.enabled = 1;
     settings.windowCount = built;
-    // Stage-2 compression runs from the content's own targeted display onto this
-    // display. When the stream names no targeted display, fall back to the
-    // frame's content peak so the mapping stays bounded.
+    settings.flags = shaderSatFlags;
     settings.sourcePeak = std::clamp(metadata.windows[0].signalPeakNits, 1.0f, 10000.0f);
-    settings.targetPeak = metadata.hasTargetedDisplay && metadata.targetedDisplayNits > 0.0f
-        ? std::clamp(metadata.targetedDisplayNits, 1.0f, 10000.0f)
-        : std::max(settings.sourcePeak, 1.0f);
-    // A transition band keeps adjacent windows from meeting at a hard edge. The
-    // value is a fraction of the normalised frame, so it is resolution
-    // independent. Single-window streams never consult it.
+    settings.targetPeak = nominalT;
+    settings.windowInputScale[3] = nominalT;
+    settings.windowTargetPeak[3] = presentationD;
+    if (built > 1) featureFlags |= FFF3FP_DYNAMIC_TONE_LOCAL_WINDOWS;
+    if (metadata.targetedActualPeak.present)
+        featureFlags |= FFF3FP_DYNAMIC_TONE_TARGETED_ACTUAL_PEAK;
+    if (metadata.masteringActualPeak.present)
+        featureFlags |= FFF3FP_DYNAMIC_TONE_MASTERING_ACTUAL_PEAK;
+    if (hdrOutput) featureFlags |= FFF3FP_DYNAMIC_TONE_HDR_OUTPUT;
+
     settings.windowBlend = built > 1 ? kDynamicWindowBlend : 0.0f;
     const auto write = [](float (&minimum)[2], float (&maximum)[2],
         const HdrProcessingWindow& window) noexcept {
         minimum[0] = window.upperLeftX; minimum[1] = window.upperLeftY;
         maximum[0] = window.lowerRightX; maximum[1] = window.lowerRightY;
     };
-    // Unused slots have to be parked one by one. A slot left at the zero-initialised
-    // rectangle is not "no area": the blend ramps are symmetric about each border, so
-    // a degenerate box at the origin still weighs in -- and its row in the curve LUT
-    // was never filled, because only `built` rows are written into a zeroed array. A
-    // two-window table therefore blended an all-zero curve into the whole picture.
     write(settings.windowMin0, settings.windowMax0, metadata.windows[0]);
+    settings.windowMin0[0] = settings.windowMin0[1] = 0.0f;
+    settings.windowMax0[0] = settings.windowMax0[1] = 1.0f;
     if (built > 1) {
         write(settings.windowMin1, settings.windowMax1, metadata.windows[1]);
     } else {
@@ -8910,6 +8969,34 @@ bool PlayerVideoRenderer::BuildDynamicToneSettings(const HdrDynamicMetadata& met
         settings.windowMin2[0] = settings.windowMin2[1] = 2.0f;
         settings.windowMax2[0] = settings.windowMax2[1] = 3.0f;
     }
+
+    // Picture geometry + elliptical pixel selectors for local windows 1 and 2.
+    const std::uint32_t metaW = metadata.pictureWidth > 1 ? metadata.pictureWidth : pictureWidth;
+    const std::uint32_t metaH = metadata.pictureHeight > 1 ? metadata.pictureHeight : pictureHeight;
+    settings.dynamicLocalInfo[0] = metaW > 1 ? static_cast<float>(metaW) : 1920.0f;
+    settings.dynamicLocalInfo[1] = metaH > 1 ? static_cast<float>(metaH) : 1080.0f;
+    settings.dynamicLocalInfo[2] = built > 1 ? static_cast<float>(metadata.windows[1].overlapProcessOption) : 0.0f;
+    settings.dynamicLocalInfo[3] = 0.0f;
+    constexpr float kPi = 3.14159265358979323846f;
+    auto writeEllipse = [&](float (&posRot)[4], float (&axes)[4],
+        const std::uint32_t index) noexcept {
+        if (index >= built) return;
+        const auto& w = metadata.windows[index];
+        if (!w.hasEllipseSelector || w.ellipseSemiMajorExternal <= 0.0f ||
+            w.ellipseSemiMinorExternal <= 0.0f)
+            return;  // enabledFlag stays 0 -> smooth rectangle weight
+        const float rad = w.ellipseRotationDegrees * kPi / 180.0f;
+        posRot[0] = w.ellipseCenterX; posRot[1] = w.ellipseCenterY;
+        posRot[2] = std::cos(rad); posRot[3] = std::sin(rad);
+        axes[0] = w.ellipseSemiMajorInternal;
+        axes[1] = w.ellipseSemiMajorExternal;
+        axes[2] = w.ellipseSemiMinorExternal;
+        axes[3] = 1.0f;
+        featureFlags |= FFF3FP_DYNAMIC_TONE_ELLIPSE;
+    };
+    writeEllipse(settings.ellipse1PosRot, settings.ellipse1Axes, 1);
+    writeEllipse(settings.ellipse2PosRot, settings.ellipse2Axes, 2);
+    if (toneFeatureFlags != nullptr) *toneFeatureFlags = featureFlags;
     return true;
 }
 
@@ -9240,16 +9327,23 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
     // Same gate as the per-frame path. The scoped SDR screenshot is the one
     // exception: it intentionally runs the SDR tone-map arm on a live HDR chain.
     DynamicShaderSettings dynamicSettings{};
-    std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> dynamicCurves{};
-    const bool useDynamicCurve = (cachedVideoSettings_.transfer == 1 || cachedVideoSettings_.transfer == 2) &&
-        (sdrReadback_ || actualMode_ != FFF3FPColorMode::MapToHdr) &&
-        actualMode_ != FFF3FPColorMode::RawHdrAsSdr &&
-        BuildDynamicToneSettings(hdrState.dynamic, dynamicSettings, dynamicCurves);
+    std::array<float, kDynamicCurveLutWidth * kDynamicCurveLutRows> dynamicCurves{};
+    const std::uint32_t shaderMode = ShaderColorMode();
+    const bool hdrToneOut = shaderMode >= 2u;
+    const float displayPeakD = hdrToneOut
+        ? (hdrState.targetPeakNits > 0.0f ? hdrState.targetPeakNits : 1000.0f)
+        : cachedVideoSettings_.sdrPeak;
+    std::uint32_t dynamicToneFlags = 0;
+    const bool useDynamicCurve = cachedVideoSettings_.transfer == 1 &&
+        shaderMode != 1u &&
+        BuildDynamicToneSettings(hdrState.dynamic, dynamicSettings, dynamicCurves,
+            0, 0, displayPeakD, hdrToneOut, &dynamicToneFlags);
     if (!useDynamicCurve) {
         // Guarded rather than left to short-circuit order: whatever the gate decides,
         // the buffer that reaches the shader has to agree with it.
         dynamicSettings = DynamicShaderSettings{};
         dynamicCurves = {};
+        dynamicToneFlags = 0;
     }
     // Kind-3 rows are additive to whatever the ST 2094 gate decided: a transform
     // can drive the picture with or without a curve in force.
@@ -9267,7 +9361,7 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
         d3d12_->InvalidateBackdrop();
         std::array<D3D12VideoRenderer::UploadPlane, D3D12VideoRenderer::ResourceCount> planes{};
         if (dynamicSettings.enabled) planes[3] = {dynamicCurves.data(), kDynamicCurveLutWidth * sizeof(float),
-            kDynamicCurveLutWidth, kHdrMaxProcessingWindows, 1, DXGI_FORMAT_R32_FLOAT};
+            kDynamicCurveLutWidth, kDynamicCurveLutRows, 1, DXGI_FORMAT_R32_FLOAT};
         if (dynamicSettings.transformEnabled && nativeLut) {
             constexpr auto n = kColorTransformLutResolution;
             planes[4] = {transformLutRgba_.data(), n * 4 * sizeof(float), n, n, n,
@@ -9301,6 +9395,12 @@ void PlayerVideoRenderer::RefreshHdrShaderInputs() noexcept {
         (applied ? dynamicCurveFramesApplied_
             : dynamicCurveFramesRefused_).fetch_add(1, std::memory_order_relaxed);
     }
+    lastDynamicToneFlags_.store(dynamicSettings.enabled != 0 ? dynamicToneFlags : 0u,
+        std::memory_order_relaxed);
+    lastDynamicWindowTargetPeakNits_.store(dynamicSettings.enabled != 0
+        ? static_cast<std::uint32_t>(std::lround(std::clamp(
+            dynamicSettings.windowTargetPeak[0], 0.0f, 10000.0f))) : 0u,
+        std::memory_order_relaxed);
 }
 
 // The planar upload of Render's directYuv arm, extracted verbatim so the CUDA
@@ -9969,16 +10069,21 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     settings.sdrPeak = sdrPeakNits_;
     settings.hdrPeak = settings.transfer == 1 || settings.transfer == 2 ? hdrProcessor_.State().sourcePeakNits : 100.0f;
     sourcePeakNits_ = settings.hdrPeak;
-    // ST 2094 dynamic tone mapping owns the SDR mapping path only. The HDR
-    // (scRGB) path hands linear light to the display unchanged, so a curve there
-    // would double-map; mapToHdr uses per-frame DXGI metadata instead
-    // (SetHdrMetadata).
+    // ST 2094-40 Annex B dynamic mapping applies to SDR, MapToHdr scRGB and
+    // HDR10 PQ outputs for PQ input: Windows SetHDRMetaData only carries static
+    // HDR10 blocks, so applying the dynamic curve inside the player is what
+    // makes HDR10+ take effect on both SDR and HDR displays.
     DynamicShaderSettings dynamicSettings{};
-    std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows> dynamicCurves{};
-    const bool useDynamicCurve = !prepareOnly && (settings.transfer == 1 || settings.transfer == 2) &&
-        actualMode_ != FFF3FPColorMode::MapToHdr &&
-        actualMode_ != FFF3FPColorMode::RawHdrAsSdr &&
-        BuildDynamicToneSettings(hdrState.dynamic, dynamicSettings, dynamicCurves);
+    std::array<float, kDynamicCurveLutWidth * kDynamicCurveLutRows> dynamicCurves{};
+    const bool hdrToneOut = ShaderColorMode() >= 2u;
+    const float displayPeakD = hdrToneOut
+        ? (hdrState.targetPeakNits > 0.0f ? hdrState.targetPeakNits : 1000.0f)
+        : settings.sdrPeak;
+    std::uint32_t dynamicToneFlags = 0;
+    const bool useDynamicCurve = !prepareOnly && settings.transfer == 1 &&
+        ShaderColorMode() != 1u &&
+        BuildDynamicToneSettings(hdrState.dynamic, dynamicSettings, dynamicCurves,
+            uploadWidth, uploadHeight, displayPeakD, hdrToneOut, &dynamicToneFlags);
     // The gate result is applied to the buffer that is actually uploaded, the same way
     // RefreshHdrShaderInputs does it, instead of being computed and dropped: a variable
     // that decides nothing reads like a gate that is not enforced (and is what the
@@ -9986,6 +10091,7 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
     if (!useDynamicCurve) {
         dynamicSettings = DynamicShaderSettings{};
         dynamicCurves = {};
+        dynamicToneFlags = 0;
     }
     // Upload unconditionally so the GPU state never keeps a previous frame's
     // curve when this frame has none: the buffer and texture are bound on every
@@ -10087,7 +10193,7 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
             }
         }
         if (dynamicSettings.enabled) nativePlanes[3] = {dynamicCurves.data(), kDynamicCurveLutWidth * sizeof(float),
-            kDynamicCurveLutWidth, kHdrMaxProcessingWindows, 1, DXGI_FORMAT_R32_FLOAT};
+            kDynamicCurveLutWidth, kDynamicCurveLutRows, 1, DXGI_FORMAT_R32_FLOAT};
         if (dynamicSettings.transformEnabled && nativeLut) {
             constexpr auto n = kColorTransformLutResolution;
             nativePlanes[4] = {nativeLut->curveLut, n * 3 * sizeof(float), n, n, n, DXGI_FORMAT_R32G32B32_FLOAT};
@@ -10125,6 +10231,14 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
             dynamicSettings.transformEnabled != 0;
         (applied ? dynamicCurveFramesApplied_
             : dynamicCurveFramesRefused_).fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!prepareOnly) {
+        lastDynamicToneFlags_.store(dynamicSettings.enabled != 0 ? dynamicToneFlags : 0u,
+            std::memory_order_relaxed);
+        lastDynamicWindowTargetPeakNits_.store(dynamicSettings.enabled != 0
+            ? static_cast<std::uint32_t>(std::lround(std::clamp(
+                dynamicSettings.windowTargetPeak[0], 0.0f, 10000.0f))) : 0u,
+            std::memory_order_relaxed);
     }
     settings.paperWhite = EffectivePaperWhiteNits();
     settings.targetPeak = hdrState.targetPeakNits;
@@ -12318,6 +12432,12 @@ bool PlayerVideoRenderer::WantsScRgbPresentationPath(const std::uint32_t bitDept
 }
 float PlayerVideoRenderer::SourcePeakNits() const noexcept { return sourcePeakNits_; }
 HdrFrameState PlayerVideoRenderer::HdrState() const noexcept { return hdrProcessor_.State(); }
+std::uint32_t PlayerVideoRenderer::DynamicToneMappingFlags() const noexcept {
+    return lastDynamicToneFlags_.load(std::memory_order_relaxed);
+}
+std::uint32_t PlayerVideoRenderer::DynamicWindowTargetPeakNits() const noexcept {
+    return lastDynamicWindowTargetPeakNits_.load(std::memory_order_relaxed);
+}
 HdrFrameState PlayerVideoRenderer::StreamHdrState() const noexcept { return hdrProcessor_.StreamState(); }
 HdrSourceColor PlayerVideoRenderer::FrameSourceColor() const noexcept { return hdrProcessor_.SourceColor(); }
 bool PlayerVideoRenderer::IsHdrSourceStream() const noexcept { return hdrProcessor_.IsHdrSourceStream(); }

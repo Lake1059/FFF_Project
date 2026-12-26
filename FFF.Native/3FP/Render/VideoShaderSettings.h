@@ -2,6 +2,7 @@
 
 #include "3FP/Hdr/HdrToneCurve.h"
 
+#include <cstddef>
 #include <cstdint>
 
 // CPU mirrors of the shared playback HLSL constant buffers.
@@ -31,10 +32,12 @@ static_assert(sizeof(VideoShaderSettings) == 128);
 // samples the table with normalised coordinates, so a mismatch would rescale
 // the tone curve silently instead of failing.
 inline constexpr std::uint32_t kDynamicCurveLutWidth = kHdrToneCurveLutSize;
-// The pixel shader divides a window's row number by a literal 3.0 to centre it in
-// the LUT's rows, so the two have to stay equal.
-static_assert(kHdrMaxProcessingWindows == 3,
-    "SampleCurve's row centring hardcodes the window count");
+// CurveLut layout: rows 0..2 hold F_N(s) for windows 0..2, rows 3..5 hold the
+// B.5 saturation gain f_SCSM(s) for windows 0..2. The HLSL divides row centres
+// by the literal 6.0 and texel x by (1023+0.5)/1024; pinned below.
+inline constexpr std::uint32_t kDynamicCurveLutRows = 2 * kHdrMaxProcessingWindows;
+static_assert(kDynamicCurveLutRows == 6 && kHdrToneCurveLutSize == 1024,
+    "HLSL SampleCurveRow hardcodes 1024 texels and 6 rows");
 
 // Half-width of the cross-window transition band, in normalised frame units.
 // Only consulted for multi-window ST 2094 streams.
@@ -54,7 +57,19 @@ inline constexpr float kDynamicWindowBlend = 0.05f;
 //   row 6: outputMatrixRows[0][0..2], pad             (16)
 //   row 7: outputMatrixRows[1][0..2], pad             (16)
 //   row 8: outputMatrixRows[2][0..2], pad             (16)
+//   row 9: windowInputScale[0..3]                     (16)
+//   row 10: windowTargetPeak[0..3]                    (16)
+//   row 11: dynamicLocalInfo[0..3]                    (16)
+//   row 12: ellipse1PosRot[0..3]                      (16)
+//   row 13: ellipse1Axes[0..3]                        (16)
+//   row 14: ellipse2PosRot[0..3]                      (16)
+//   row 15: ellipse2Axes[0..3]                        (16)
+// Total 256 B == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT (the D3D12
+// backend places b2 at ConstantStride and b3 at 2*ConstantStride, so exceeding
+// 256 bytes would overwrite neighbouring constant buffers). Also HLSL cbuffer
+// registers are 16-byte rows, so this must never grow past 16 rows.
 struct DynamicShaderSettings {
+    // flags bits 0..2: window 0..2 applies B.5 saturation mapping in the shader.
     std::uint32_t enabled = 0, windowCount = 1, flags = 0;
     float windowBlend = 0.0f;
     float sourcePeak = 0.0f, targetPeak = 0.0f;
@@ -78,9 +93,28 @@ struct DynamicShaderSettings {
     // 1 and 2 by one float each. sizeof is 144 either way, so only
     // tools/check_shader_cbuffer_layout.py can tell the two apart.
     float outputMatrixRows[3][4] = {};
+    // Rows 9..15: ST 2094-40 Annex B window curve scale factors and local pixel
+    // selectors. Rows 0..8 above are untouched in offset and meaning.
+    float windowInputScale[4] = {};   // xyz = 1/S_norm per window, w = nominal TML T (nits)
+    float windowTargetPeak[4] = {};   // xyz = per-window TP_w (nits), w = display peak D (nits)
+    float dynamicLocalInfo[4] = {};   // xy = picture W/H (px), z = overlapOption, w = 0
+    float ellipse1PosRot[4] = {};     // xy = centre (px), z = cos(theta), w = sin(theta)
+    float ellipse1Axes[4] = {};       // x = a1, y = a2, z = b2, w = ellipse on/off (1/0)
+    float ellipse2PosRot[4] = {};
+    float ellipse2Axes[4] = {};
 };
-static_assert(sizeof(DynamicShaderSettings) == 144,
-    "DynamicShaderSettings must stay in lockstep with the HLSL DynamicSettings cbuffer");
+static_assert(sizeof(DynamicShaderSettings) == 256,
+    "DynamicShaderSettings must be 16 float4 rows and fit one 256B D3D12 constant slot");
+static_assert(offsetof(DynamicShaderSettings, transformEnabled) == 80 &&
+    offsetof(DynamicShaderSettings, outputMatrixRows) == 96 &&
+    offsetof(DynamicShaderSettings, windowInputScale) == 144 &&
+    offsetof(DynamicShaderSettings, windowTargetPeak) == 160 &&
+    offsetof(DynamicShaderSettings, dynamicLocalInfo) == 176 &&
+    offsetof(DynamicShaderSettings, ellipse1PosRot) == 192 &&
+    offsetof(DynamicShaderSettings, ellipse1Axes) == 208 &&
+    offsetof(DynamicShaderSettings, ellipse2PosRot) == 224 &&
+    offsetof(DynamicShaderSettings, ellipse2Axes) == 240,
+    "DynamicShaderSettings field offsets must match HLSL DynamicSettings rows");
 
 // Optional auxiliary-layer composition, bound as its own constant buffer (b3) so
 // the b0 and b2 layouts stay bit-identical to the single-stream path. The

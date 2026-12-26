@@ -70,7 +70,7 @@ Friend Module 外部模块ABI回归
         ' size 对齐：
         检查整数("config 112 B", Marshal.SizeOf(Of 原生播放器配置)(), 112)
         检查整数("pacing 80 B", Marshal.SizeOf(Of 原生呈现节律状态)(), 80)
-        检查整数("snapshot 616 B", Marshal.SizeOf(Of 原生播放器快照)(), 616)
+        检查整数("snapshot 624 B", Marshal.SizeOf(Of 原生播放器快照)(), 624)
         检查整数("imageInfo 64 B", Marshal.SizeOf(Of 原生图片信息)(), 64)
         检查整数("pixelProbe 48 B", Marshal.SizeOf(Of 原生视频像素探针)(), 48)
         检查整数("audioPeak 80 B", Marshal.SizeOf(Of 原生音频峰值)(), 80)
@@ -109,6 +109,8 @@ Friend Module 外部模块ABI回归
         检查整数("snap.decodeSkipRung offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧档位))), 604)
         检查整数("snap.decodeSkipReason offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧原因))), 608)
         检查整数("snap.dynamicMetadataAppVersion offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.动态HDR元数据应用版本))), 612)
+        检查整数("snap.dynamicToneMappingFlags offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.动态色调映射特性))), 616)
+        检查整数("snap.dynamicWindowTargetPeakNits offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.动态窗口目标曲线峰值尼特))), 620)
 
         ' imageInfo：
         检查整数("imgInfo.frameCount offset", CInt(Marshal.OffsetOf(Of 原生图片信息)(NameOf(原生图片信息.帧数))), 8)

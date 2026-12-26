@@ -50,7 +50,7 @@ Public NotInheritable Class 播放器会话
     ''' <summary>快照自己的版本，须与 PlayerSession.cpp 的 SnapshotVersion 同步。</summary>
     ''' <remarks>与 期望API版本 是两个独立的门，都是严格相等：导出面只追加所以 API 轴很少动，
     ''' 快照结构追加字段时版本独立递增。当前宿主请求完整布局，创建时校验此版本。</remarks>
-    Friend Const 原生播放器快照版本 As UInteger = 25UI
+    Friend Const 原生播放器快照版本 As UInteger = 26UI
 
     Public Sub New(配置 As 播放器配置)
         ArgumentNullException.ThrowIfNull(配置)

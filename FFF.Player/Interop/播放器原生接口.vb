@@ -261,9 +261,24 @@ Friend Structure 原生播放器快照
     Public 解码跳帧原因 As UInteger
     ' ST 2094-40 应用版本（0=早期版，1=现行 HDR10+ 载荷，CTA-861-H 固定写 1）；
     ' 0xFF 表示当前帧没有 HDR10+ 元数据（SDR/HLG/Vivid/外部注入）。
-    ' 复用 decodeSkipReason 之后的 4 字节尾填充，结构大小仍为 616 B。
+    ' 复用 decodeSkipReason 之后的 4 字节尾填充。
     Public 动态HDR元数据应用版本 As UInteger
+    ' 片内动态映射实际生效特性位（原生动态色调映射特性.*）与窗口 0 曲线目标峰值（cd/m²）。
+    ' 仅有元数据但回退静态映射时特性位为 0；结构大小 624 B（SnapshotVersion=26）。
+    Public 动态色调映射特性 As UInteger
+    Public 动态窗口目标曲线峰值尼特 As UInteger
 End Structure
+
+''' <summary>与 FFF.Player.Api.h 的 FFF3FP_DYNAMIC_TONE_* 宏一一对应。</summary>
+Friend Module 原生动态色调映射特性
+    Public Const 曲线已应用 As UInteger = &H1UI
+    Public Const 局部窗口 As UInteger = &H2UI
+    Public Const 目标实际峰值表 As UInteger = &H4UI
+    Public Const 母版实际峰值表 As UInteger = &H8UI
+    Public Const 饱和度映射 As UInteger = &H10UI
+    Public Const 椭圆选择器 As UInteger = &H20UI
+    Public Const HDR输出映射 As UInteger = &H40UI
+End Module
 
 <StructLayout(LayoutKind.Sequential)>
 Friend Structure 原生图片信息

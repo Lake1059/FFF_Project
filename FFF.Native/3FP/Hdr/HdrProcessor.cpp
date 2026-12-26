@@ -235,10 +235,12 @@ bool BuildInjectedWindow(const FFF3FPHdrMetadataWindow& source,
         return true;
     }
 
+    // ST 2094-40 8.7.4: knee in [0,1]^2; anchors are Bezier control-point
+    // ordinates forming the control polygon [0, P1..Pm, 1], so monotonicity is
+    // measured from P0 = 0 and m = 0 (straight knee -> (1,1)) is valid.
     if (!std::isfinite(source.kneePointX) || !std::isfinite(source.kneePointY) ||
-        source.kneePointX < 0.0f || source.kneePointX >= 1.0f ||
-        source.kneePointY < 0.0f || source.kneePointY > 1.0f ||
-        source.kneePointY > source.kneePointX + 1.0e-4f) {
+        source.kneePointX < 0.0f || source.kneePointX > 1.0f ||
+        source.kneePointY < 0.0f || source.kneePointY > 1.0f) {
         return false;
     }
     window.kneePointX = source.kneePointX;
@@ -246,32 +248,15 @@ bool BuildInjectedWindow(const FFF3FPHdrMetadataWindow& source,
     window.toneMappingPresent = true;
 
     if (source.numCurveAnchors > kHdrMaxBezierAnchors) return false;
-    float previous = source.kneePointY;
+    float previous = 0.0f;
     for (std::uint32_t index = 0; index < source.numCurveAnchors; ++index) {
         const auto value = source.curveAnchors[index];
-        // Ascending and in range: a non-monotone anchor list cannot describe a
-        // tone curve, and silently accepting it would produce banding.
         if (!std::isfinite(value) || value < 0.0f || value > 1.0f) return false;
-        if (value < previous) return false;
+        if (value + 1.0e-6f < previous) return false;
         previous = value;
         window.bezierAnchors[index] = value;
     }
     window.bezierAnchorCount = source.numCurveAnchors;
-    if (source.numCurveAnchors == 0) {
-        window.toneMappingPresent = false;
-        if (degrade == HdrMetadataDegrade::None)
-            degrade = HdrMetadataDegrade::TooFewAnchors;
-    } else if (previous <= source.kneePointY) {
-        // Anchors are validated non-decreasing from the knee, so this fires exactly
-        // when the declared curve never rises above it: a flat line. Every Bezier
-        // segment then has both endpoints and both slopes at zero, which maps the
-        // whole signal range to 0 -- with a typical 11 to 12 anchor preset that is
-        // about 91% of the 256-row curve texture. The bitstream parser keeps its own
-        // tolerance (shipped HDR10+ legitimately uses the no-curve shape above);
-        // this gate is on the host-supplied API, which already promises a malformed
-        // entry is rejected rather than applied.
-        return false;
-    }
     return true;
 }
 }
@@ -449,7 +434,9 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
         // Full ST 2094-40 extraction: the window curve parameters (knee, bezier
         // anchors, distribution) drive the tone mapping; maxscl only bounds the
         // peak. maxscl is *linearized* RGB, so nits = value * 10000.
-        next.dynamic = HdrMetadataParse::FromHdr10Plus(*plus);
+        next.dynamic = HdrMetadataParse::FromHdr10Plus(*plus,
+            frame->width > 0 ? static_cast<std::uint32_t>(frame->width) : 0u,
+            frame->height > 0 ? static_cast<std::uint32_t>(frame->height) : 0u);
         next.dynamic.serial = frameState_.dynamic.kind == HdrMetadataKind::Hdr10Plus
             ? frameState_.dynamic.serial + 1 : 1;
         if (const auto peak = ValidPeak(next.dynamic.windows[0].signalPeakNits);
@@ -529,6 +516,11 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
         next.sourcePeakNits = std::clamp(next.sourcePeakNits,
             std::max(1.0f, paperWhiteNits), 10000.0f);
     }
+    // ST 2086 mastering peak MML is needed by B.5 saturation mapping on fresh,
+    // held and injected HDR10+ frames alike (applied after all of them above).
+    if (next.dynamic.kind == HdrMetadataKind::Hdr10Plus)
+        next.dynamic.masteringDisplayMaxNits =
+            next.staticMetadata.maximumMasteringLuminanceNits;
     if (!injectedActive_) lastUninjectedState_ = next;
     if (!injectedActive_) haveUninjectedState_ = true;
     frameState_ = next;

@@ -1,71 +1,82 @@
 #pragma once
 
-// ST 2094-40 tone-mapping function reconstruction.
+// ST 2094-40 tone-mapping function reconstruction (8.7.4 + Annex B).
 //
-// What the spec gives us
-// ----------------------
-// For each processing window ST 2094-40 encodes a curve as:
-//   * a linear segment from (0,0) to (knee_point_x, knee_point_y), and
-//   * a curved segment from the knee to (1,1), described by
-//     num_bezier_curve_anchors intermediate anchor values.
+// Exact 8.7.4 curve, not a PCHIP approximation
+// --------------------------------------------
+// ST 2094-40 8.7.4 specifies the normalised curve F_N(s) exactly:
+//   * control points of the degree-N Bezier curve B_N are [0, P1..Pm, 1]
+//     with N = m + 1 (m = num_bezier_curve_anchors, 0..15), evaluated by
+//     de Casteljau's algorithm -- anchors are CONTROL points, not (y, x)
+//     interpolation samples at uniform x positions;
+//   * if Ks >= 1 or s < Ks:        F_N(s) = KF * s / Ks;
+//   * otherwise (including Ks=0):  t = (s - Ks) / (1 - Ks),
+//                                  F_N(s) = KF + (1 - KF) * B_N(t).
+// Three special cases follow directly: Ks = 0 bends from (0, KF) along B_N,
+// Ks = 1 is the straight line KF * s, and m = 0 is the straight line from
+// (Ks, KF) to (1, 1). Monotonicity holds whenever 0 <= P1 <= ... <= Pm <= 1
+// because Bezier curves preserve the control polygon's monotonicity.
 //
-// The spec does NOT mandate how the receiver interpolates the anchors, so the
-// method is a receiver choice. This file implements one and documents why.
-//
-// Why monotone cubic Hermite (PCHIP)
-// ----------------------------------
-// A tone-mapping function must be monotonically non-decreasing: any overshoot
-// inverts local contrast and reads as banding or ringing. An ordinary cubic
-// spline through the same anchors can overshoot; PCHIP cannot, by construction
-// (its slopes are harmonic means that vanish at sign changes). It also needs no
-// iteration and no linear solve, so it is cheap and easy to test.
-//
-// Why the curve is evaluated into a LUT on the CPU
-// ------------------------------------------------
-// Evaluating PCHIP per pixel would mean a segment search plus a branch per
-// pixel. Baking the window curves into a small 1-D table once per frame keeps
-// the shader to a single interpolation, and -- more importantly -- makes the
-// reconstruction verifiable by unit tests without a GPU.
+// Why bake into a CPU LUT
+// -----------------------
+// Evaluating de Casteljau (up to 17 control points) plus the logarithmic
+// saturation gain per pixel per window in the pixel shader would be costly.
+// Instead we bake both F_N(s) and B.5.3 saturation gain f_SCSM(s) into
+// 1024-entry float tables once per frame, shared by the D3D11 and D3D12 paths.
 
 #include "3FP/Hdr/HdrDynamicMetadata.h"
 
 #include <cstdint>
 
-/// Table resolution. SDR presentation resolves to 8/10-bit output, for which
-/// 256 entries leave the quantisation step far below one output code.
-inline constexpr std::uint32_t kHdrToneCurveLutSize = 256;
+/// Table resolution. 1024 entries keep linear-interpolation error of the
+/// rational Bezier slope well below 10-bit SDR/HDR code quantisation.
+inline constexpr std::uint32_t kHdrToneCurveLutSize = 1024;
 
-/// One reconstructed window curve.
+/// One reconstructed window curve plus its Annex B input/output scale factors.
 struct HdrToneCurve {
-    /// Identity mapping: y = x. Used whenever no usable metadata curve exists,
-    /// so callers always have a valid table to bind.
+    /// Identity mapping: y = x. Used whenever no usable metadata curve exists.
     bool identity = true;
-    /// Reconstructed curve sampled uniformly over x in [0,1].
-    /// lut[i] corresponds to x = i / (kHdrToneCurveLutSize - 1).
+    /// Reconstructed F_N(s) sampled uniformly over s in [0,1]:
+    /// lut[i] = F_N(i / (kHdrToneCurveLutSize - 1)).
     float lut[kHdrToneCurveLutSize] = {};
+    /// B.5.3 saturation gain f_SCSM(s) at the same s samples (1.0 when B.5 is
+    /// not applied). Only sampled when saturationMapping is true.
+    float saturationGain[kHdrToneCurveLutSize] = {};
+    bool saturationMapping = false;
+    /// B.3 S_norm: input normalisation divisor as a 0..1 linear RGB fraction
+    /// (1.0 = 10000 cd/m^2), so rgb01 / S_norm normalises to the curve's input.
+    float inputNormalization = 0.0f;
+    /// Window curve's output peak TP_w in cd/m^2: TML (times targeted actual
+    /// peak table factor at this window's statistics when present). Multiplying
+    /// the normalised Annex B output by TP_w yields linear nits on the targeted
+    /// display.
+    float targetCurvePeakNits = 0.0f;
     float kneePointX = 0.0f;
     float kneePointY = 0.0f;
 };
 
 namespace HdrToneCurveBuild {
 
-/// Fill `curve` with the identity mapping.
+/// Fill `curve` with the identity mapping (and unit saturation gain).
 void BuildIdentity(HdrToneCurve& curve) noexcept;
 
-/// Reconstruct the tone-mapping curve of one ST 2094-40 window.
-///
-/// Returns false when the window carries no usable curve (tone_mapping_flag
-/// clear, no anchors, malformed knee/anchors); in that case `curve` is left as
-/// the identity and the caller must stay on its previous mapping path.
-///
-/// The anchors are assumed to be validated and monotone as produced by
-/// HdrMetadataParse; this function re-checks monotonicity and fails rather than
-/// emitting a non-monotone table.
-bool BuildFromWindow(const HdrProcessingWindow& window, HdrToneCurve& curve) noexcept;
+/// Exact ST 2094-40 8.7.4 F_N(s), s and return value in [0,1]. Never allocates.
+float EvaluateToneCurve(float kneeX, float kneeY, const float* anchors,
+    std::uint32_t anchorCount, float s) noexcept;
 
-/// Evaluate the monotone Hermite interpolant at an arbitrary x in [0,1].
-/// Exposed so unit tests can check monotonicity and endpoint exactness at
-/// points between LUT samples.
-float EvaluateCurve(const HdrProcessingWindow& window, float x) noexcept;
+/// Evaluate the window's 8.7.4 curve at normalised input s in [0,1].
+float EvaluateCurve(const HdrProcessingWindow& window, float s) noexcept;
+
+/// Reconstruct one ST 2094-40 window's curve, input normalisation, output
+/// peak and optional B.5 saturation gains.
+///
+/// `metadata` supplies the actual-peak tables and ST 2086 mastering peak MML
+/// (may be nullptr for standalone curve tests). `targetedNominalNits` is the
+/// nominal targeted display peak T (nits). Returns false when the window has
+/// no usable curve or a zero/invalid normalisation, leaving `curve` as the
+/// identity; callers must then stay on their previous static path.
+bool BuildFromWindow(const HdrProcessingWindow& window, HdrToneCurve& curve,
+    const HdrDynamicMetadata* metadata = nullptr,
+    float targetedNominalNits = 0.0f) noexcept;
 
 }  // namespace HdrToneCurveBuild

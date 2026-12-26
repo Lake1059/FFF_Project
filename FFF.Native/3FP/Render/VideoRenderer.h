@@ -489,6 +489,11 @@ public:
     bool IsWideGamutSource() const noexcept;
     float SourcePeakNits() const noexcept;
     HdrFrameState HdrState() const noexcept;
+    // Last dynamic tone-mapping upload that actually reached the shader:
+    // FFF3FP_DYNAMIC_TONE_* bitmask and window 0's curve output peak (nits).
+    // Zero when the static path is in force (honest fallback reporting).
+    std::uint32_t DynamicToneMappingFlags() const noexcept;
+    std::uint32_t DynamicWindowTargetPeakNits() const noexcept;
     // Stream declaration counterpart of HdrState(): never changes per frame.
     HdrFrameState StreamHdrState() const noexcept;
     // Colour tags the most recently decoded frame declared (see HdrProcessor).
@@ -889,7 +894,10 @@ private:
     // metadata. Returns false to leave the shader on its original path.
     bool BuildDynamicToneSettings(const HdrDynamicMetadata& metadata,
         DynamicShaderSettings& settings,
-        std::array<float, kDynamicCurveLutWidth * kHdrMaxProcessingWindows>& curves) noexcept;
+        std::array<float, kDynamicCurveLutWidth * kDynamicCurveLutRows>& curves,
+        std::uint32_t pictureWidth = 0, std::uint32_t pictureHeight = 0,
+        float displayPeakNits = 0.0f, bool hdrOutput = false,
+        std::uint32_t* toneFeatureFlags = nullptr) noexcept;
     // Fill the kind-3 (caller-supplied colour transform) rows of `settings` and
     // upload the 3-D LUT when the table changed. Returns true when a transform
     // is in force for this frame; the b2 rows stay zero otherwise. Call with the
@@ -1055,6 +1063,8 @@ private:
     // block change; there is no way to read the block atomically.
     std::atomic<std::uint64_t> dynamicCurveFramesApplied_{ 0 };
     std::atomic<std::uint64_t> dynamicCurveFramesRefused_{ 0 };
+    std::atomic<std::uint32_t> lastDynamicToneFlags_{ 0 };
+    std::atomic<std::uint32_t> lastDynamicWindowTargetPeakNits_{ 0 };
     std::atomic<std::uint64_t> hdrMetaDataCalls_{ 0 };
     std::atomic<std::uint64_t> hdrMetaDataSuppressed_{ 0 };
     std::atomic<std::uint32_t> signaledMaxMastering_{ 0 };

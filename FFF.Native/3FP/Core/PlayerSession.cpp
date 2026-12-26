@@ -261,7 +261,7 @@ constexpr std::int64_t TicksPerSecond = 10'000'000;
 // 23 -> 24: FFF3FPSnapshot gained decodeSkipRung/decodeSkipReason at its tail.
 // A v23 host still gets its 608-byte layout through the bounded previous-layout
 // read; it simply cannot see the skip state.
-constexpr std::uint32_t SnapshotVersion = 25;
+constexpr std::uint32_t SnapshotVersion = 26;
 constexpr std::uint32_t SnapshotPreviousVersion = 23;
 constexpr std::uint32_t SnapshotPreviousSize = 608;
 constexpr std::uint32_t SnapshotPrefixVersion = 21;
@@ -832,7 +832,8 @@ std::size_t VideoFrameQueueLimit(const std::deque<AVFrame*>& queue,
 // per-frame metadata diagnostics and the external transform path are live
 // readouts of the renderer state.
 void ApplyHdrState(FFF3FPSnapshot& snapshot, const HdrFrameState& stream,
-    const HdrFrameState& frame) noexcept {
+    const HdrFrameState& frame, std::uint32_t dynamicToneMappingFlags = 0,
+    std::uint32_t dynamicWindowTargetPeakNits = 0) noexcept {
     const auto toUnsigned = [](const float value, const float scale = 1.0f) {
         if (!std::isfinite(value) || value <= 0.0f) return 0u;
         return static_cast<std::uint32_t>(std::lround(std::min(
@@ -866,6 +867,8 @@ void ApplyHdrState(FFF3FPSnapshot& snapshot, const HdrFrameState& stream,
         toUnsigned(frame.dynamic.targetedDisplayNits);
     snapshot.dynamicMetadataApplicationVersion =
         static_cast<std::uint32_t>(frame.dynamic.applicationVersion);
+    snapshot.dynamicToneMappingFlags = dynamicToneMappingFlags;
+    snapshot.dynamicWindowTargetPeakNits = dynamicWindowTargetPeakNits;
 }
 
 bool ReadLeb128(const std::uint8_t* data, const std::size_t size,
@@ -5319,7 +5322,7 @@ FFFResult PlayerSession::SetInjectedHdrMetadata(
     // FFF3FP_GetHdrMetadataSource reads the processor, not the snapshot.
     if (result == FFFResult::Success)
         Enqueue([this] {
-            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState(), videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
             PublishSnapshot();
         });
     return result;
@@ -5328,7 +5331,7 @@ FFFResult PlayerSession::SetInjectedHdrMetadata(
 FFFResult PlayerSession::ClearInjectedHdrMetadata() noexcept {
     videoRenderer_.ClearInjectedHdrMetadata();
     Enqueue([this] {
-        ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+        ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState(), videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
         PublishSnapshot();
     });
     return FFFResult::Success;
@@ -5346,7 +5349,7 @@ FFFResult PlayerSession::SetDynamicMetadata(
     // ST 2094 diagnostics refresh on the session thread.
     if (result == FFFResult::Success)
         Enqueue([this] {
-            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState(), videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
             PublishSnapshot();
         });
     return result;
@@ -5355,7 +5358,7 @@ FFFResult PlayerSession::SetDynamicMetadata(
 FFFResult PlayerSession::ClearDynamicMetadata(const std::uint32_t kind) noexcept {
     videoRenderer_.ClearDynamicMetadata(kind);
     Enqueue([this] {
-        ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+        ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState(), videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
         PublishSnapshot();
     });
     return FFFResult::Success;
@@ -7559,12 +7562,12 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
         if (videoStream_ >= 0 && rawStill_ != nullptr) {
             snapshot_.videoWidth = rawStill_->OutputWidth();
             snapshot_.videoHeight = rawStill_->OutputHeight();
-            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState(), videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
         }
         else if (videoStream_ >= 0) {
             snapshot_.videoWidth = tileGrid_ ? tileGridWidth_ : videoDecoder_->width;
             snapshot_.videoHeight = tileGrid_ ? tileGridHeight_ : videoDecoder_->height;
-            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+            ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState(), videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
         }
         else if (coverArtFrame_ != nullptr) { snapshot_.videoWidth = coverArtFrame_->width; snapshot_.videoHeight = coverArtFrame_->height; snapshot_.isHdrSource = 0; }
         // Downgrade only if HDR/wide-gamut output is unachievable; EnsureSwapChain
@@ -11868,7 +11871,7 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     snapshot_.actualColorMode = videoRenderer_.ActualColorMode();
     snapshot_.sourcePeakNits = static_cast<std::uint32_t>(std::lround(videoRenderer_.SourcePeakNits()));
     const auto frameHdrState = videoRenderer_.HdrState();
-    ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), frameHdrState);
+    ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), frameHdrState, videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
     if (frameHdrState.dynamic.degrade != HdrMetadataDegrade::None) {
         const char* degradeName = "未知原因";
         switch (frameHdrState.dynamic.degrade) {
@@ -14002,7 +14005,7 @@ void PlayerSession::DoSelectStream(const std::int32_t index, const bool video) n
         CacheStreamSideDataFromStream(format_->streams[index]);
         snapshot_.selectedVideoStream = index;
         videoRenderer_.ConfigureHdrStream(format_->streams[index]->codecpar);
-        ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+        ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState(), videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
         framePtsIndex_.clear(); framePtsIndexBase_ = 0; rebuildingFrameIndex_ = false;
         seekIndexKeyframePts_ = AV_NOPTS_VALUE; rebuildPacketIndex_ = false;
         // The sidecar is keyed to the previous video stream's packet offsets.
@@ -15006,6 +15009,15 @@ void PlayerSession::RebuildMediaInfo() noexcept {
                 hdr.dynamic.applicationVersion != 0xFF) {
                 json << ",\"hdr10PlusApplicationVersion\":"
                      << static_cast<std::uint32_t>(hdr.dynamic.applicationVersion);
+            }
+            if (isCurrentVideoStream) {
+                // Live shader-applied dynamic mapping features (curve, local
+                // windows, ellipse selector, actual-peak tables, saturation).
+                // Distinct from stream-level metadata presence above.
+                json << ",\"hdr10PlusToneMappingFlags\":"
+                     << videoRenderer_.DynamicToneMappingFlags()
+                     << ",\"hdr10PlusWindowCurvePeakNits\":"
+                     << videoRenderer_.DynamicWindowTargetPeakNits();
             }
             if (masteringData != nullptr && masteringData->size >= sizeof(AVMasteringDisplayMetadata)) {
                 const auto* mastering = reinterpret_cast<const AVMasteringDisplayMetadata*>(masteringData->data);

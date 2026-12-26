@@ -7,6 +7,7 @@ extern "C" {
 #include <libavutil/rational.h>
 }
 
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -40,6 +41,31 @@ bool RationalUnitTolerant(const AVRational value, float& out) noexcept {
     return true;
 }
 
+/// Parse one optional 25x25-capped actual-peak table. Malformed or absent
+/// tables simply stay present=false (an optional refinement, never a reason to
+/// reject the window's tone curve).
+void ParseActualPeakTable(const std::uint8_t flag, const std::uint8_t rows,
+    const std::uint8_t cols,
+    const AVRational (&coded)[25][25], HdrActualPeakTable& out) noexcept {
+    out = HdrActualPeakTable{};
+    if (flag == 0 || rows < 2 || rows > 25 || cols < 2 || cols > 25) return;
+    HdrActualPeakTable table{};
+    table.present = true;
+    table.rows = rows;
+    table.cols = cols;
+    for (int r = 0; r < static_cast<int>(rows); ++r) {
+        for (int c = 0; c < static_cast<int>(cols); ++c) {
+            float value = 0.0f;
+            if (!RationalUnitTolerant(coded[r][c], value)) {
+                out = HdrActualPeakTable{};
+                return;
+            }
+            table.values[r * static_cast<int>(cols) + c] = value;
+        }
+    }
+    out = table;
+}
+
 }  // namespace
 
 namespace HdrMetadataParse {
@@ -51,22 +77,30 @@ float LinearizedToNits(const float linearized) noexcept {
     return std::clamp(linearized, 0.0f, 1.0f) * 10000.0f;
 }
 
+float TargetedDisplayCodeToNits(const double code,
+    const std::uint8_t applicationVersion) noexcept {
+    if (!std::isfinite(code) || code <= 0.0) return 0.0f;
+    // libavutil gives the raw 27-bit integer code ({code, 1}). CTA-861-H Table
+    // 170 / keinbonus: version 0 codes above 10000 are 0.0001 cd/m^2 units;
+    // version 0 codes <= 10000 and every version 1+ code are 1 cd/m^2 units.
+    const double nits = (applicationVersion == 0 && code > 10000.0)
+        ? code / 10000.0 : code;
+    if (nits <= 0.0) return 0.0f;
+    return std::clamp(static_cast<float>(nits), 1.0f, 10000.0f);
+}
+
 float TargetedDisplayToNits(const double rationalValue) noexcept {
     if (!std::isfinite(rationalValue) || rationalValue <= 0.0) return 0.0f;
-    // The ST 2094-40 *bitstream* carries this in units of 0.0001 cd/m^2, but
-    // libavutil normalises it while parsing the SEI: for the FATE HDR10+ vector
-    // ffprobe reports `targeted_system_display_maximum_luminance=400/1`, i.e.
-    // 400 cd/m^2 already. Scaling by 10000 a second time yields 4,000,000, which
-    // the clamp below would silently saturate to 10000 -- a plausible-looking
-    // wrong answer, which is why this is verified against ffprobe rather than
-    // against the header text alone.
     return std::clamp(static_cast<float>(rationalValue), 1.0f, 10000.0f);
 }
 
-HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
+HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus,
+    const std::uint32_t pictureWidth, const std::uint32_t pictureHeight) noexcept {
     HdrDynamicMetadata result{};
     result.kind = HdrMetadataKind::Hdr10Plus;
     result.applicationVersion = plus.application_version;
+    result.pictureWidth = pictureWidth;
+    result.pictureHeight = pictureHeight;
 
     // ---- window count -----------------------------------------------------
     // Spec: 1..3. Anything else is non-conforming; keep the sample usable by
@@ -79,11 +113,31 @@ HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
     result.windowCount = count;
 
     // ---- targeted system display luminance --------------------------------
-    if (const auto targeted = av_q2d(plus.targeted_system_display_maximum_luminance);
-        std::isfinite(targeted) && targeted > 0.0) {
-        result.targetedDisplayNits = TargetedDisplayToNits(targeted);
+    // libavutil hands over {raw27BitCode, 1}, not pre-divided by 10000.
+    double targetedCode = 0.0;
+    if (RationalToDouble(plus.targeted_system_display_maximum_luminance, targetedCode) &&
+        targetedCode > 0.0) {
+        result.targetedDisplayNits = TargetedDisplayCodeToNits(
+            targetedCode, plus.application_version);
         result.hasTargetedDisplay = result.targetedDisplayNits > 0.0f;
     }
+
+    // ---- actual-peak luminance tables (v0 profile features) ---------------
+    ParseActualPeakTable(
+        plus.targeted_system_display_actual_peak_luminance_flag,
+        plus.num_rows_targeted_system_display_actual_peak_luminance,
+        plus.num_cols_targeted_system_display_actual_peak_luminance,
+        plus.targeted_system_display_actual_peak_luminance,
+        result.targetedActualPeak);
+    ParseActualPeakTable(
+        plus.mastering_display_actual_peak_luminance_flag,
+        plus.num_rows_mastering_display_actual_peak_luminance,
+        plus.num_cols_mastering_display_actual_peak_luminance,
+        plus.mastering_display_actual_peak_luminance,
+        result.masteringActualPeak);
+
+    const float spanX = pictureWidth > 1 ? static_cast<float>(pictureWidth - 1) : 1.0f;
+    const float spanY = pictureHeight > 1 ? static_cast<float>(pictureHeight - 1) : 1.0f;
 
     // ---- per-window parameters -------------------------------------------
     for (std::uint32_t index = 0; index < count; ++index) {
@@ -91,23 +145,48 @@ HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
         auto& window = result.windows[index];
         window.valid = true;
 
-        // Corners are normalised to the picture. Missing/invalid corners fall
-        // back to the full-frame default rather than failing the whole window.
-        const bool windowIsFullFrame = result.degrade == HdrMetadataDegrade::WindowCountInvalid;
-        if (windowIsFullFrame) {
+        // ST 2094-40 9.2: window 0 always covers the entire picture. Local
+        // windows (index >= 1) carry absolute pixel corners in libavutil.
+        if (index == 0 || result.degrade == HdrMetadataDegrade::WindowCountInvalid) {
             window.upperLeftX = 0.0f; window.upperLeftY = 0.0f;
             window.lowerRightX = 1.0f; window.lowerRightY = 1.0f;
         } else {
-            if (!RationalUnitTolerant(source.window_upper_left_corner_x, window.upperLeftX) ||
-                !RationalUnitTolerant(source.window_upper_left_corner_y, window.upperLeftY) ||
-                !RationalUnitTolerant(source.window_lower_right_corner_x, window.lowerRightX) ||
-                !RationalUnitTolerant(source.window_lower_right_corner_y, window.lowerRightY)) {
-                window.upperLeftX = 0.0f; window.upperLeftY = 0.0f;
-                window.lowerRightX = 1.0f; window.lowerRightY = 1.0f;
+            double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+            const bool ok = RationalToDouble(source.window_upper_left_corner_x, x0) &&
+                RationalToDouble(source.window_upper_left_corner_y, y0) &&
+                RationalToDouble(source.window_lower_right_corner_x, x1) &&
+                RationalToDouble(source.window_lower_right_corner_y, y1);
+            const float nx0 = static_cast<float>(x0) / spanX;
+            const float ny0 = static_cast<float>(y0) / spanY;
+            const float nx1 = static_cast<float>(x1) / spanX;
+            const float ny1 = static_cast<float>(y1) / spanY;
+            if (!ok || x0 < 0.0 || y0 < 0.0 || x1 < x0 || y1 < y0 ||
+                nx1 <= nx0 || ny1 <= ny0 || nx0 >= 1.0f || ny0 >= 1.0f) {
+                // Degenerate/invalid selector selects no pixels rather than
+                // covering the whole frame and overwriting window 0.
+                window.upperLeftX = 0.0f; window.lowerRightX = 0.0f;
+                window.upperLeftY = 0.0f; window.lowerRightY = 0.0f;
+            } else {
+                window.upperLeftX = std::clamp(nx0, 0.0f, 1.0f);
+                window.upperLeftY = std::clamp(ny0, 0.0f, 1.0f);
+                window.lowerRightX = std::clamp(nx1, 0.0f, 1.0f);
+                window.lowerRightY = std::clamp(ny1, 0.0f, 1.0f);
             }
-            // A degenerate/empty window carries no pixels; normalise it away.
-            if (window.lowerRightX <= window.upperLeftX) { window.upperLeftX = 0.0f; window.lowerRightX = 1.0f; }
-            if (window.lowerRightY <= window.upperLeftY) { window.upperLeftY = 0.0f; window.lowerRightY = 1.0f; }
+            window.ellipseCenterX = static_cast<float>(source.center_of_ellipse_x);
+            window.ellipseCenterY = static_cast<float>(source.center_of_ellipse_y);
+            window.ellipseRotationDegrees = static_cast<float>(source.rotation_angle);
+            window.ellipseSemiMajorInternal =
+                static_cast<float>(source.semimajor_axis_internal_ellipse);
+            window.ellipseSemiMajorExternal =
+                static_cast<float>(source.semimajor_axis_external_ellipse);
+            window.ellipseSemiMinorExternal =
+                static_cast<float>(source.semiminor_axis_external_ellipse);
+            window.overlapProcessOption = source.overlap_process_option != 0 ? 1u : 0u;
+            window.hasEllipseSelector =
+                window.ellipseSemiMajorExternal > 0.0f &&
+                window.ellipseSemiMinorExternal > 0.0f &&
+                window.lowerRightX > window.upperLeftX &&
+                window.lowerRightY > window.upperLeftY;
         }
 
         // maxscl: linearized RGB, so nits = value * 10000 (see header notes).
@@ -134,11 +213,7 @@ HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
         // ---- distribution_maxrgb ------------------------------------------
         // Field names are swapped relative to their meaning: `percentage` is
         // the percentage (0..100) and `percentile` is the linearized maxRGB.
-        //
-        // The spec does not require the maxRGB column to be monotonic in the
-        // percentage column: it is a sampled description of the scene, and real
-        // vectors (e.g. the FATE HDR10+ clip) carry a non-monotonic shape. Only
-        // the encoding ranges are validated here.
+        // Only the encoding ranges are validated here.
         auto distributionCount = std::min<std::uint32_t>(
             source.num_distribution_maxrgb_percentiles, kHdrMaxDistributionPoints);
         for (std::uint32_t point = 0; point < distributionCount; ++point) {
@@ -156,13 +231,21 @@ HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
             target.nits = LinearizedToNits(maxRgb);
         }
         window.distributionCount = distributionCount;
-        // The peak is the largest sampled value, not the last one, because the
-        // column is not ordered by magnitude.
         for (std::uint32_t point = 0; point < distributionCount; ++point)
             window.distributionPeakNits = std::max(
                 window.distributionPeakNits, window.distribution[point].nits);
 
-        // ---- tone mapping function ----------------------------------------
+        // ---- colour saturation mapping (8.8 / B.5) ------------------------
+        window.colorSaturationMapping = source.color_saturation_mapping_flag != 0;
+        window.colorSaturationWeight = 1.0f;
+        if (window.colorSaturationMapping) {
+            double weight = 1.0;
+            if (RationalToDouble(source.color_saturation_weight, weight))
+                window.colorSaturationWeight = static_cast<float>(
+                    std::clamp(weight, 0.0, 63.0 / 8.0));
+        }
+
+        // ---- tone mapping function (8.7.4) --------------------------------
         window.toneMappingPresent = source.tone_mapping_flag != 0;
         if (!window.toneMappingPresent) {
             if (result.degrade == HdrMetadataDegrade::None)
@@ -172,11 +255,10 @@ HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
 
         float kneeX = 0.0f;
         float kneeY = 0.0f;
-        // The header text describes knee_point_x as excluding 0, but real
-        // streams -- including the FFmpeg FATE HDR10+ vector -- encode (0,0).
-        // That is a meaningful encoding: a zero-length linear segment, i.e. the
-        // curve spans the whole range from (0,0) to (1,1). Rejecting it would
-        // throw away usable metadata, so 0 is accepted here.
+        // Both endpoints are 0..1. kneeX = 0 is case 1 (curve starts at F(0)=KF
+        // on the Bezier branch; pixel mapping still uses r(0)=0 so black stays
+        // black), kneeX = 1 is case 3 (pure line kf*s). kneeY above kneeX is
+        // legal in the general equation (it bends shadows upward).
         if (!RationalUnitTolerant(source.knee_point_x, kneeX) ||
             !RationalUnitTolerant(source.knee_point_y, kneeY)) {
             window.toneMappingPresent = false;
@@ -184,29 +266,21 @@ HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
                 result.degrade = HdrMetadataDegrade::NonFiniteValues;
             continue;
         }
-        // The knee must not sit above the identity line; a knee above it would
-        // brighten shadows, which no mastering intent encodes.
-        if (kneeY > kneeX + 1.0e-4f) {
-            window.toneMappingPresent = false;
-            if (result.degrade == HdrMetadataDegrade::None)
-                result.degrade = HdrMetadataDegrade::AnchorsOutOfRange;
-            continue;
-        }
-        // A knee at x == 0 means there is no linear segment: the curve spans the
-        // whole range from (0,0) to (1,1) and the anchors are distributed over
-        // the full width. That is exactly what the FFmpeg FATE HDR10+ vector
-        // encodes, so it is accepted and carried through as kneeX == 0.
         window.kneePointX = kneeX;
         window.kneePointY = kneeY;
 
-        auto anchorCount = std::min<std::uint32_t>(
+        const auto anchorCount = std::min<std::uint32_t>(
             source.num_bezier_curve_anchors, kHdrMaxBezierAnchors);
-        float previousAnchor = kneeY;
+        // Monotonicity of the control polygon [0, P1..Pm, 1] guarantees a
+        // non-decreasing Bezier curve. Anchors are control-point ordinates, so
+        // they are compared from 0 (P0 = 0), not from kneeY, and m = 0 simply
+        // leaves the straight line from (Ks, KF) to (1, 1).
+        float previousAnchor = 0.0f;
         bool anchorsValid = true;
         for (std::uint32_t anchor = 0; anchor < anchorCount; ++anchor) {
             float value = 0.0f;
             if (!RationalUnitTolerant(source.bezier_curve_anchors[anchor], value) ||
-                value < previousAnchor) {
+                value + 1.0e-6f < previousAnchor) {
                 anchorsValid = false;
                 break;
             }
@@ -220,14 +294,6 @@ HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
             continue;
         }
         window.bezierAnchorCount = anchorCount;
-        if (anchorCount == 0) {
-            // tone_mapping_flag was set but no intermediate anchors exist, so
-            // there is no curve to rebuild.
-            window.toneMappingPresent = false;
-            if (result.degrade == HdrMetadataDegrade::None)
-                result.degrade = HdrMetadataDegrade::TooFewAnchors;
-            continue;
-        }
     }
 
     return result;
@@ -251,7 +317,6 @@ HdrDynamicMetadata FromVivid(const AVDynamicHDRVivid& vivid) noexcept {
         window.upperLeftX = 0.0f; window.upperLeftY = 0.0f;
         window.lowerRightX = 1.0f; window.lowerRightY = 1.0f;
 
-        // Vivid measures content brightness as normalised maxRGB values.
         float maximumMaxRgb = 0.0f;
         if (RationalUnitTolerant(source.maximum_maxrgb, maximumMaxRgb))
             window.maxScl[0] = window.maxScl[1] = window.maxScl[2] = maximumMaxRgb;
@@ -259,23 +324,11 @@ HdrDynamicMetadata FromVivid(const AVDynamicHDRVivid& vivid) noexcept {
         if (RationalUnitTolerant(source.average_maxrgb, average))
             window.averageMaxRgb = average;
         window.signalPeakNits = LinearizedToNits(maximumMaxRgb);
-        // HDR Vivid's tone mapping is a *different* curve family: a parametric
-        // base curve (base_param_m_p / m_m / m_a / m_b / m_n) plus an optional
-        // three-spline, not ST 2094-40's knee + bezier anchors. The CUVA 005.1
-        // specification that defines how those parameters form the curve is not
-        // publicly available (the CUVA publisher's download is gated), so
-        // the formula cannot be implemented from a citable source.
-        //
-        // Rather than invent a curve, the window is deliberately left without a
-        // tone-mapping function: Vivid keeps the previous peak-only behaviour
-        // and never claims the dynamic path. `window.toneMappingPresent` stays
-        // false and HdrMetadataDegrade::ToneMappingAbsent is reported, which is
-        // what makes the snapshot honest about it.
+        // HDR Vivid's tone mapping is a different parametric family (CUVA
+        // 005.1) and is deliberately not approximated here.
         window.toneMappingPresent = false;
         if (source.tone_mapping_mode_flag != 0) {
             if (source.tone_mapping_param_num > 0) {
-                // Like HDR10+, the Vivid bitstream stores this normalised but
-                // libavutil hands it over as a rational; take it at face value.
                 const auto& mapping = source.tm_params[0];
                 if (const auto targeted =
                         av_q2d(mapping.targeted_system_display_maximum_luminance);

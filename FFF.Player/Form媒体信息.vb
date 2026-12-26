@@ -27,6 +27,8 @@ Public Class Form媒体信息
     Private 动态亮度窗口数 As Integer
     Private 动态亮度目标尼特 As Integer
     Private 动态亮度峰值尼特 As Integer
+    Private 动态亮度特性 As UInteger
+    Private 动态亮度曲线峰值尼特 As Integer
 
     Public Sub New(Optional mediaProvider As Func(Of 媒体信息) = Nothing,
                    Optional snapshotProvider As Func(Of 播放器快照) = Nothing,
@@ -190,6 +192,8 @@ Public Class Form媒体信息
             动态亮度窗口数 = 0
             动态亮度目标尼特 = 0
             动态亮度峰值尼特 = 0
+            动态亮度特性 = 0UI
+            动态亮度曲线峰值尼特 = 0
         End If
         If Not 动态亮度已取 AndAlso 快照 IsNot Nothing AndAlso 快照.动态HDR元数据有效 Then
             Dim 版本 = 快照.动态HDR元数据应用版本
@@ -202,6 +206,12 @@ Public Class Form媒体信息
                 动态亮度峰值尼特 = CInt(快照.源峰值尼特)
             End If
         End If
+        ' 片内映射特性位在首帧着色器参数上传后才非零，可能晚于上面的首帧元数据锁存，
+        ' 因此单独按「非零即更新」锁存，避免被永久锁成 0（回退静态路径时保持 0 不显示）。
+        If 快照 IsNot Nothing AndAlso 快照.动态色调映射特性 <> 0 Then
+            动态亮度特性 = 快照.动态色调映射特性
+            动态亮度曲线峰值尼特 = 快照.动态窗口目标曲线峰值尼特
+        End If
         ' 签名只收“换片/换流/用户动作”才会变的东西。HDR规格、HDR处理路径、
         ' 动态HDR元数据有效是内核逐帧口径（无 SEI 的帧会被判回流级状态），
         ' 进签名会让列表每个 200ms 周期整体重建、选中项反复被清——正是那个
@@ -210,7 +220,7 @@ Public Class Form媒体信息
         Dim HDR签名 = If(快照 Is Nothing, String.Empty,
             $"{快照.当前视频流}:{快照.实际色彩模式}:{快照.HDR回退有效}:{快照.显示器峰值尼特}:{快照.HDR有效目标峰值尼特}")
         Dim 诊断文本 As String = If(获取诊断记录 Is Nothing, String.Empty, If(安全获取(获取诊断记录), String.Empty))
-        Dim 签名 = If(信息 Is Nothing, "", $"{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.HDR10Plus应用版本}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}|dyn:{动态亮度已取}:{动态亮度版本}:{动态亮度窗口数}:{动态亮度目标尼特}:{动态亮度峰值尼特}|diag:{诊断文本}")
+        Dim 签名 = If(信息 Is Nothing, "", $"{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.HDR10Plus应用版本}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}|dyn:{动态亮度已取}:{动态亮度版本}:{动态亮度窗口数}:{动态亮度目标尼特}:{动态亮度峰值尼特}:{动态亮度特性}:{动态亮度曲线峰值尼特}|diag:{诊断文本}")
         If 签名 = 元数据签名 Then Return
         元数据签名 = 签名
         ' 重建前捕获选中项的稳定标识（分组名 + 首子项文本），填充完成后恢复；
@@ -264,8 +274,10 @@ Public Class Form媒体信息
                             If 动态亮度峰值尼特 > 0 Then 范围.Add($"场景峰值 {动态亮度峰值尼特} cd/m²")
                             If 动态亮度目标尼特 > 0 Then 范围.Add($"目标显示 {动态亮度目标尼特} cd/m²")
                             If 动态亮度窗口数 > 0 Then 范围.Add($"{动态亮度窗口数} 个处理窗口")
+                            If 动态亮度曲线峰值尼特 > 0 Then 范围.Add($"曲线峰值 {动态亮度曲线峰值尼特} cd/m²")
                             添加条目如果有值(group, "动态亮度范围", String.Join("，", 范围))
                         End If
+                        If 动态亮度特性 <> 0 Then 添加条目如果有值(group, "动态映射生效", 动态映射特性说明(动态亮度特性))
                         If 快照.实际色彩模式 = 色彩输出模式.峰值映射HDR Then
                             If 快照.显示器峰值尼特 > 0 Then
                                 添加条目(group, "HDR 显示范围", $"峰值 {快照.显示器峰值尼特:0} cd/m²，全屏 {快照.显示器全屏峰值尼特:0} cd/m²")
@@ -352,10 +364,23 @@ Public Class Form媒体信息
 
     Friend Shared Function HDR10Plus版本说明(版本 As Integer) As String
         Select Case 版本
-            Case 0 : Return "v0（ST 2094-40 早期版本）"
-            Case 1 : Return "v1（application_version=1，现行 HDR10+）"
+            Case 0 : Return "v0（ST 2094-40 早期版：支持多窗口、椭圆选择、实际峰值表与饱和度权重）"
+            Case 1 : Return "v1（application_version=1，现行 CTA-861-H 单窗口）"
             Case Else : Return $"v{版本}"
         End Select
+    End Function
+
+    ''' <summary>片内映射实际生效特性说明；曲线未应用时返回空串（纯函数供测试）。</summary>
+    Friend Shared Function 动态映射特性说明(特性 As UInteger) As String
+        If (特性 And 原生动态色调映射特性.曲线已应用) = 0 Then Return String.Empty
+        Dim 输出目标 = If((特性 And 原生动态色调映射特性.HDR输出映射) <> 0, "HDR 输出片内映射", "SDR 输出片内映射")
+        Dim 项目 As New System.Collections.Generic.List(Of String)
+        If (特性 And 原生动态色调映射特性.局部窗口) <> 0 Then 项目.Add("局部窗口")
+        If (特性 And 原生动态色调映射特性.椭圆选择器) <> 0 Then 项目.Add("椭圆选择")
+        If (特性 And 原生动态色调映射特性.目标实际峰值表) <> 0 Then 项目.Add("目标实际峰值表")
+        If (特性 And 原生动态色调映射特性.母版实际峰值表) <> 0 Then 项目.Add("母版实际峰值表")
+        If (特性 And 原生动态色调映射特性.饱和度映射) <> 0 Then 项目.Add("饱和度映射")
+        Return If(项目.Count = 0, 输出目标, $"{输出目标}（{String.Join("、", 项目)}）")
     End Function
 
     Private Sub 添加分组(name As String, text As String)

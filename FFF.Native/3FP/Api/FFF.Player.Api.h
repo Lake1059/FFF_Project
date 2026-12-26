@@ -501,17 +501,30 @@ struct FFF3FPSnapshot {
     std::uint32_t decodeSkipReason;
     // ST 2094-40 application_version of the HDR10+ payload in force (0 = early
     // edition, 1 = deployed HDR10+ payload; CTA-861-H sets 1). 0xFF when the
-    // frame has no HDR10+ metadata (SDR/HLG/Vivid/injected tables). Uses the
-    // 4-byte tail padding that followed decodeSkipReason, so sizeof stays 616.
+    // frame has no HDR10+ metadata (SDR/HLG/Vivid/injected tables).
     std::uint32_t dynamicMetadataApplicationVersion;
+    // Snapshot version 26 tail: actual ST 2094-40 tone-mapping state uploaded
+    // to the pixel shader on the latest rendered frame (0 when static fallback
+    // is in force, regardless of whether HDR10+ metadata was parsed).
+    std::uint32_t dynamicToneMappingFlags;
+    std::uint32_t dynamicWindowTargetPeakNits;  // window 0 curve peak TP_w, cd/m^2
 };
+
+// Bit values of FFF3FPSnapshot::dynamicToneMappingFlags.
+#define FFF3FP_DYNAMIC_TONE_CURVE_APPLIED          0x1u  // Annex B curve drove the shader
+#define FFF3FP_DYNAMIC_TONE_LOCAL_WINDOWS          0x2u  // local windows 1/2 combined per pixel
+#define FFF3FP_DYNAMIC_TONE_TARGETED_ACTUAL_PEAK   0x4u  // targeted actual-peak table shaped TP_w
+#define FFF3FP_DYNAMIC_TONE_MASTERING_ACTUAL_PEAK  0x8u  // mastering actual-peak table used (B.3/B.5)
+#define FFF3FP_DYNAMIC_TONE_SATURATION             0x10u // B.5 colour saturation mapping active
+#define FFF3FP_DYNAMIC_TONE_ELLIPSE                0x20u // elliptical pixel selector active
+#define FFF3FP_DYNAMIC_TONE_HDR_OUTPUT             0x40u // mapping applied on scRGB/HDR10 output
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
 // offsets are pinned, so an insertion in the middle breaks the build here instead of
 // shifting a host's view of the struct at runtime.
 // Values below were measured by compiling a probe against this header (cl /std:c++20,
 // offsetof/sizeof printed) -- not derived from a field table.
-static_assert(sizeof(FFF3FPSnapshot) == 616,
+static_assert(sizeof(FFF3FPSnapshot) == 624,
     "FFF3FPSnapshot size changed: hosts and probes read it by fixed offset");
 static_assert(offsetof(FFF3FPSnapshot, externalAudioOffset100ns) == 88, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, iamfActive) == 364, "offset pin");
@@ -550,6 +563,8 @@ static_assert(offsetof(FFF3FPSnapshot, audioPassthroughCodec) == 600, "offset pi
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipRung) == 604, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipReason) == 608, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, dynamicMetadataApplicationVersion) == 612, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, dynamicToneMappingFlags) == 616, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, dynamicWindowTargetPeakNits) == 620, "offset pin");
 
 
 struct FFF3FPAudioPeakLevels {
@@ -568,10 +583,9 @@ struct FFF3FPAudioPeakLevels {
 // It exists because two claims about the ST 2094 paths were previously only checkable by
 // reading the shader gate:
 //   * whether the per-window curve actually shaped the frame just drawn
-//     (dynamicCurveFrames* -- under MapToHdr the renderer deliberately does not
-//     map the injected curve (see the useDynamicCurve gate in DrawCachedVideo),
-//     so "hdrProcessingPath = ...Dynamic" alone cannot tell a host which of the
-//     two mechanisms ran);
+//     (dynamicCurveFrames* and FFF3FPSnapshot::dynamicToneMappingFlags -- the
+//     ST 2094-40 Annex B curve now runs on SDR, MapToHdr scRGB and HDR10 PQ
+//     outputs whenever PQ input and a usable curve are present);
 //   * whether the per-frame display signaling actually reached DXGI, and how often the
 //     change gate suppressed it (setHdrMetaData* / lastSignaled*).
 struct FFF3FPHdrSignalDiagnostics {
@@ -1612,7 +1626,8 @@ FFF3FP_API FFFResult FFF3FP_Redraw(FFF3FPHandle player) noexcept;
 //   maxScl           linearized RGB maximum, 0..1 (nits = value * 10000)
 //   averageMaxRgb    linearized RGB average, 0..1
 //   kneePointX/Y     0..1; kneePointX may be 0 for "no linear segment"
-//   curveAnchors     numAnchors intermediate anchor values, ascending, 0..1
+//   curveAnchors     numAnchors Bezier control-point values (0..15), non-decreasing
+//                    in 0..1 from P0=0 (0 anchors = straight line knee -> (1,1))
 //   targetedDisplayNits  the content's targeted display peak, in cd/m^2
 //
 // Each entry carries up to three processing windows (ST 2094-40's range), so a
