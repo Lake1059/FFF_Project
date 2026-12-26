@@ -192,6 +192,22 @@ Friend NotInheritable Class Ai字幕管道
             Volatile.Write(_推理忙, 0)
             _推理开始 = 0
             启动信息.ArgumentList.Add(If(Ai字幕双语.已启用(双语), Ai字幕双语.中文在上, Ai字幕双语.关闭))
+            ' 发布规范：worker 与推理后端的运行数据、缓存和临时文件也只写软件目录
+            ' （LOCALAPPDATA / APPDATA / TEMP / TMP / cache 均重定向到 <软件目录>\AI字幕\runtime）。
+            Dim 运行根 = Ai字幕包资源.运行数据目录
+            Dim 临时根 = Path.Combine(运行根, "temp")
+            Try
+                Directory.CreateDirectory(运行根)
+                Directory.CreateDirectory(临时根)
+            Catch
+            End Try
+            启动信息.WorkingDirectory = 程序目录
+            启动信息.Environment("LOCALAPPDATA") = 运行根
+            启动信息.Environment("APPDATA") = Path.Combine(运行根, "roaming")
+            启动信息.Environment("TEMP") = 临时根
+            启动信息.Environment("TMP") = 临时根
+            启动信息.Environment("XDG_CACHE_HOME") = Path.Combine(运行根, "cache")
+            启动信息.Environment("OV_CACHE_DIR") = Path.Combine(运行根, "openvino-cache")
             ' OpenVINO 的匿名遥测默认收集；worker 是隐藏窗口、无 TTY，不能指望它弹
             ' consent 对话框。仅在 consent 文件不存在时写 "0"（拒绝），已有 "1"
             ' （用户明确同意）不覆盖——这既避免静默上报，也不篡改用户选择。
@@ -574,9 +590,7 @@ Friend NotInheritable Class Ai字幕管道
     ''' 失败只影响遥测偏好，不影响字幕启动。</summary>
     Private Shared Sub 确保OpenVINO遥测默认关闭()
         Try
-            Dim 目录 = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Intel Corporation")
+            Dim 目录 = Path.Combine(Ai字幕包资源.运行数据目录, "Intel Corporation")
             Dim 文件 = Path.Combine(目录, "openvino_telemetry")
             If Not File.Exists(文件) Then
                 Directory.CreateDirectory(目录)

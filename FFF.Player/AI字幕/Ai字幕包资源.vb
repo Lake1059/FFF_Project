@@ -7,6 +7,10 @@ Friend Module Ai字幕包资源
     Private Const Onnx文件名 As String = "qwen3_ort.py"
     Private ReadOnly 内置Worker As New Lazy(Of String)(AddressOf 准备内置Worker)
 
+    ''' <summary>AI 字幕运行数据根目录：固定放在软件目录下，禁止写 LocalAppData/Temp。</summary>
+    Friend ReadOnly Property 运行数据目录 As String =
+        Path.Combine(程序目录, "AI字幕", "runtime")
+
     Friend Function 取得内置Worker() As String
         Return 内置Worker.Value
     End Function
@@ -23,10 +27,8 @@ Friend Module Ai字幕包资源
 
     Private Function 准备内置Worker() As String
         Try
-            Dim 本地数据 = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-            If String.IsNullOrEmpty(本地数据) Then Return Nothing
             Dim 版本 = GetType(Ai字幕包资源).Module.ModuleVersionId.ToString("N")
-            Dim 目录 = Path.Combine(本地数据, "FFF.Player", "AI字幕", "worker", 版本)
+            Dim 目录 = Path.Combine(程序目录, "AI字幕", "worker", 版本)
             ' 按宿主构建隔离；多个实例同时展开时也不会读到半份脚本。
             写入资源(目录, Onnx文件名)
             写入资源(目录, Worker文件名)

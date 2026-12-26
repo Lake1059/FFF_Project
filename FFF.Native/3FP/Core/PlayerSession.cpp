@@ -12701,12 +12701,8 @@ bool PlayerSession::LoadKeyframeIndexSidecar() noexcept {
         path += L".fffidx";
     } else {
         // Remote media has no adjacent file to inspect. Keep the sidecar in a
-        // stable per-URL cache slot; the builder is responsible for populating
-        // it, while lookup stays read-only and cheap.
-        wchar_t localAppData[1024] = {};
-        const auto localAppDataLength = GetEnvironmentVariableW(
-            L"LOCALAPPDATA", localAppData,
-            static_cast<DWORD>(std::size(localAppData)));
+        // stable per-URL slot inside the software directory: release norm forbids
+        // writing to LocalAppData or the system temp cache. Lookup stays read-only.
         std::uint64_t hash = 1469598103934665603ull;
         for (const auto character : mediaPath_) {
             hash ^= static_cast<std::uint8_t>(character);
@@ -12715,13 +12711,16 @@ bool PlayerSession::LoadKeyframeIndexSidecar() noexcept {
         wchar_t cacheName[32] = {};
         std::swprintf(cacheName, std::size(cacheName), L"%016llx.fffidx",
             static_cast<unsigned long long>(hash));
-        if (localAppDataLength > 0 && localAppDataLength < std::size(localAppData)) {
-            path = std::filesystem::path(localAppData) / L"FFF" /
-                L"KeyframeIndex" / cacheName;
-        } else {
-            path = std::filesystem::temp_directory_path() /
-                L"FFF-KeyframeIndex" / cacheName;
-        }
+        wchar_t modulePath[1024] = {};
+        const auto moduleLength = GetModuleFileNameW(
+            nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
+        std::filesystem::path programDirectory;
+        if (moduleLength > 0 && moduleLength < std::size(modulePath))
+            programDirectory = std::filesystem::path(modulePath).parent_path();
+        if (!programDirectory.empty())
+            path = programDirectory / L"KeyframeIndex" / cacheName;
+        else
+            path = std::filesystem::path(L"KeyframeIndex") / cacheName;
     }
     if (path.empty()) return false;
     std::ifstream input(path);

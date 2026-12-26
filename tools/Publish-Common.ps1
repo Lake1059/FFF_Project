@@ -130,10 +130,11 @@ function Publish-PortableExecutableSet {
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     $expected = @{}
     foreach ($entry in $entries) { $expected[$entry.Name] = $true }
-    # The output folder is owned by publish: drop stale files (for example the
-    # old self-extracting single-exe layout or DLLs removed from the product).
+    # Remove stale product binaries (for example the old self-extracting single-exe
+    # layout or DLLs dropped from the product), but keep runtime data that lives
+    # beside the exe: settings, playback progress, logs, AI subtitle data, etc.
     foreach ($existing in @(Get-ChildItem -LiteralPath $OutputDirectory -File -Force)) {
-        if (-not $expected.ContainsKey($existing.Name)) {
+        if (-not $expected.ContainsKey($existing.Name) -and $existing.Extension -match '^\.(dll|exe)$') {
             Remove-Item -LiteralPath $existing.FullName -Force
         }
     }
