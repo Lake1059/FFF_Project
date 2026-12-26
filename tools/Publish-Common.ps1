@@ -6,6 +6,8 @@
 #   把文件解到 %TEMP%\.net；也不要设置 DOTNET_BUNDLE_EXTRACT_BASE_DIR 指向用户目录。
 # - 运行数据（设置、播放进度、AI 字幕、关键帧索引）写在 exe 同目录，
 #   不写 %LOCALAPPDATA% 等用户数据目录。
+# - 每次单文件发布都会现算最终 exe 的 SHA-256，写入同目录 <exe>.sha256
+#   （`<小写十六进制>  FFF.Player.exe`，sha256sum 格式），并在发布输出中打印。
 function Get-PublishOutputDirectory {
     param([string]$ProjectRoot, [string]$OutputDirectory, [string]$DefaultDirectory)
     if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = $DefaultDirectory }
@@ -122,7 +124,15 @@ function Publish-SingleExecutable {
         if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending -Force }
     }
     Assert-ProductFrameworkPair @pair
+    # 发布完成后对最终交付的 exe 现算哈希：用 SHA-256（.NET 走系统 CNG/SHA-NI 硬件加速，
+    # 与内部原生运行库 manifest 的校验算法一致，Windows certutil/sha256sum/Get-FileHash
+    # 都能直接复验），同时落一个 sha256sum 格式的旁路校验文件，发布日志也打印一份。
+    $hash = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sidecar = "$executable.sha256"
+    [IO.File]::WriteAllText($sidecar, "$hash  $fileName`n", [Text.Encoding]::ASCII)
     Write-Host "Single-file publish completed: $executable ($($entries[0].Length) bytes)"
+    Write-Host "SHA-256: $hash"
+    Write-Host "SHA-256 file: $sidecar"
 }
 
 function Assert-PlayerRawKernel {
