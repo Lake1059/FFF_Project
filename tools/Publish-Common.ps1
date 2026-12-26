@@ -109,6 +109,52 @@ function Publish-SingleExecutable {
     Write-Host "Single-file publish completed: $executable ($($entries[0].Length) bytes)"
 }
 
+function Publish-PortableExecutableSet {
+    param([string]$StagingDirectory, [string]$OutputDirectory, [string]$Product,
+        [string]$Framework, [switch]$AllowFrameworkMismatch)
+
+    $entries = @(Get-ChildItem -LiteralPath $StagingDirectory -Force -File)
+    $fileName = "$Product.exe"
+    $launcher = @($entries | Where-Object { $_.Name -eq $fileName })
+    $native = @($entries | Where-Object { $_.Extension -eq '.dll' })
+    if ($launcher.Count -ne 1 -or $native.Count -eq 0) {
+        throw "Expected $fileName with side-by-side native DLLs in ${StagingDirectory}; found: $($entries.Name -join ', ')"
+    }
+    $pair = @{ OutputDirectory = $OutputDirectory; Product = $Product; Framework = $Framework; AllowMismatch = $AllowFrameworkMismatch }
+    if (-not $AllowFrameworkMismatch) { Assert-ProductFrameworkPair @pair -CheckOnly }
+
+    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    $expected = @{}
+    foreach ($entry in $entries) { $expected[$entry.Name] = $true }
+    # The output folder is owned by publish: drop stale files (for example the
+    # old self-extracting single-exe layout or DLLs removed from the product).
+    foreach ($existing in @(Get-ChildItem -LiteralPath $OutputDirectory -File -Force)) {
+        if (-not $expected.ContainsKey($existing.Name)) {
+            Remove-Item -LiteralPath $existing.FullName -Force
+        }
+    }
+    $executable = Join-Path $OutputDirectory $fileName
+    $pending = Join-Path $OutputDirectory ("$fileName.new-" + [Guid]::NewGuid().ToString('N'))
+    try {
+        Copy-Item -LiteralPath $launcher[0].FullName -Destination $pending
+        if (Test-Path -LiteralPath $executable -PathType Leaf) {
+            [IO.File]::Replace($pending, $executable, [NullString]::Value)
+        } else {
+            Move-Item -LiteralPath $pending -Destination $executable
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending -Force }
+    }
+    foreach ($entry in $entries) {
+        if ($entry.Name -eq $fileName) { continue }
+        Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $OutputDirectory $entry.Name) -Force
+    }
+    Assert-ProductFrameworkPair @pair
+    $total = ($entries | Measure-Object -Property Length -Sum).Sum
+    Write-Host "Portable publish completed: $OutputDirectory ($($entries.Count) files, $total bytes; native DLLs beside exe, no self-extract cache)"
+}
+
 function Assert-PlayerRawKernel {
     param([string]$ProjectRoot, [string]$Configuration)
     $kernel = Join-Path $ProjectRoot "FFF.Native\x64\$Configuration\FFF.Native.dll"

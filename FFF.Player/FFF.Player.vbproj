@@ -132,7 +132,11 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(PublishSingleFile)' == 'true'">
-    <Content Include="@(PlayerBundledNative)" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <!-- Native DLLs stay beside the exe: embedding them as self-extract would
+         make the .NET host unpack a fresh ~15 MB cache directory on every run
+         (in %TEMP%\.net or DOTNET_BUNDLE_EXTRACT_BASE_DIR, never cleaned).
+         ExcludeFromSingleFile keeps them in the publish folder instead. -->
+    <Content Include="@(PlayerBundledNative)" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
 
   <Target Name="VerifyPlayerApiVersion" BeforeTargets="Build;Publish">
@@ -257,20 +261,22 @@
     <Error Condition="'@(PrivateColorExtension)' != ''" Text="外部模块 DLL 不得发布或打包：@(PrivateColorExtension)" />
   </Target>
 
-  <!-- Check the SDK's final bundle inputs, not the reused build output or the
-       directory left after publish. Native DLLs must have bundle-root paths. -->
+  <!-- Check the SDK's final publish inputs, not the reused build output or the
+       directory left after publish. Native DLLs are excluded from the bundle and
+       must land beside the exe (ExcludeFromSingleFile) so the .NET host never
+       self-extracts them into a cache directory. -->
   <Target Name="VerifyPlayerBundle" BeforeTargets="GenerateSingleFileBundle" DependsOnTargets="PrepareForBundle" Condition="'$(PublishSingleFile)' == 'true'">
     <ItemGroup>
       <_UnexpectedBundleDll Include="@(FilesToBundle)" Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(FilesToBundle.Filename)%(FilesToBundle.Extension)', '(?i)^((av(codec|filter|format|util)|sw(resample|scale))(-\d+)?\.dll|FFF\.PrefetchHost\.exe)$'))" />
       <_BundledWinRTProjection Include="@(FilesToBundle)" Condition="'%(FilesToBundle.Filename)%(FilesToBundle.Extension)' == 'Microsoft.Windows.SDK.NET.dll' Or '%(FilesToBundle.Filename)%(FilesToBundle.Extension)' == 'WinRT.Runtime.dll'" />
-      <_BundledPath Include="@(FilesToBundle->'%(RelativePath)')" />
+      <_PublishedPath Include="@(ResolvedFileToPublish->'%(RelativePath)')" />
       <_PlayerBundleAssembly Include="@(FilesToBundle)" Condition="'%(FilesToBundle.RelativePath)' == 'FFF.Player.dll'" />
       <_RequiredAiResource Include="asr_worker.py;qwen3_ort.py;AI字幕包声明.txt;LICENSE.txt" />
       <_RequiredAiResource Include="licenses/ai/Apache-2.0.txt;licenses/ai/BSD-3-Clause.txt;licenses/ai/MIT.txt;licenses/ai/NOTICE.txt;licenses/ai/PSF-2.0.txt" />
-      <_MissingBundlePath Include="@(PlayerBundledNative->'%(Filename)%(Extension)');@(DiscRuntime->'%(Filename)%(Extension)')" Exclude="@(_BundledPath)" />
+      <_MissingSideBySidePath Include="@(PlayerBundledNative->'%(Filename)%(Extension)');@(DiscRuntime->'%(Filename)%(Extension)')" Exclude="@(_PublishedPath)" />
     </ItemGroup>
     <Error Condition="'@(_UnexpectedBundleDll)' != ''" Text="单文件不得内置外部 FFmpeg 或预取助手：@(_UnexpectedBundleDll)" />
-    <Error Condition="'@(_MissingBundlePath)' != ''" Text="单文件缺少原生 DLL：@(_MissingBundlePath)" />
+    <Error Condition="'@(_MissingSideBySidePath)' != ''" Text="单文件发布目录缺少同目录原生 DLL：@(_MissingSideBySidePath)" />
     <Error Condition="'@(_BundledWinRTProjection)' != ''" Text="3FP 单文件包含意外的 WinRT 投影：@(_BundledWinRTProjection)" />
     <Error Condition="'@(_PlayerBundleAssembly-&gt;Count())' != '1'" Text="单文件必须包含一份 FFF.Player.dll。" />
     <VerifyPlayerAiResources AssemblyFile="@(_PlayerBundleAssembly->'%(FullPath)')" RequiredResources="@(_RequiredAiResource)" />
