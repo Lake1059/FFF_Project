@@ -11,9 +11,8 @@
     <EmbeddedResource Include="$(DiscRuntimeRoot)\share\libxml2\copyright" LogicalName="ThirdParty.Licenses.libxml2.txt" />
     <EmbeddedResource Include="$(DiscRuntimeRoot)\share\libiconv\copyright" LogicalName="ThirdParty.Licenses.libiconv.txt" />
   </ItemGroup>
-  <ItemGroup Condition="'$(PublishSingleFile)'=='true' and '$(SkipNativeRuntime)' != 'true'">
-    <EmbeddedResource Include="@(DiscRuntime)" WithCulture="false" LogicalName="NativeRuntime.%(Filename)%(Extension)" />
-  </ItemGroup>
+  <!-- 单文件发布的 DiscRuntime 由 CompressPlayerNativeResources 统一用 Brotli 压缩嵌入，
+       不再作为静态 Content / ExcludeFromSingleFile 项输出。 -->
   <Target Name="CopyDiscRuntime" AfterTargets="Build" Condition="'$(SkipNativeRuntime)' != 'true'">
     <Copy SourceFiles="@(DiscRuntime)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>

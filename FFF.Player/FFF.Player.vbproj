@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <Import Project="..\third_party\FFmpegRuntime.props" />
   <Import Project="..\third_party\DiscRuntime.props" />
@@ -131,12 +131,33 @@
     <PlayerNativeRuntime Include="@(DevelopmentRuntime)" Condition="'$(BodyOnly)' != 'true' and '$(PublishSingleFile)' != 'true'" />
   </ItemGroup>
 
-  <!-- 单文件发布：原生 DLL 以嵌入资源（NativeRuntime.文件名）编进 FFF.Player.dll，
-       exe 启动时由 原生运行库自解包 写到 exe 同目录再加载。不使用 .NET 单文件自带的
-       IncludeNativeLibrariesForSelfExtract（那会解到 %TEMP%\.net），发布目录也只有 exe。 -->
-  <ItemGroup Condition="'$(PublishSingleFile)' == 'true'">
-    <EmbeddedResource Include="@(PlayerBundledNative)" WithCulture="false" LogicalName="NativeRuntime.%(Filename)%(Extension)" />
-  </ItemGroup>
+  <!-- 单文件发布：原生 DLL 先用 Brotli 压缩再以嵌入资源（NativeRuntime.*.br）编进
+       FFF.Player.dll，exe 启动时由 原生运行库自解包 解压并写到 exe 同目录再加载。
+       不使用 .NET 单文件自带的 IncludeNativeLibrariesForSelfExtract（会被框架依赖发布拒绝压缩，
+       且只会解到 %TEMP%\.net）；发布目录也只有 exe。压缩目标见 CompressPlayerNativeResources。 -->
+  <Target Name="CompressPlayerNativeResources" BeforeTargets="AssignTargetPaths"
+          Condition="'$(PublishSingleFile)' == 'true'"
+          Inputs="@(PlayerBundledNative);@(DiscRuntime);$(MSBuildProjectDirectory)\..\tools\compress-native-resources.cs"
+          Outputs="$(IntermediateOutputPath)NativeRuntime\manifest">
+    <PropertyGroup>
+      <_NativeRuntimeOut>$(MSBuildProjectDirectory)\$(IntermediateOutputPath)NativeRuntime</_NativeRuntimeOut>
+    </PropertyGroup>
+    <MakeDir Directories="$(_NativeRuntimeOut)" />
+    <WriteLinesToFile File="$(_NativeRuntimeOut)\inputs.txt"
+                      Lines="@(PlayerBundledNative->'%(FullPath)');@(DiscRuntime->'%(FullPath)')"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec WorkingDirectory="$(MSBuildProjectDirectory)\.."
+          Command="dotnet run &quot;$(MSBuildProjectDirectory)\..\tools\compress-native-resources.cs&quot; -- &quot;$(_NativeRuntimeOut)&quot; &quot;$(_NativeRuntimeOut)\inputs.txt&quot;" />
+    <ItemGroup>
+      <_PlayerNativeRaw Include="$(IntermediateOutputPath)NativeRuntime\*.br;$(IntermediateOutputPath)NativeRuntime\manifest" />
+    </ItemGroup>
+    <ItemGroup>
+      <EmbeddedResource Include="@(_PlayerNativeRaw)">
+        <LogicalName>NativeRuntime.%(_PlayerNativeRaw.Filename)%(_PlayerNativeRaw.Extension)</LogicalName>
+        <WithCulture>false</WithCulture>
+      </EmbeddedResource>
+    </ItemGroup>
+  </Target>
 
   <Target Name="VerifyPlayerApiVersion" BeforeTargets="Build;Publish">
     <PropertyGroup>
@@ -271,7 +292,7 @@
       <_PlayerBundleAssembly Include="@(FilesToBundle)" Condition="'%(FilesToBundle.RelativePath)' == 'FFF.Player.dll'" />
       <_RequiredAiResource Include="asr_worker.py;qwen3_ort.py;AI字幕包声明.txt;LICENSE.txt" />
       <_RequiredAiResource Include="licenses/ai/Apache-2.0.txt;licenses/ai/BSD-3-Clause.txt;licenses/ai/MIT.txt;licenses/ai/NOTICE.txt;licenses/ai/PSF-2.0.txt" />
-      <_RequiredNativeResource Include="@(PlayerBundledNative->'%(Filename)%(Extension)');@(DiscRuntime->'%(Filename)%(Extension)')" />
+      <_RequiredNativeResource Include="@(PlayerBundledNative->'%(Filename)%(Extension).br');@(DiscRuntime->'%(Filename)%(Extension).br');manifest" />
       <_LoosePublishBinary Include="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.dll' Or ('%(ResolvedFileToPublish.Extension)' == '.exe' And '%(ResolvedFileToPublish.Filename)' != 'FFF.Player')" />
     </ItemGroup>
     <Error Condition="'@(_UnexpectedBundleDll)' != ''" Text="单文件不得内置外部 FFmpeg 或预取助手：@(_UnexpectedBundleDll)" />
