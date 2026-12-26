@@ -279,6 +279,9 @@
     <ClInclude Include="3FP\Hdr\HdrToneCurve.h">
       <Filter>3FP\Hdr</Filter>
     </ClInclude>
+    <ClInclude Include="3FP\Hdr\HdrApp5ToneMap.h">
+      <Filter>3FP\Hdr</Filter>
+    </ClInclude>
     <ClInclude Include="3FP\Render\ShaderBytecode.h">
       <Filter>3FP\Render</Filter>
     </ClInclude>
@@ -459,6 +462,9 @@
       <Filter>3FP\Hdr</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Hdr\HdrToneCurve.cpp">
+      <Filter>3FP\Hdr</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Hdr\HdrApp5ToneMap.cpp">
       <Filter>3FP\Hdr</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Render\VideoRenderer.cpp">

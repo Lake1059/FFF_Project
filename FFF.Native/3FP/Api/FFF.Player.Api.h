@@ -42,6 +42,7 @@ enum class FFF3FPHdrFormat : std::uint32_t {
     // Reserved legacy ABI slot. Never produced; do not assign a format meaning.
     ReservedHdrFormat4 = 4,
     HdrVivid = 5,
+    Smpte2094App5 = 6,  // ST 2094-50 Application #5 (Eclipsa Video / AGTM)
 };
 
 enum class FFF3FPHdrCompatibility : std::uint32_t {
@@ -63,6 +64,7 @@ enum class FFF3FPHdrProcessingPath : std::uint32_t {
     ReservedHdrPath5 = 5,
     HdrVividDynamic = 6,
     ExternalDynamic = 7,
+    Smpte2094App5Dynamic = 8,
 };
 
 // Reserved legacy ABI (values retained, never produced): the player does not
@@ -518,6 +520,7 @@ struct FFF3FPSnapshot {
 #define FFF3FP_DYNAMIC_TONE_SATURATION             0x10u // B.5 colour saturation mapping active
 #define FFF3FP_DYNAMIC_TONE_ELLIPSE                0x20u // elliptical pixel selector active
 #define FFF3FP_DYNAMIC_TONE_HDR_OUTPUT             0x40u // mapping applied on scRGB/HDR10 output
+#define FFF3FP_DYNAMIC_TONE_2094_50                0x80u // ST 2094-50 App #5 headroom-adaptive mapping
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
 // offsets are pinned, so an insertion in the middle breaks the build here instead of

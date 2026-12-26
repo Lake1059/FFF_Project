@@ -41,6 +41,8 @@
 
 #include <cstdint>
 
+#include "3FP/Hdr/HdrApp5ToneMap.h"
+
 /// Spec maxima. ST 2094-40 allows num_windows in [1,3], caps both the
 /// distribution and the bezier anchor arrays at 15 entries, and bounds each
 /// actual-peak luminance table to 25 x 25 samples.
@@ -60,6 +62,7 @@ enum class HdrMetadataKind : std::uint32_t {
     // a linear-light matrix (FFF3FPColorTransformPayload), applied through the
     // dynamic path. The kernel does not interpret what produced it.
     ExternalColorTransform = 3,
+    Smpte2094App5 = 4,  // ST 2094-50 Application #5 (Eclipsa Video / AGTM)
 };
 
 /// One entry of distribution_maxrgb. See the field-name trap above.
@@ -216,6 +219,11 @@ struct HdrDynamicMetadata {
     std::uint64_t serial = 0;
     /// How many consecutive frames have reused this snapshot instead of a new one.
     std::uint64_t heldFrames = 0;
+    /// ST 2094-50 (Application #5) baked gain curves and headroom blend tables.
+    /// Valid when kind == Smpte2094App5; windowCount stays 0 so ST 2094-40-only
+    /// consumers (window curve checks, ST 2086 master-peak overrides) never
+    /// mistake App5 slots for 2094-40 windows.
+    HdrApp5ToneMap app5{};
 
     bool HasToneMappingFunction() const noexcept {
         return windowCount > 0 && windows[0].valid && windows[0].toneMappingPresent;

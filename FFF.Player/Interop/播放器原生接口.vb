@@ -278,6 +278,7 @@ Friend Module 原生动态色调映射特性
     Public Const 饱和度映射 As UInteger = &H10UI
     Public Const 椭圆选择器 As UInteger = &H20UI
     Public Const HDR输出映射 As UInteger = &H40UI
+    Public Const SMPTE2094_50余量映射 As UInteger = &H80UI
 End Module
 
 <StructLayout(LayoutKind.Sequential)>

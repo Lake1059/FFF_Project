@@ -767,7 +767,7 @@ cbuffer DynamicSettings : register(b2) {
     // Rows 9..15 (ST 2094-40 Annex B), matching DynamicShaderSettings field-for-field.
     float4 WindowInputScale;  // xyz = 1/S_norm for windows 0..2, w = nominal TML T (nits)
     float4 WindowTargetPeak;  // xyz = per-window TP_w (nits), w = display peak D (nits)
-    float4 DynamicLocalInfo;  // xy = picture W/H (pixels), z = overlap option, w = 0
+    float4 DynamicLocalInfo;  // xy = picture W/H (pixels), z = overlap option, w = 1 for ST 2094-50 App5 else 0
     float4 Ellipse1PosRot;    // xy = centre (px), z = cos(theta), w = sin(theta)
     float4 Ellipse1Axes;      // x = a1, y = a2, z = b2, w = 1 ellipse / 0 rectangle
     float4 Ellipse2PosRot;
@@ -963,12 +963,53 @@ float3 ToneHdrToSdr(float3 rec2020Nits,float sourcePeak,float targetPeak) {
     }
     return IptToLinear2020Nits(ipt);
 }
-// ST 2094-40 Annex B evaluation. CurveLut has 6 rows of 1024 samples (pinned by
+// ST 2094-40 Annex B evaluation. CurveLut has 12 rows of 1024 samples (pinned by
 // C++ static_asserts): rows 0..2 = exact 8.7.4 F_N(s) for windows 0..2, rows
-// 3..5 = B.5 saturation gain f_SCSM(s) for windows 0..2.
+// 3..5 = B.5 saturation gain f_SCSM(s) for windows 0..2, rows 6..9 = ST 2094-50
+// alternate gain curves and row 10 = App5 parameters.
 float SampleCurveRow(float row,float value) {
     const float texel=(saturate(value)*1023.0+0.5)/1024.0;
-    return CurveLut.SampleLevel(LinearSampler,float2(texel,(row+0.5)/6.0),0).r;
+    return CurveLut.SampleLevel(LinearSampler,float2(texel,(row+0.5)/12.0),0).r;
+}
+// ST 2094-50 (Application #5) relative-gain evaluation: C = M_in * nits / L_white
+// (A.3), G(C) = sum_a u_a * Gain_a(Mix_a(C)) in log2 stops (6.2.5 with baseline
+// zero-gain slot omitted, 6.3.2 eq 6-7, 6.4 eq 9-10), T = C * 2^G, then
+// L_white,target * M_gain,target * T (A.4).
+float App5Param(uint index) { return CurveLut.Load(int3(int(index),10,0)).r; }
+float App5GainCurve(uint a,float x) {
+    const float texel=(saturate(x/64.0)*1023.0+0.5)/1024.0;
+    return CurveLut.SampleLevel(LinearSampler,float2(texel,(float(a)+6.0+0.5)/12.0),0).r;
+}
+float3 MapSmpte2094App5(float3 nits2020) {
+    const float lWhite=max(App5Param(18),1.0);
+    const float lWhiteTarget=max(App5Param(19),1.0);
+    const float3x3 mIn=float3x3(
+        App5Param(0),App5Param(1),App5Param(2),
+        App5Param(3),App5Param(4),App5Param(5),
+        App5Param(6),App5Param(7),App5Param(8));
+    const float3x3 mOut=float3x3(
+        App5Param(9),App5Param(10),App5Param(11),
+        App5Param(12),App5Param(13),App5Param(14),
+        App5Param(15),App5Param(16),App5Param(17));
+    float3 c=max(mul(mIn,max(nits2020,0.0))/lWhite,0.0);
+    float3 g=float3(0.0,0.0,0.0);
+    if(App5Param(50)>0.5) {
+        const uint numAlts=(uint)clamp(round(App5Param(21)),0.0,4.0);
+        [unroll] for(uint a=0u;a<4u;++a) {
+            if(a>=numAlts)break;
+            const float w=App5Param(22u+a);
+            if(w<=0.000001)continue;
+            const uint kb=26u+a*6u;
+            const float k0=App5Param(kb+0u),k1=App5Param(kb+1u),k2=App5Param(kb+2u);
+            const float k3=App5Param(kb+3u),k4=App5Param(kb+4u),k5=App5Param(kb+5u);
+            const float fCommon=dot(c,float3(k0,k1,k2))+
+                max(c.r,max(c.g,c.b))*k3+min(c.r,min(c.g,c.b))*k4;
+            const float3 m=c*k5+fCommon;
+            g+=w*float3(App5GainCurve(a,m.r),App5GainCurve(a,m.g),App5GainCurve(a,m.b));
+        }
+    }
+    const float3 t=c*exp2(clamp(g,-32.0,32.0));
+    return max(mul(mOut,t),0.0)*lWhiteTarget;
 }
 // B.5.2 saturation correction on normalised linear BT.2020 RGB with the B.12
 // gamut limiter (eta <= 4, NCL luma weights 0.2627/0.6780/0.0593 in the BT.1886
@@ -1459,6 +1500,14 @@ float4 main(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target {
     //     peaks TP_w never exceed T).
     if(DynamicEnabled!=0) {
         float3 nits2020=Gamut!=1?To2020(SourceTo709(nits)):nits;
+        if(DynamicLocalInfo.w>0.5) {
+            // ST 2094-50 already renders for the target display headroom
+            // (6.2 / A.3-A.4), so no second stage-2 BT.2390 pass is applied.
+            const float3 mappedApp5=MapSmpte2094App5(nits2020);
+            if(ColorMode==2)return float4(To709(mappedApp5)/80.0,1);
+            if(ColorMode==3)return float4(NitsToPq(max(mappedApp5,0.0)),1);
+            return float4(ToSrgb(To709(mappedApp5)/max(SdrPeak,1.0)),1);
+        }
         const float tNominal=max(WindowInputScale.w,1.0);
         const float dPeak=max(WindowTargetPeak.w,1.0);
         float3 targetNits=max(float3(0.0,0.0,0.0),MapHdr10PlusAnnexB(sampleUv,nits2020/10000.0));
@@ -8890,8 +8939,74 @@ bool PlayerVideoRenderer::BuildDynamicToneSettings(const HdrDynamicMetadata& met
     std::uint32_t* toneFeatureFlags) noexcept {
     settings = DynamicShaderSettings{};
     if (toneFeatureFlags != nullptr) *toneFeatureFlags = 0;
-    if ((!d3d12_ && (!dynamicCurveBuilt_ || dynamicConstants_ == nullptr || !dynamicCurveView_)) ||
-        metadata.windowCount == 0 ||
+    if (!d3d12_ && (!dynamicCurveBuilt_ || dynamicConstants_ == nullptr || !dynamicCurveView_)) {
+        return false;
+    }
+
+    // ST 2094-50 Application #5 path: bake alternate gain curves into LUT rows
+    // 6..9 and parameters into row 10. ComputeHeadroomBlend precomputes the 6.2.5
+    // headroom blend weights for this display peak so the shader only sums them.
+    if (metadata.kind == HdrMetadataKind::Smpte2094App5) {
+        static_assert(kApp5CurveLutSize == kDynamicCurveLutWidth,
+            "App5 LUT width must match CurveLut width");
+        const auto& app5 = metadata.app5;
+        if (!app5.present) return false;
+        const float displayD = displayPeakNits > 0.0f
+            ? std::clamp(displayPeakNits, 1.0f, 10000.0f) : 1000.0f;
+        float targetWhiteNits = kApp5DefaultReferenceWhiteNits;
+        float targetPeakNits = displayD;
+        float weights[kApp5MaxAlternates] = {};
+        HdrApp5::ComputeHeadroomBlend(app5, displayD, targetWhiteNits, targetPeakNits, weights);
+
+        curves.fill(0.0f);
+        for (std::uint32_t a = 0; a < kApp5MaxAlternates; ++a) {
+            for (std::uint32_t s = 0; s < kDynamicCurveLutWidth; ++s) {
+                curves[(6u + a) * kDynamicCurveLutWidth + s] =
+                    app5.alternates[a].gainCurve[s];
+            }
+        }
+        float* p = &curves[10u * kDynamicCurveLutWidth];
+        for (int i = 0; i < 9; ++i) {
+            p[i] = app5.bt2020ToGain[i];
+            p[9 + i] = app5.gainToBt2020[i];
+        }
+        p[18] = app5.referenceWhiteNits;
+        p[19] = targetWhiteNits;
+        p[20] = targetPeakNits;
+        p[21] = static_cast<float>(app5.numAlternates);
+        for (std::uint32_t a = 0; a < kApp5MaxAlternates; ++a) {
+            p[22 + a] = weights[a];
+            for (int j = 0; j < 6; ++j)
+                p[26 + a * 6 + j] = app5.alternates[a].k[j];
+        }
+        p[50] = app5.hasAdaptiveToneMap ? 1.0f : 0.0f;
+
+        settings.enabled = 1;
+        settings.windowCount = 1;
+        settings.flags = 0;
+        settings.sourcePeak = std::clamp(app5.referenceWhiteNits *
+            std::exp2(app5.baselineHeadroom), 1.0f, 10000.0f);
+        settings.targetPeak = targetPeakNits;
+        settings.windowTargetPeak[0] = targetPeakNits;
+        settings.windowTargetPeak[1] = targetPeakNits;
+        settings.windowTargetPeak[2] = targetPeakNits;
+        settings.windowTargetPeak[3] = displayD;
+        settings.windowInputScale[3] = targetPeakNits;
+        settings.dynamicLocalInfo[0] = metadata.pictureWidth > 0
+            ? static_cast<float>(metadata.pictureWidth) : static_cast<float>(pictureWidth);
+        settings.dynamicLocalInfo[1] = metadata.pictureHeight > 0
+            ? static_cast<float>(metadata.pictureHeight) : static_cast<float>(pictureHeight);
+        settings.dynamicLocalInfo[2] = 0.0f;
+        settings.dynamicLocalInfo[3] = 1.0f;  // App5 mode selector
+
+        std::uint32_t featureFlags = FFF3FP_DYNAMIC_TONE_CURVE_APPLIED |
+            FFF3FP_DYNAMIC_TONE_2094_50;
+        if (hdrOutput) featureFlags |= FFF3FP_DYNAMIC_TONE_HDR_OUTPUT;
+        if (toneFeatureFlags != nullptr) *toneFeatureFlags = featureFlags;
+        return true;
+    }
+
+    if (metadata.windowCount == 0 ||
         metadata.kind != HdrMetadataKind::Hdr10Plus) {
         return false;
     }

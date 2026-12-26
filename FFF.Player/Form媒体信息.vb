@@ -269,7 +269,16 @@ Public Class Form媒体信息
                         添加条目如果有值(group, "动态 HDR 映射", If(流.动态HDR元数据, "动态元数据已启用", String.Empty))
                         If 动态亮度已取 Then
                             Dim 版本 = If(动态亮度版本 >= 0, 动态亮度版本, 流.HDR10Plus应用版本)
-                            If 版本 >= 0 Then 添加条目如果有值(group, "HDR10+ 版本", HDR10Plus版本说明(版本))
+                            Dim 是2094_50 = (快照.HDR规格 = HDR格式.SMPTE2094App5) OrElse
+                                (动态亮度特性 And 原生动态色调映射特性.SMPTE2094_50余量映射) <> 0 OrElse
+                                String.Equals(流.HDR格式, "Eclipsa Video (2094-50)", StringComparison.Ordinal)
+                            If 版本 >= 0 Then
+                                If 是2094_50 Then
+                                    添加条目如果有值(group, "2094-50 版本", $"application_version={版本}（ST 2094-50 Application #5 / Eclipsa Video）")
+                                Else
+                                    添加条目如果有值(group, "HDR10+ 版本", HDR10Plus版本说明(版本))
+                                End If
+                            End If
                             Dim 范围 As New System.Collections.Generic.List(Of String)
                             If 动态亮度峰值尼特 > 0 Then 范围.Add($"场景峰值 {动态亮度峰值尼特} cd/m²")
                             If 动态亮度目标尼特 > 0 Then 范围.Add($"目标显示 {动态亮度目标尼特} cd/m²")
@@ -380,6 +389,7 @@ Public Class Form媒体信息
         If (特性 And 原生动态色调映射特性.目标实际峰值表) <> 0 Then 项目.Add("目标实际峰值表")
         If (特性 And 原生动态色调映射特性.母版实际峰值表) <> 0 Then 项目.Add("母版实际峰值表")
         If (特性 And 原生动态色调映射特性.饱和度映射) <> 0 Then 项目.Add("饱和度映射")
+        If (特性 And 原生动态色调映射特性.SMPTE2094_50余量映射) <> 0 Then 项目.Add("2094-50 余量自适应")
         Return If(项目.Count = 0, 输出目标, $"{输出目标}（{String.Join("、", 项目)}）")
     End Function
 

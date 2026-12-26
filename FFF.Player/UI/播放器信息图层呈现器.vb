@@ -684,9 +684,13 @@ Friend NotInheritable Class 播放器信息图层呈现器
         If Not 快照.是HDR源 AndAlso Not 流.是HDR AndAlso 等级.Length = 0 Then Return String.Empty
         ' 基础规格始终保留；模块激活时把它的文本作为"内容："额外段追加，绝不替换
         ' 基础词、也不因为模块有文本就把宿主段抹掉（用户口径：额外注入，不是二选一）。
-        Dim 基础规格 = If(String.IsNullOrWhiteSpace(流.HDR格式) OrElse 流.HDR格式 = "SDR",
-                    规格显示文本(粘滞HDR规格枚举, 流.HDR格式),
-                    规格显示文本(HDR格式.SDR, 流.HDR格式))
+        If 快照.HDR规格 = HDR格式.SMPTE2094App5 Then 粘滞HDR规格枚举 = HDR格式.SMPTE2094App5
+        Dim 是2094_50 = (粘滞动态映射特性 And 原生动态色调映射特性.SMPTE2094_50余量映射) <> 0 OrElse
+            粘滞HDR规格枚举 = HDR格式.SMPTE2094App5
+        Dim 基础规格 = If(是2094_50, "Eclipsa Video",
+                    If(String.IsNullOrWhiteSpace(流.HDR格式) OrElse 流.HDR格式 = "SDR",
+                        规格显示文本(粘滞HDR规格枚举, 流.HDR格式),
+                        规格显示文本(HDR格式.SDR, 流.HDR格式)))
         ' 动态段与模块内容并存：模块注入的是额外内容，宿主的动态判定不因此消失。
         Dim 动态 = 动态元数据文本()
         ' 扩展合成状态：模块注入泵自己的措辞，原样追加（模块说"已请求"就是请求——
@@ -710,14 +714,21 @@ Friend NotInheritable Class 播放器信息图层呈现器
     Private Function 动态元数据文本() As String
         If Not 粘滞动态已见过 Then Return String.Empty
         Dim 详情 As New System.Collections.Generic.List(Of String)
+        Dim 是2094_50 = (粘滞动态映射特性 And 原生动态色调映射特性.SMPTE2094_50余量映射) <> 0 OrElse
+            粘滞HDR规格枚举 = HDR格式.SMPTE2094App5
         If 粘滞动态应用版本 >= 0 AndAlso 粘滞动态应用版本 < 255 Then
-            详情.Add(If(粘滞动态应用版本 = 1, "HDR10+ v1", $"HDR10+ v{粘滞动态应用版本}"))
+            If 是2094_50 Then
+                详情.Add($"2094-50 v{粘滞动态应用版本}")
+            Else
+                详情.Add(If(粘滞动态应用版本 = 1, "HDR10+ v1", $"HDR10+ v{粘滞动态应用版本}"))
+            End If
         End If
         If 粘滞动态窗口数 > 0 Then 详情.Add($"窗口 {粘滞动态窗口数}")
         If 粘滞动态目标尼特 > 0 Then 详情.Add($"目标 {粘滞动态目标尼特}尼特")
         If 粘滞动态峰值尼特 > 0 Then 详情.Add($"场景峰值 {粘滞动态峰值尼特}尼特")
         If (粘滞动态映射特性 And 原生动态色调映射特性.曲线已应用) <> 0 Then
             详情.Add("片内曲线已生效")
+            If 是2094_50 Then 详情.Add("2094-50余量映射")
             If (粘滞动态映射特性 And 原生动态色调映射特性.HDR输出映射) <> 0 Then 详情.Add("HDR 输出")
             If (粘滞动态映射特性 And 原生动态色调映射特性.椭圆选择器) <> 0 Then 详情.Add("椭圆选择")
             If (粘滞动态映射特性 And 原生动态色调映射特性.饱和度映射) <> 0 Then 详情.Add("饱和度映射")
@@ -747,6 +758,7 @@ Friend NotInheritable Class 播放器信息图层呈现器
             Case HDR格式.HDR10Plus : Return "HDR10+"
             Case HDR格式.HLG : Return "HDR HLG"
             Case HDR格式.HDRVivid : Return "HDR Vivid"
+            Case HDR格式.SMPTE2094App5 : Return "Eclipsa Video"
             Case Else
                 Select Case 媒体文本
                     Case "HDR10" : Return "HDR10 PQ"

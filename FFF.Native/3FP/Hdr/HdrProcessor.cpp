@@ -265,6 +265,13 @@ void HdrProcessor::ConfigureStream(const AVCodecParameters* parameters) noexcept
     HdrFrameState next{};
     if (parameters != nullptr) {
         if (av_packet_side_data_get(parameters->coded_side_data,
+            parameters->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5) != nullptr) {
+            next.format = FFF3FPHdrFormat::Smpte2094App5;
+            next.compatibility = Compatibility(FFF3FPHdrCompatibility::Hdr10);
+            next.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+            next.sourcePeakNits = 1000.0f;
+            next.dynamicMetadata = true;
+        } else if (av_packet_side_data_get(parameters->coded_side_data,
             parameters->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR10_PLUS) != nullptr) {
             next.format = FFF3FPHdrFormat::Hdr10Plus;
             next.compatibility = Compatibility(FFF3FPHdrCompatibility::Hdr10);
@@ -394,6 +401,66 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
     // left the gate false for any stream whose container omits color_trc.
     const bool vividBaselineIsHlg = next.format == FFF3FPHdrFormat::Hlg;
 
+    // ST 2094-50 (Application #5 / Eclipsa Video) is carried on an independent
+    // T.35 provider/oriented-code tuple and can coexist in a stream with
+    // other dynamic payloads; when its own syntax validates, it owns the frame.
+    // Build() also enforces minimum_application_version == 0 per C.2.1: an
+    // unrecognised minimum version is ignored and falls through to the other
+    // dynamic / static paths below.
+    bool app5Handled = false;
+    bool app5FrameParsed = false;
+    if (const auto* app5Data = av_frame_get_side_data(frame,
+        AV_FRAME_DATA_DYNAMIC_HDR_SMPTE_2094_APP5);
+        app5Data != nullptr && app5Data->size >= sizeof(AVDynamicHDRSmpte2094App5)) {
+        const auto* app5 = reinterpret_cast<const AVDynamicHDRSmpte2094App5*>(app5Data->data);
+        HdrApp5ToneMap model{};
+        if (HdrApp5::Build(*app5, model)) {
+            next.format = FFF3FPHdrFormat::Smpte2094App5;
+            next.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+            next.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+            next.dynamicMetadata = true;
+            next.dynamic = HdrDynamicMetadata{};
+            next.dynamic.kind = HdrMetadataKind::Smpte2094App5;
+            next.dynamic.applicationVersion = app5->application_version;
+            next.dynamic.pictureWidth = frame->width > 0 ? static_cast<std::uint32_t>(frame->width) : 0u;
+            next.dynamic.pictureHeight = frame->height > 0 ? static_cast<std::uint32_t>(frame->height) : 0u;
+            next.dynamic.app5 = model;
+            next.dynamic.serial = frameState_.dynamic.kind == HdrMetadataKind::Smpte2094App5
+                ? frameState_.dynamic.serial + 1 : 1;
+            const double nominalPeak = static_cast<double>(model.referenceWhiteNits) *
+                std::exp2(static_cast<double>(model.baselineHeadroom));
+            if (nominalPeak >= 1.0 && nominalPeak <= 10000.0) {
+                next.sourcePeakNits = static_cast<float>(nominalPeak);
+                if (model.hasAdaptiveToneMap) dynamicSourcePeak = true;
+            }
+            if (streamState_.format != FFF3FPHdrFormat::Smpte2094App5) {
+                streamState_.format = FFF3FPHdrFormat::Smpte2094App5;
+                streamState_.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+                streamState_.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+            }
+            streamState_.dynamicMetadata = true;
+            streamState_.dynamic.kind = HdrMetadataKind::Smpte2094App5;
+            streamState_.dynamic.applicationVersion = next.dynamic.applicationVersion;
+            streamState_.dynamic.app5 = model;
+            app5Handled = true;
+            app5FrameParsed = true;
+        }
+    }
+
+    // next.dynamic inherited from streamState_ only carries a stale kind tag
+    // (its curve fields are empty). For App5, drop that inherited tag unless this
+    // frame's own SEI parsed above; the bounded hold below then restores the last
+    // valid full model cleanly (or falls back after the hold limit).
+    if (!app5Handled && next.dynamic.kind == HdrMetadataKind::Smpte2094App5) {
+        next.dynamic = {};
+        if (next.format == FFF3FPHdrFormat::Smpte2094App5) {
+            next.format = FFF3FPHdrFormat::Hdr10;
+            next.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
+            next.dynamicMetadata = false;
+        }
+    }
+
+    if (!app5Handled)
     if (const auto* vividData = av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_VIVID);
         vividData != nullptr && vividData->size >= sizeof(AVDynamicHDRVivid)) {
         const auto* vivid = reinterpret_cast<const AVDynamicHDRVivid*>(vividData->data);
@@ -474,6 +541,31 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
         // bounded number of frames: past that the stream is treated as not
         // carrying dynamic metadata at all, which also stops a stale snapshot
         // surviving a seek.
+        // ST 2094-50 bounded hold across frames that omit SEI. Held App5 frames
+        // keep the previous full gain-curve model and previous source peak.
+        if (!app5FrameParsed && !injectedActive_ &&
+            streamState_.format == FFF3FPHdrFormat::Smpte2094App5 &&
+            frameState_.dynamic.kind == HdrMetadataKind::Smpte2094App5) {
+            if (frameState_.dynamic.heldFrames < kHdrMetadataHoldFrameLimit) {
+                next.dynamic = frameState_.dynamic;
+                next.dynamic.heldFrames += 1;
+                next.format = FFF3FPHdrFormat::Smpte2094App5;
+                next.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+                next.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+                next.dynamicMetadata = true;
+                next.sourcePeakNits = frameState_.sourcePeakNits;
+                if (next.sourcePeakNits > 0.0f) dynamicSourcePeak = true;
+            } else {
+                next.dynamic = HdrDynamicMetadata{};
+                next.dynamicMetadata = false;
+                next.format = FFF3FPHdrFormat::Hdr10;
+                next.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
+                streamState_.format = FFF3FPHdrFormat::Hdr10;
+                streamState_.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
+                streamState_.dynamicMetadata = false;
+                streamState_.dynamic = {};
+            }
+        }
         // A stream declared as HDR10+ can omit this frame's SEI entirely.
         // Capture whether *this* frame carried its own dynamic payload before the kind
         // is retained: everything below is about frames that carry nothing, and must
@@ -997,6 +1089,7 @@ const char* HdrProcessor::FormatName(const FFF3FPHdrFormat format) noexcept {
     case FFF3FPHdrFormat::Hdr10Plus: return "HDR10+";
     case FFF3FPHdrFormat::Hlg: return "HLG";
     case FFF3FPHdrFormat::HdrVivid: return "HDR Vivid";
+    case FFF3FPHdrFormat::Smpte2094App5: return "Eclipsa Video (2094-50)";
     default: return "SDR";
     }
 }
@@ -1008,6 +1101,7 @@ const char* HdrProcessor::ProcessingPathName(const FFF3FPHdrProcessingPath path)
     case FFF3FPHdrProcessingPath::HlgDisplayMapped: return "HLG display mapping";
     case FFF3FPHdrProcessingPath::ExternalDynamic: return "Caller-supplied colour transform";
     case FFF3FPHdrProcessingPath::HdrVividDynamic: return "HDR Vivid dynamic peak mapping";
+    case FFF3FPHdrProcessingPath::Smpte2094App5Dynamic: return "SMPTE 2094-50 headroom-adaptive tone mapping";
     default: return "None";
     }
 }

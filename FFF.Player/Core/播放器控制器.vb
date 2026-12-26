@@ -2711,6 +2711,7 @@ Public NotInheritable Class 播放器控制器
             Case HDR格式.HDR10Plus : Return "HDR10+"
             Case HDR格式.HLG : Return "HDR HLG"
             Case HDR格式.HDRVivid : Return "HDR Vivid"
+            Case HDR格式.SMPTE2094App5 : Return "Eclipsa Video (2094-50)"
             Case Else : Return "HDR10 PQ"
         End Select
     End Function

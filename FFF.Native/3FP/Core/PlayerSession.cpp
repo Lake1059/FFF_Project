@@ -11871,7 +11871,10 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     snapshot_.actualColorMode = videoRenderer_.ActualColorMode();
     snapshot_.sourcePeakNits = static_cast<std::uint32_t>(std::lround(videoRenderer_.SourcePeakNits()));
     const auto frameHdrState = videoRenderer_.HdrState();
-    ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), frameHdrState, videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
+    const auto streamHdrForSnap = videoRenderer_.StreamHdrState();
+    const bool app5PromotedNow = snapshot_.hdrFormat != FFF3FPHdrFormat::Smpte2094App5 &&
+        streamHdrForSnap.format == FFF3FPHdrFormat::Smpte2094App5;
+    ApplyHdrState(snapshot_, streamHdrForSnap, frameHdrState, videoRenderer_.DynamicToneMappingFlags(), videoRenderer_.DynamicWindowTargetPeakNits());
     if (frameHdrState.dynamic.degrade != HdrMetadataDegrade::None) {
         const char* degradeName = "未知原因";
         switch (frameHdrState.dynamic.degrade) {
@@ -11888,7 +11891,7 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     }
     UpdateAudioDiagnostics();
     PublishSnapshot();
-    if (firstFrameForMedia && !seekPreview) {
+    if ((firstFrameForMedia || app5PromotedNow) && !seekPreview) {
         RebuildMediaInfo();
         // docs/146: the startup CPU-set window ends with the first picture on screen.
         // Idempotent, and a no-op unless FFF_STARTUP_PLACEMENT was enabled; the host keeps
@@ -14604,6 +14607,9 @@ MediaColorResolution ResolveAppliedMediaColor(
     auto effectiveHdr = hdrFormat;
     if (effectiveHdr == FFF3FPHdrFormat::Sdr) {
         if (av_packet_side_data_get(parameters->coded_side_data,
+            parameters->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5) != nullptr) {
+            effectiveHdr = FFF3FPHdrFormat::Smpte2094App5;
+        } else if (av_packet_side_data_get(parameters->coded_side_data,
             parameters->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR10_PLUS) != nullptr) {
             effectiveHdr = FFF3FPHdrFormat::Hdr10Plus;
         } else if (result.transfer.value == AVCOL_TRC_SMPTE2084) {
@@ -15009,6 +15015,14 @@ void PlayerSession::RebuildMediaInfo() noexcept {
                 hdr.dynamic.applicationVersion != 0xFF) {
                 json << ",\"hdr10PlusApplicationVersion\":"
                      << static_cast<std::uint32_t>(hdr.dynamic.applicationVersion);
+            } else if (hdr.dynamic.kind == HdrMetadataKind::Smpte2094App5 &&
+                hdr.dynamic.applicationVersion != 0xFF) {
+                json << ",\"smpte2094App5ApplicationVersion\":"
+                     << static_cast<std::uint32_t>(hdr.dynamic.applicationVersion)
+                     << ",\"smpte2094App5ReferenceWhiteNits\":"
+                     << hdr.dynamic.app5.referenceWhiteNits
+                     << ",\"smpte2094App5AdaptiveToneMap\":"
+                     << (hdr.dynamic.app5.hasAdaptiveToneMap ? "true" : "false");
             }
             if (isCurrentVideoStream) {
                 // Live shader-applied dynamic mapping features (curve, local

@@ -31,6 +31,7 @@ Public Enum HDR格式 As UInteger
     ' 保留的旧 ABI 槽位：内核不再产生此值。
     ReservedHdrFormat4 = 4
     HDRVivid = 5
+    SMPTE2094App5 = 6
 End Enum
 
 Public Enum HDR处理路径 As UInteger
@@ -43,6 +44,7 @@ Public Enum HDR处理路径 As UInteger
     ReservedHdrPath5 = 5
     HDRVivid动态映射 = 6
     外部色彩变换 = 7
+    SMPTE2094App5动态映射 = 8
 End Enum
 
 ' 保留的旧 ABI 镜像：内核不再产生此值。

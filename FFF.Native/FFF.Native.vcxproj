@@ -219,6 +219,7 @@
     <ClInclude Include="3FP\Hdr\HdrDynamicMetadata.h" />
     <ClInclude Include="3FP\Hdr\HdrMetadataParse.h" />
     <ClInclude Include="3FP\Hdr\HdrToneCurve.h" />
+    <ClInclude Include="3FP\Hdr\HdrApp5ToneMap.h" />
     <ClInclude Include="3FP\Render\ShaderBytecode.h" />
     <ClInclude Include="3FP\Render\CicpSupport.h" />
     <ClInclude Include="3FP\Render\SdrShaderBytecode.h" />
@@ -288,6 +289,7 @@
     <ClCompile Include="3FP\Hdr\HdrProcessor.cpp" />
     <ClCompile Include="3FP\Hdr\HdrMetadataParse.cpp" />
     <ClCompile Include="3FP\Hdr\HdrToneCurve.cpp" />
+    <ClCompile Include="3FP\Hdr\HdrApp5ToneMap.cpp" />
     <ClCompile Include="3FP\Render\VideoRenderer.cpp" />
     <ClCompile Include="3FP\Render\ScreenshotJxlEncoder.cpp" />
     <ClCompile Include="3FP\Render\D3D12\D3D12VideoRenderer.cpp" />
