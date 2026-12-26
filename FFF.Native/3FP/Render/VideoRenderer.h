@@ -465,6 +465,13 @@ public:
     bool RequestRecoveryIfDeviceLost() noexcept;
     FFFResult RecreateDeviceResources() noexcept;
     void ClearDeviceRecoveryRequest() noexcept;
+    // Thread-safe in-memory diagnostics for the current playback: one-shot
+    // notices when frames fall off the D3D12 decoder-surface direct path.
+    // Never written to disk; PlayerSession clears the list when a new media
+    // starts opening. `AppendDiagnosticNotice` is the D3D12 renderer's sink.
+    std::string DiagnosticNotices() const;
+    void ClearDiagnosticNotices() noexcept;
+    void AppendDiagnosticNotice(const char* message) noexcept;
     void ResetMedia() noexcept;
     // Pause-only cache trim. Keeps the visible frame and source textures,
     // releases upload/readback staging, scale chains and the NVIDIA bridge.
@@ -591,6 +598,10 @@ private:
         if (ClassifyVrrState() != FFF3FP_VRR_STATE_ACTIVE) return false;
         return true;
     }
+    // One-shot per-playback renderer diagnostics (HDR chain fallback, VRR
+    // rejection/downgrade). `bit` selects a per-playback slot in
+    // noticedRendererBits_; first occurrence only appends to the shared list.
+    void NoteRendererDiagnostic(std::uint32_t bit, const char* message) noexcept;
     // Re-read NVAPI + OS capability for the window's monitor and cache the bits. Called
     // under deviceMutex_ on the API/session thread.
     void ProbeVrrCapabilityLocked() noexcept;
@@ -916,10 +927,18 @@ private:
     // alone does not throttle a waitable chain: Present returns immediately and
     // the queue can run ahead until this object is waited on.
     HANDLE swapChainWaitable_ = nullptr;
+    // Declared before d3d12_ on purpose: the renderer's diagnostic sink may run
+    // during the renderer's lifetime, so the list and its lock must outlive it.
+    mutable std::mutex diagnosticMutex_;
+    std::vector<std::string> diagnosticNotices_;
+    // Per-playback bitmask for renderer-originated diagnostic notices (HDR
+    // fallback, VRR downgrade); cleared together with the notice list.
+    std::atomic<std::uint32_t> noticedRendererBits_{0};
     std::unique_ptr<D3D12VideoRenderer> d3d12_;
     // D3D12 is the default pipeline (decode D3D12VA + direct-sampled render).
-    // Device/swap-chain failures auto-fallback to the D3D11 backend via
-    // d3d12Rejected_; hosts can still pin either backend explicitly.
+    // A D3D12 device/swap-chain failure is reported to the host as a D3D12 error
+    // (HRESULT in the message); there is no automatic D3D11 fallback. The host
+    // selects the backend explicitly through SetRenderBackend().
     std::atomic<std::uint32_t> requestedBackend_{1};
     std::atomic<std::uint32_t> activeBackend_{0};
     std::atomic<bool> d3d12Rejected_{false};

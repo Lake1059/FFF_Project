@@ -4,6 +4,7 @@
 #include "3FP/Render/D3D12/NvidiaD3D12VideoBridge.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -94,6 +95,13 @@ public:
     UINT SwapChainBufferCount() const noexcept { return bufferCount_; }
     HRESULT ReleaseBuffers() noexcept;
     HRESULT ResetVideo() noexcept;
+    // In-memory, per-playback direct-sampling diagnostics for the host's media
+    // info view (never written to disk). The renderer hands one-shot notices to
+    // this sink; ResetVideo() and ResetDiagnosticNotices() start a fresh
+    // playback so the next session records its own notices again.
+    using DiagnosticSink = void (*)(void* context, const char* message) noexcept;
+    void SetDiagnosticSink(DiagnosticSink sink, void* context) noexcept;
+    void ResetDiagnosticNotices() noexcept;
     // Pause-only residency trim: waits for queued work, drops the NVIDIA bridge
     // (its output ring and D3D11 device), scale chains, upload/readback staging
     // and retired overlays, while keeping the visible decoded/software frame.
@@ -301,6 +309,15 @@ private:
     bool directDecodeActive_ = false;
     bool directFallbackPending_ = false;
     int directDecodeSetting_ = -1;
+    // True when the bound decoder surface carries ALLOW_SIMULTANEOUS_ACCESS.
+    // Such a texture has an immutable layout and is implicitly promoted from
+    // COMMON on the shader read, so the draw must not put an explicit
+    // COMMON <-> PIXEL_SHADER_RESOURCE transition on it.
+    bool directSimultaneous_ = false;
+    // Host notice sink and the per-playback bitmask of reasons already recorded.
+    DiagnosticSink diagnosticSink_ = nullptr;
+    void* diagnosticSinkContext_ = nullptr;
+    std::atomic<std::uint32_t> noticedDirectBits_{0};
     // Auxiliary layer straight off the decoder's surface (see UploadPicture's
     // elDecoded): a P010 copy of the enhancement slice, sampled as two plane views.
     // `ElPacked_` says the resident picture's layer came in that way, which is what
@@ -319,6 +336,7 @@ private:
     DXGI_FORMAT elDirectFormat_ = DXGI_FORMAT_UNKNOWN;
     bool elDirectActive_ = false;
     bool elDirectArray_ = false;
+    bool elDirectSimultaneous_ = false;
     // 诊断状态（见 ElVerifyEnabled）：读回缓冲与按帧记账。
     struct ElVerify {
         Buffer buffer;

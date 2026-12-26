@@ -8,6 +8,7 @@ Public Class Form媒体信息
     Private ReadOnly 获取输出尺寸 As Func(Of Size)
     Private ReadOnly 获取音频峰值 As Func(Of Single())
     Private ReadOnly 获取输入音频峰值 As Func(Of Single())
+    Private ReadOnly 获取诊断记录 As Func(Of String)
     Private ReadOnly 响度条 As LakeUI.ExcellentProgressBar()
     Private ReadOnly 输入响度条 As LakeUI.ExcellentProgressBar()
     Private ReadOnly 刷新定时器 As New LakeUI.PrecisionTimer With {.Interval = 200, .SynchronizingObject = Me}
@@ -28,7 +29,8 @@ Public Class Form媒体信息
                    Optional wasapiProvider As Func(Of WASAPI共享模式) = Nothing,
                    Optional outputSizeProvider As Func(Of Size) = Nothing,
                    Optional audioPeakProvider As Func(Of Single()) = Nothing,
-                   Optional inputAudioPeakProvider As Func(Of Single()) = Nothing)
+                   Optional inputAudioPeakProvider As Func(Of Single()) = Nothing,
+                   Optional diagnosticNoticeProvider As Func(Of String) = Nothing)
         InitializeComponent()
         响度条 = {输出EPB_L, 输出EPB_R, 输出EPB_C, 输出EPB_LFE, 输出EPB_SL, 输出EPB_SR, 输出EPB_BL, 输出EPB_BR}
         输入响度条 = {输入EPB_L, 输入EPB_R, 输入EPB_C, 输入EPB_LFE, 输入EPB_SL, EPB_SR输入, 输入EPB_BL, 输入EPB_BR}
@@ -36,6 +38,7 @@ Public Class Form媒体信息
         获取WASAPI模式 = wasapiProvider : 获取输出尺寸 = outputSizeProvider
         获取音频峰值 = audioPeakProvider
         获取输入音频峰值 = inputAudioPeakProvider
+        获取诊断记录 = diagnosticNoticeProvider
     End Sub
 
     Private Sub Form媒体信息_Load(sender As Object, e As EventArgs) Handles MyBase.Load
@@ -177,7 +180,8 @@ Public Class Form媒体信息
         ' x.HDR处理说明 / x.动态HDR元数据），它们的任何变化仍在签名里。
         Dim HDR签名 = If(快照 Is Nothing, String.Empty,
             $"{快照.当前视频流}:{快照.实际色彩模式}:{快照.HDR回退有效}:{快照.显示器峰值尼特}:{快照.HDR有效目标峰值尼特}")
-        Dim 签名 = If(信息 Is Nothing, "", $"{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}")
+        Dim 诊断文本 As String = If(获取诊断记录 Is Nothing, String.Empty, If(安全获取(获取诊断记录), String.Empty))
+        Dim 签名 = If(信息 Is Nothing, "", $"{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}|diag:{诊断文本}")
         If 签名 = 元数据签名 Then Return
         元数据签名 = 签名
         ' 重建前捕获选中项的稳定标识（分组名 + 首子项文本），填充完成后恢复；
@@ -284,6 +288,20 @@ Public Class Form媒体信息
                     添加条目如果有值(group, "未压缩内容 MD5", 流.未压缩内容MD5)
                 End If
             Next
+            ' 报错相关：本次播放内核记录的就地诊断（只驻内存、不落盘），固定放在列表最下方。
+            添加分组("diagnostics", "报错相关")
+            Dim 诊断行 = If(String.IsNullOrWhiteSpace(诊断文本),
+                Array.Empty(Of String)(),
+                诊断文本.Split(New Char() {ControlChars.Cr, ControlChars.Lf}, StringSplitOptions.RemoveEmptyEntries))
+            If 诊断行.Length = 0 Then
+                添加条目("diagnostics", "诊断", "无")
+            Else
+                For i = 0 To 诊断行.Length - 1
+                    Dim 内容 = 诊断行(i).Trim()
+                    If 内容.Length = 0 Then Continue For
+                    添加条目("diagnostics", If(诊断行.Length > 1, $"诊断 {i + 1}", "诊断"), 内容)
+                Next
+            End If
             ' 恢复重建前的选中（EndUpdate 统一重建选中索引，比逐条刷新便宜）。
             If 选中标识.Count > 0 Then
                 For Each 项 In UltraDetailListView1.Items

@@ -1511,6 +1511,13 @@ FFF3FP_API FFFResult FFF3FP_ProbeSubtitleStreams(const char* localPathUtf8,
     char* outputUtf8, std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 FFF3FP_API FFFResult FFF3FP_GetLastError(FFF3FPHandle player, char* outputUtf8,
     std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
+// In-memory diagnostics recorded during the current playback (newline-separated
+// UTF-8, e.g. one-shot notices when frames leave the D3D12 decoder-surface
+// direct path). Never written to disk; cleared whenever a new media starts
+// opening. Same two-call buffer contract as FFF3FP_GetLastError; an empty
+// string with Success means nothing was recorded.
+FFF3FP_API FFFResult FFF3FP_GetDiagnosticNotices(FFF3FPHandle player, char* outputUtf8,
+    std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 // Render-target diagnostics. RenderTargetInfo reports the
 // current swapchain/client/destination sizes (for App-side overlay positioning
 // and pixel-probe coordinate mapping).

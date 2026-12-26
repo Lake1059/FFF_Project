@@ -1489,7 +1489,8 @@ Public Class Form1
                 Function() 播放控制器.WASAPI模式,
                 Function() 画面控件.ClientSize,
                 AddressOf 播放控制器.读取音频峰值,
-                AddressOf 播放控制器.读取输入音频峰值)
+                AddressOf 播放控制器.读取输入音频峰值,
+                AddressOf 播放控制器.安全读取诊断记录)
             AddHandler 媒体信息窗口.FormClosed,
                 Sub(sender, args)
                     If Object.ReferenceEquals(sender, 媒体信息窗口) Then 媒体信息窗口 = Nothing

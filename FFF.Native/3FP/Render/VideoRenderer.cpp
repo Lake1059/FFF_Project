@@ -34,6 +34,15 @@ extern "C" void FFF_LedgerPresentComplete(std::uint64_t, std::uint64_t, std::int
 
 namespace {
 
+// Per-playback slots for renderer-originated diagnostic notices.
+enum RendererNoticeBit : std::uint32_t {
+    RendererNoticeHdrDemoted = 0,
+    RendererNoticeHdr10Fallback,
+    RendererNoticeSdrFallback,
+    RendererNoticeVrrRejected,
+    RendererNoticeVrrDowngraded,
+};
+
 // AVHWDeviceContext::free is a plain function pointer, so the decoder-binding
 // count travels through user_opaque instead of a capturing lambda.
 struct D3D12DecoderBinding {
@@ -3301,6 +3310,9 @@ FFFResult PlayerVideoRenderer::SetWindow(const HWND window) noexcept {
             fallbackReason_ = wantsHdrPath ? std::string{} :
                 "True HDR output is only available for HDR or wide-gamut sources.";
         } catch (...) {}
+        if (!wantsHdrPath)
+            NoteRendererDiagnostic(RendererNoticeHdrDemoted,
+                "HDR 输出降级：当前片源不是 HDR/广色域，改用 SDR 输出");
     }
     return FFFResult::Success;
 }
@@ -3587,6 +3599,8 @@ FFFResult PlayerVideoRenderer::SetColorMode(const FFF3FPColorMode mode, const fl
         try { std::lock_guard fallbackLock(fallbackMutex_);
             fallbackReason_ = "True HDR output is only available for HDR or wide-gamut sources.";
         } catch (...) {}
+        NoteRendererDiagnostic(RendererNoticeHdrDemoted,
+            "HDR 输出降级：当前片源不是 HDR/广色域，改用 SDR 输出");
     } else if (requestedMode_ == FFF3FPColorMode::MapToHdr && !OutputSupportsHdr()) {
         // The request is valid in principle, but this window's current output
         // cannot carry an HDR swap chain. Demote at the same point the SDR-only
@@ -3596,6 +3610,8 @@ FFFResult PlayerVideoRenderer::SetColorMode(const FFF3FPColorMode mode, const fl
         try { std::lock_guard fallbackLock(fallbackMutex_);
             fallbackReason_ = "The target display or Windows Advanced Color mode does not support true HDR output.";
         } catch (...) {}
+        NoteRendererDiagnostic(RendererNoticeHdrDemoted,
+            "HDR 输出降级：显示器或系统未开启高级色彩模式，改用 SDR 输出");
     }
     // hdrPeakNits_ is an output-display override, never the source mastering
     // peak. SDR callers pass zero; source peak metadata is configured per frame.
@@ -3652,6 +3668,12 @@ FFFResult PlayerVideoRenderer::PrewarmDevice() noexcept {
     return EnsureDevice();
 }
 
+namespace {
+void ForwardD3D12DiagnosticNotice(void* const context, const char* const message) noexcept {
+    static_cast<PlayerVideoRenderer*>(context)->AppendDiagnosticNotice(message);
+}
+}
+
 FFFResult PlayerVideoRenderer::EnsureDevice() noexcept {
     if (d3d12_ || device_) return FFFResult::Success;
     if (!renderAdapter_) {
@@ -3686,16 +3708,25 @@ FFFResult PlayerVideoRenderer::EnsureDevice() noexcept {
         nvidiaAdapter_.store(desc.VendorId == FFF3FP::NvidiaVideo::NvidiaVendorId, std::memory_order_release);
     }
     uploadRingUnavailable_.store(false, std::memory_order_release);
-    if (WantsD3D12() && !d3d12Rejected_) {
+    if (WantsD3D12()) {
         auto dx12 = std::unique_ptr<D3D12VideoRenderer>(new (std::nothrow) D3D12VideoRenderer);
         const HRESULT hr = dx12 ? dx12->Initialize(renderAdapter_) : E_OUTOFMEMORY;
         if (SUCCEEDED(hr)) {
+            dx12->SetDiagnosticSink(&ForwardD3D12DiagnosticNotice, this);
             d3d12_ = std::move(dx12);
             return FFFResult::Success;
         }
-        d3d12Rejected_ = true;
+        // The host explicitly selected the D3D12 backend: report the D3D12
+        // failure instead of silently falling back to D3D11, so the user sees
+        // that the error is a D3D12 one and can retry or choose D3D11 themselves.
+        d3d12Rejected_.store(true, std::memory_order_release);
         d3d12FallbackReason_.store(hr, std::memory_order_release);
-        OutputDebugStringA("3FP: D3D12 device unavailable; using the D3D11 backend.\n");
+        std::ostringstream message;
+        message << "D3D12 playback device initialization failed (HRESULT 0x"
+                << std::hex << static_cast<std::uint32_t>(hr)
+                << "). D3D11 fallback is disabled; select the D3D11 backend to compare.";
+        SetError(message.str());
+        return FFFResult::DeviceFailure;
     }
     return EnsureD3D11Device();
 }
@@ -4389,6 +4420,12 @@ FFFResult PlayerVideoRenderer::EnsureSwapChain(std::uint32_t width, std::uint32_
         try { std::lock_guard fallbackLock(fallbackMutex_);
             fallbackReason_ = demoted ? reason : std::string{};
         } catch (...) {}
+        if (demoted)
+            NoteRendererDiagnostic(RendererNoticeHdrDemoted,
+                !wantsHdrPath ? "HDR 输出降级：当前片源不是 HDR/广色域，改用 SDR 输出" :
+                (hdrProcessor_.IsHdrSourceStream() || IsWideGamutSource() ?
+                    "HDR 输出降级：显示器或系统未启用高级色彩模式，改用 SDR 输出" :
+                    "HDR 输出降级：系统未启用高级色彩模式，SDR 片源保持 SDR 输出"));
         if (nextMode != actualMode_) {
             actualMode_ = nextMode;
             if (d3d12_ && hasCachedVideo_) hdrInputsDirty_.store(true, std::memory_order_release);
@@ -4507,11 +4544,17 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
                 return HandleD3D12Error(result, "D3D12 swap chain");
             }
             ReleaseSwapChain();
-            d3d12_.reset();
+            // D3D12 was explicitly selected: do not drop to D3D11 here. Report
+            // the D3D12 swap-chain failure so the user is told it is D3D12 and
+            // can retry or switch backend deliberately.
             PublishVideoRenderDiagnostics(true);
-            d3d12Rejected_ = true;
             d3d12FallbackReason_.store(result, std::memory_order_release);
-            description.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            std::ostringstream message;
+            message << "D3D12 playback swap chain creation failed (HRESULT 0x"
+                    << std::hex << static_cast<std::uint32_t>(result)
+                    << "). D3D11 fallback is disabled.";
+            SetError(message.str());
+            return FFFResult::DeviceFailure;
         }
     }
     if (swapChain_ == nullptr) {
@@ -4528,6 +4571,8 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
             try { std::lock_guard fallbackLock(fallbackMutex_);
                 fallbackReason_ = "The scRGB swap chain could not be created; trying HDR10 fallback.";
             } catch (...) {}
+            NoteRendererDiagnostic(RendererNoticeHdr10Fallback,
+                "HDR 输出降级：scRGB 交换链创建失败，尝试改用 HDR10");
             ReleaseSwapChain();
             swapWidth_ = swapHeight_ = 0;
             swapHdr_ = false;
@@ -4561,6 +4606,8 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
                 try { std::lock_guard fallbackLock(fallbackMutex_);
                     fallbackReason_ = "The scRGB color space was rejected; trying HDR10 fallback.";
                 } catch (...) {}
+                NoteRendererDiagnostic(RendererNoticeHdr10Fallback,
+                    "HDR 输出降级：scRGB 色彩空间被拒绝，尝试改用 HDR10");
                 ReleaseSwapChain();
                 swapWidth_ = swapHeight_ = 0;
                 swapHdr_ = false;
@@ -4571,10 +4618,14 @@ FFFResult PlayerVideoRenderer::CreateSwapChain(const std::uint32_t width,
                 try { std::lock_guard fallbackLock(fallbackMutex_);
                     fallbackReason_ = "The HDR10 PQ color space was rejected; using SDR.";
                 } catch (...) {}
+                NoteRendererDiagnostic(RendererNoticeSdrFallback,
+                    "HDR 输出降级：HDR10 色彩空间被拒绝，改用 SDR 输出");
             } else {
                 try { std::lock_guard fallbackLock(fallbackMutex_);
                     fallbackReason_ = "The swap chain rejected the scRGB color space.";
                 } catch (...) {}
+                NoteRendererDiagnostic(RendererNoticeSdrFallback,
+                    "HDR 输出降级：交换链拒绝 scRGB 色彩空间，改用 SDR 输出");
             }
             hdr10Output_ = false;
             actualMode_ = FFF3FPColorMode::MapToSdr;
@@ -4668,6 +4719,8 @@ FFFResult PlayerVideoRenderer::ReconfigureSwapChain(const bool hdr,
             try { std::lock_guard fallbackLock(fallbackMutex_);
                 fallbackReason_ = "The scRGB swap chain could not be resized; trying HDR10 fallback.";
             } catch (...) {}
+            NoteRendererDiagnostic(RendererNoticeHdr10Fallback,
+                "HDR 输出降级：scRGB 交换链缩放失败，尝试改用 HDR10");
             return ReconfigureSwapChain(true, 10, sourceBitDepth);
         }
         std::ostringstream message;
@@ -4692,16 +4745,22 @@ FFFResult PlayerVideoRenderer::ReconfigureSwapChain(const bool hdr,
                 try { std::lock_guard fallbackLock(fallbackMutex_);
                     fallbackReason_ = "The reconfigured scRGB chain was rejected; trying HDR10 fallback.";
                 } catch (...) {}
+                NoteRendererDiagnostic(RendererNoticeHdr10Fallback,
+                    "HDR 输出降级：重配后的 scRGB 色彩空间被拒绝，尝试改用 HDR10");
                 return ReconfigureSwapChain(true, 10, sourceBitDepth);
             }
             if (hdr10Chain) {
                 try { std::lock_guard fallbackLock(fallbackMutex_);
                     fallbackReason_ = "The reconfigured HDR10 PQ chain was rejected; using SDR.";
                 } catch (...) {}
+                NoteRendererDiagnostic(RendererNoticeSdrFallback,
+                    "HDR 输出降级：重配后的 HDR10 色彩空间被拒绝，改用 SDR 输出");
             } else {
                 try { std::lock_guard fallbackLock(fallbackMutex_);
                     fallbackReason_ = "The reconfigured swap chain rejected the scRGB color space.";
                 } catch (...) {}
+                NoteRendererDiagnostic(RendererNoticeSdrFallback,
+                    "HDR 输出降级：重配后的交换链拒绝 scRGB 色彩空间，改用 SDR 输出");
             }
             hdr10Output_ = false;
             actualMode_ = FFF3FPColorMode::MapToSdr;
@@ -4820,7 +4879,9 @@ HRESULT PlayerVideoRenderer::ResizeSwapChain(const std::uint32_t width, const st
 
 FFFResult PlayerVideoRenderer::HandleD3D12Error(const long result, const char* operation) noexcept {
     if (SUCCEEDED(result)) return FFFResult::Success;
-    d3d12Rejected_ = true;
+    // Do not latch d3d12Rejected_ here: the D3D12 backend stays the selected
+    // backend and recovery retries D3D12. If re-creation fails, EnsureDevice()
+    // reports the D3D12 HRESULT to the host instead of falling back to D3D11.
     d3d12FallbackReason_.store(result, std::memory_order_release);
     RequestDeviceRecovery(result, operation);
     return FFFResult::DeviceFailure;
@@ -10545,6 +10606,9 @@ FFFResult PlayerVideoRenderer::SetVrrEnabled(const bool enable) noexcept {
         !vrrPossible_.load(std::memory_order_acquire)) {
         // Fixed-refresh panel: keep the Present(1,0) path, do not tear.
         OutputDebugStringA("3FP: VRR rejected: panel reports possible=0.\n");
+        if (enable)
+            NoteRendererDiagnostic(RendererNoticeVrrRejected,
+                "VRR 未启用：显示器报告不支持可变刷新率");
         vrrRequested_.store(false, std::memory_order_release);
         return FFFResult::Success;
     }
@@ -10625,6 +10689,8 @@ void PlayerVideoRenderer::UpdateVrrWatchdog(const std::int64_t syncRefreshCount,
         if (++watchdogStreak_ >= 60) {
             vrrWatchdogDowngraded_.store(true, std::memory_order_release);
             OutputDebugStringA("3FP: VRR watchdog downgraded to Present(1,0): refresh not following over 60 presents.\n");
+            NoteRendererDiagnostic(RendererNoticeVrrDowngraded,
+                "VRR 已降级：刷新率连续未跟随呈现，恢复固定刷新率呈现");
         }
     } else {
         watchdogStreak_ = 0;
@@ -12026,6 +12092,51 @@ FFFResult PlayerVideoRenderer::RecreateDeviceResources() noexcept {
 
 void PlayerVideoRenderer::ClearDeviceRecoveryRequest() noexcept {
     deviceRecoveryRequested_.store(false, std::memory_order_release);
+}
+
+void PlayerVideoRenderer::NoteRendererDiagnostic(const std::uint32_t bit, const char* const message) noexcept {
+    if (message == nullptr || *message == '\0') return;
+    const auto flag = 1u << bit;
+    if ((noticedRendererBits_.fetch_or(flag, std::memory_order_relaxed) & flag) != 0) return;
+    AppendDiagnosticNotice(message);
+}
+
+void PlayerVideoRenderer::AppendDiagnosticNotice(const char* const message) noexcept {
+    if (message == nullptr || *message == '\0') return;
+    try {
+        constexpr std::size_t MaxDiagnosticNotices = 32;
+        std::lock_guard lock(diagnosticMutex_);
+        for (const auto& existing : diagnosticNotices_)
+            if (existing == message) return;
+        if (diagnosticNotices_.size() >= MaxDiagnosticNotices) return;
+        diagnosticNotices_.emplace_back(message);
+    } catch (...) {
+    }
+}
+
+std::string PlayerVideoRenderer::DiagnosticNotices() const {
+    try {
+        std::lock_guard lock(diagnosticMutex_);
+        std::string joined;
+        for (const auto& line : diagnosticNotices_) {
+            if (!joined.empty()) joined.push_back('\n');
+            joined += line;
+        }
+        return joined;
+    } catch (...) {
+        return {};
+    }
+}
+
+void PlayerVideoRenderer::ClearDiagnosticNotices() noexcept {
+    try {
+        std::lock_guard lock(diagnosticMutex_);
+        diagnosticNotices_.clear();
+    } catch (...) {
+    }
+    noticedRendererBits_.store(0, std::memory_order_relaxed);
+    std::lock_guard deviceLock(deviceMutex_);
+    if (d3d12_) d3d12_->ResetDiagnosticNotices();
 }
 
 void PlayerVideoRenderer::ResetMedia() noexcept {

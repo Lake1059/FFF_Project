@@ -314,6 +314,10 @@ public:
     FFFResult RequestAuxiliaryMetadata(std::uint32_t enabled) noexcept;
     std::string MediaInfo() const;
     std::string LastError() const;
+    // In-memory diagnostics recorded during the current playback (newline
+    // separated UTF-8; e.g. direct decoder-surface fallback notices). Never
+    // written to disk; cleared whenever a new media starts opening.
+    std::string DiagnosticNotices() const;
     // Structural ICC profile report built at open from the decoded frame's side
     // data. Always returns a valid JSON document ({"status":"absent"} when the
     // media carries no usable side-data profile); mirrors MediaInfo()'s lock
@@ -431,7 +435,10 @@ private:
     FFFResult RecreateAudioRenderer(const std::wstring& endpointId, bool exclusive,
         bool paused, std::string& error) noexcept;
     void SuspendAudioRenderer(bool releaseExclusive) noexcept;
-    FFFResult ResumeAudioRenderer() noexcept;
+    // announceFailure=false is the silent pure-audio endpoint retry: the first
+    // failure was already reported from Play(), repeated retries must not spam
+    // DeviceChanged / diagnostics every second while the endpoint stays busy.
+    FFFResult ResumeAudioRenderer(bool announceFailure = true) noexcept;
     bool RecoverAudioDevice() noexcept;
     bool RecoverVideoDevice() noexcept;
     FFFResult OpenFormat(const std::string& pathUtf8, AVFormatContext** format,
@@ -687,6 +694,10 @@ private:
         bool terminal = false) noexcept;
     void Fail(FFFResult result, std::string message, const char* operation = nullptr) noexcept;
     void Emit(FFF3FPEvent eventType, const std::string& detailJson) const noexcept;
+    // One-shot per-playback diagnostic notice for session-level fallbacks
+    // (GPU->CPU decode, audio route fallback, memory degrade, auxiliary layer).
+    // Appends to the renderer's in-memory notice list; `bit` dedupes per playback.
+    void NoteSessionDiagnostic(std::uint32_t bit, const std::string& message) noexcept;
     void RebuildMediaInfo() noexcept;
     // Per-media frame-rate ceiling (Hz) for the renderer's flip-rate bound, computed
     // from the stream's container frame-rate fields at every open / media switch /
@@ -1124,6 +1135,13 @@ private:
     std::int64_t qpcFrequency_;
     std::int64_t seekTarget100ns_;
     std::int64_t seekTargetFrame_;
+    // Audio-only sessions have no video seek pass to consume seekTarget100ns_.
+    // The demuxer seek installs both fields; the pump clears the regular target
+    // immediately (keeping the input pump running), while this audio-only copy
+    // keeps dropping pre-roll frames until the first audio frame at/after the
+    // target arrives, then clears itself. Keeps PCM preroll trimming and the
+    // bitstream burst filter anchored on the requested position.
+    std::int64_t audioOnlySeekFilter100ns_ = -1;
     bool keyframeSeekPending_;
     // Coalesced seek pump: for repeated fast-forward/rewind, only the newest
     // absolute target is worth executing. Older queued targets and the
@@ -1327,6 +1345,9 @@ private:
     // of the session so playback returns to the plain base-layer path.
     std::int32_t auxPairTimeouts_ = 0;
     bool auxPairWaitAbandoned_ = false;
+    // Per-playback bitmask for NoteSessionDiagnostic; cleared when a new media
+    // starts opening together with the renderer's diagnostic notice list.
+    std::atomic<std::uint32_t> noticedSessionBits_{0};
     // Frames this auxiliary track has produced since the stream was opened. The
     // presentation hold only engages after the first one: before that the queue
     // is empty because decoding has not started, not because a pair is late, and
@@ -1386,6 +1407,10 @@ private:
     // change. Everything that touches it runs on the session worker thread.
     static constexpr std::int64_t kAudioTargetBufferStep100ns = 300'000;
     std::int64_t audioTargetBuffer100ns_ = performance_.AudioInitial100ns();
+    // Pure-audio playback without a renderer (endpoint held by another process)
+    // retries the shared renderer from PumpPlayback about once per second.
+    // 0 = not armed yet; otherwise GetTickCount64() of the next attempt.
+    std::uint64_t audioRetryRendererTickMs_ = 0;
 
     // ── Unified memory budget ledger (docs/108, contract v1) ──────────────────
     // Every value below is bytes unless the name says 100ns. All of it is inert

@@ -70,6 +70,21 @@ using PlayerMediaText::AppendDictionaryJson;
 using PlayerMediaText::EscapeJson;
 using PlayerMediaText::CodecTagName;
 
+// Per-playback slots for session-level diagnostic notices (media info
+// "报错相关" group). One bit per reason, reset when a new media opens.
+enum SessionNoticeBit : std::uint32_t {
+    SessionNoticeDecodeFallback = 0,
+    SessionNoticeAudioExclusive,
+    SessionNoticeAudioUnavailable,
+    SessionNoticeAudioIamf,
+    SessionNoticeAudioPassthrough,
+    SessionNoticeDynamicMetadataDegrade,
+    SessionNoticeMemoryBudget,
+    SessionNoticeAuxSoftware,
+    SessionNoticeAuxUnpaired,
+    SessionNoticeAuxUnavailable,
+};
+
 // Experimental decoder-output pool: 3FP creates the D3D12 textures and hands
 // them to FFmpeg through AVHWFramesContext.pool. FFmpeg's D3D12VA get_buffer
 // only requires each pool entry to start with an AVD3D12VAFrame, so no FFmpeg
@@ -2406,6 +2421,12 @@ FFFResult PlayerSession::PrecheckMemoryBudget() noexcept {
     const auto budget = FFFPlayer::MemBudgetMath::ComputeTotalBudget(sample);
     const auto verdict = FFFPlayer::MemBudgetMath::ResolveFloors(budget, floors);
     precheckFloorStep_ = static_cast<std::uint8_t>(verdict.step);
+    if (verdict.step == FFFPlayer::MemBudgetMath::DegradeStep::VideoTwoFrames)
+        NoteSessionDiagnostic(SessionNoticeMemoryBudget,
+            "内存预算降档：可用内存偏低，视频缓冲由 3 帧降至 2 帧");
+    else if (verdict.step == FFFPlayer::MemBudgetMath::DegradeStep::DecodeFourThreads)
+        NoteSessionDiagnostic(SessionNoticeMemoryBudget,
+            "内存预算降档：可用内存偏低，视频缓冲降至 2 帧且解码线程由 8 降至 4");
     // docs/108 M-17: step 2 (DecodeFourThreads) is a 4-worker decode floor. Honour it on
     // the real decoder: the worker count is held at this cap for the whole open, so the
     // resident decode surfaces match the Σfloor the arbiter actually granted. 0 = no cap.
@@ -4047,7 +4068,7 @@ void PlayerSession::SuspendAudioRenderer(const bool releaseExclusive) noexcept {
     }
 }
 
-FFFResult PlayerSession::ResumeAudioRenderer() noexcept {
+FFFResult PlayerSession::ResumeAudioRenderer(const bool announceFailure) noexcept {
     if (audioRenderer_ || (audioDecoder_ == nullptr && externalAudioDecoder_ == nullptr))
         return FFFResult::Success;
     const auto position = std::max<std::int64_t>(0, snapshot_.position100ns);
@@ -4068,13 +4089,18 @@ FFFResult PlayerSession::ResumeAudioRenderer() noexcept {
         // the media session playable on its video/QPC clock and remember the
         // user's effective mode as shared instead of failing the whole file.
         audioExclusive_ = false;
-        const auto reason = error.empty()
-            ? std::string("The Windows audio output device is currently unavailable.")
-            : std::move(error);
-        RebuildMediaInfo();
-        Emit(FFF3FPEvent::DeviceChanged,
-            "{\"type\":\"audio\",\"exclusive\":false,\"audioUnavailable\":true,\"reason\":\"" +
-            EscapeJson(reason + " The media continued in shared mode without audio output.") + "\"}");
+        if (announceFailure) {
+            const auto reason = error.empty()
+                ? std::string("The Windows audio output device is currently unavailable.")
+                : std::move(error);
+            RebuildMediaInfo();
+            Emit(FFF3FPEvent::DeviceChanged,
+                "{\"type\":\"audio\",\"exclusive\":false,\"audioUnavailable\":true,\"reason\":\"" +
+                EscapeJson(reason + " The media continued in shared mode without audio output.") + "\"}");
+            NoteSessionDiagnostic(SessionNoticeAudioUnavailable,
+                "音频回退：音频设备不可用（可能被其他应用独占），当前以共享模式继续但暂时无声（原因：" +
+                reason + "）");
+        }
         return FFFResult::Success;
     }
     // The renderer was rebuilt, so the endpoint capability answer may differ:
@@ -4094,6 +4120,8 @@ FFFResult PlayerSession::ResumeAudioRenderer() noexcept {
         Emit(FFF3FPEvent::DeviceChanged,
             "{\"type\":\"audio\",\"exclusive\":false,\"exclusiveFallback\":true,\"reason\":\"" +
             EscapeJson(reason + " Playback continued in shared mode.") + "\"}");
+        NoteSessionDiagnostic(SessionNoticeAudioExclusive,
+            "音频回退：独占模式不可用，已切换到 WASAPI 共享模式（原因：" + reason + "）");
     }
     return FFFResult::Success;
 }
@@ -4137,6 +4165,9 @@ bool PlayerSession::RecoverAudioDevice() noexcept {
                 "The new audio device does not support the active exclusive format; playback continued in shared mode." :
                 exclusiveError + " Playback continued in shared mode.",
             "audio-device-recovery");
+        NoteSessionDiagnostic(SessionNoticeAudioExclusive,
+            "音频回退：音频设备恢复后独占模式不可用，已切换到 WASAPI 共享模式" +
+            (exclusiveError.empty() ? std::string{} : "（原因：" + exclusiveError + "）"));
     }
     return true;
 }
@@ -4392,6 +4423,8 @@ FFFResult PlayerSession::SetAudioExclusiveMode(const bool exclusive) noexcept {
                 Emit(FFF3FPEvent::DeviceChanged,
                     "{\"type\":\"audio\",\"exclusive\":false,\"exclusiveFallback\":true,\"reason\":\"" +
                     EscapeJson(reason + " Playback continued in shared mode.") + "\"}");
+                NoteSessionDiagnostic(SessionNoticeAudioExclusive,
+                    "音频回退：独占模式不可用，已切换到 WASAPI 共享模式（原因：" + reason + "）");
             } else {
                 Emit(FFF3FPEvent::DeviceChanged, std::string("{\"type\":\"audio\",\"exclusive\":") +
                     (audioExclusive_ ? "true}" : "false}"));
@@ -4422,10 +4455,17 @@ FFFResult PlayerSession::SetPlaybackRate(const double rate) noexcept {
     }
     Enqueue([this, rate] {
         if (rate == playbackRate_.load()) return;
-        const auto position = state_.load() == FFF3FPState::Playing ? ClockPosition() : snapshot_.position100ns;
+        const auto state = state_.load();
+        const auto position = state == FFF3FPState::Playing ? ClockPosition() : snapshot_.position100ns;
         const auto previous = playbackRate_.load();
         playbackRate_ = rate;
-        if (format_ && !staticImage_ && !snapshot_.waitingForInput &&
+        // A paused audio-only pipeline has no video frame to re-present and no
+        // queued audio to re-time; seeking here only re-enters the demuxer after
+        // the paused seek's input pump has already raced the short WAV to EOF,
+        // which surfaced a spurious "reader was rolled back" error. The new rate
+        // takes effect when playback resumes.
+        const bool pausedAudioOnly = state != FFF3FPState::Playing && videoStream_ < 0;
+        if (format_ && !staticImage_ && !pausedAudioOnly && !snapshot_.waitingForInput &&
             DoSeek(position) != FFFResult::Success) playbackRate_ = previous;
         if (format_) RebuildMediaInfo();
         PublishSnapshot();
@@ -5517,6 +5557,13 @@ FFFResult PlayerSession::GetAudioPeakLevels(FFF3FPAudioPeakLevels& output) const
 }
 std::string PlayerSession::MediaInfo() const { std::lock_guard lock(mutex_); return mediaInfoJson_; }
 std::string PlayerSession::LastError() const { std::lock_guard lock(errorMutex_); return lastError_; }
+std::string PlayerSession::DiagnosticNotices() const { return videoRenderer_.DiagnosticNotices(); }
+void PlayerSession::NoteSessionDiagnostic(const std::uint32_t bit, const std::string& message) noexcept {
+    if (message.empty()) return;
+    const auto flag = 1u << bit;
+    if ((noticedSessionBits_.fetch_or(flag, std::memory_order_relaxed) & flag) != 0) return;
+    videoRenderer_.AppendDiagnosticNotice(message.c_str());
+}
 std::string PlayerSession::IccProfileJson() const {
     std::lock_guard lock(snapshotMutex_);
     if (!hasPublishedIcc_) return R"({"status":"absent"})";
@@ -7157,6 +7204,11 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
     // image is what makes the close keep the cached picture on screen.
     const bool keepStillImage = staticImage_;
     DoClose(FFF3FPState::Opening, true, keepStillImage);
+    // Diagnostics belong to one playback: every Open starts a clean in-memory
+    // list (never written to disk), so the media-info view shows only notices
+    // produced while this media is playing.
+    videoRenderer_.ClearDiagnosticNotices();
+    noticedSessionBits_.store(0, std::memory_order_relaxed);
     // A sidecar belongs to one media identity. Clear it before the new open so
     // a failed or sidecar-less file cannot inherit the previous file's packet
     // offsets.
@@ -7610,12 +7662,18 @@ void PlayerSession::DoOpen(std::string path, const bool networkInput,
     if (AbortOpenIfInterrupted()) return;
     Emit(FFF3FPEvent::OpenCompleted, "{\"success\":true,\"generation\":" +
         std::to_string(activeInputGeneration_.load(std::memory_order_acquire)) + "}");
-    if (hardwareFallback)
+    if (hardwareFallback) {
         Emit(FFF3FPEvent::DeviceChanged,
             "{\"type\":\"video\",\"decodeMode\":1,\"fallback\":true,\"reason\":\"" +
             EscapeJson(hardwareFailureReason.empty()
                 ? "The GPU rejected the video stream; playback is using CPU decoding."
                 : hardwareFailureReason) + "\"}");
+        NoteSessionDiagnostic(SessionNoticeDecodeFallback,
+            "解码回退：GPU 解码不可用，当前以 CPU 解码播放（原因：" +
+            (hardwareFailureReason.empty()
+                ? std::string("The GPU rejected the video stream; playback is using CPU decoding.")
+                : hardwareFailureReason) + "）");
+    }
     if (forcedSdrOutput)
         // "requested" is the host's original ask (MapToHdr == 2 -- the
         // downgrade only fires in that case) and "actual" is read from the
@@ -8831,6 +8889,9 @@ FFFResult PlayerSession::FallbackToSoftwareVideoDecoder(const char* reason) noex
     Emit(FFF3FPEvent::DeviceChanged,
         "{\"type\":\"video\",\"decodeMode\":1,\"fallback\":true,\"reason\":\"" + EscapeJson(reason == nullptr ?
             "The hardware decoder failed." : reason) + "\"}");
+    NoteSessionDiagnostic(SessionNoticeDecodeFallback,
+        "解码回退：GPU 解码失败，已改用 CPU 解码（原因：" +
+        std::string(reason == nullptr ? "The hardware decoder failed." : reason) + "）");
     return FFFResult::Success;
 }
 
@@ -8960,9 +9021,24 @@ void PlayerSession::PumpPlayback() noexcept {
     }
     if (videoStream_ < 0 && audioStream_ >= 0 && !audioRenderer_) {
         // Windows can block both shared and exclusive initialization while a
-        // different process owns the endpoint. Keep audio-only media on its
-        // normal wall clock instead of draining the entire file immediately.
+        // different process owns the endpoint. Keep pure-audio media on its
+        // normal wall clock instead of draining the entire file immediately, and
+        // retry the shared renderer about once per second: the endpoint can free
+        // up later, and until it does this is the only reason audio-only media
+        // would stay silent for the whole track.
+        const auto nowMs = GetTickCount64();
         snapshot_.position100ns = std::min(ClockPosition(), snapshot_.duration100ns);
+        if (audioRetryRendererTickMs_ == 0) audioRetryRendererTickMs_ = nowMs + 1000;
+        if (nowMs >= audioRetryRendererTickMs_) {
+            audioRetryRendererTickMs_ = nowMs + 1000;
+            (void)ResumeAudioRenderer(false);
+            if (audioRenderer_) {
+                ApplyAudioPlaybackPause(true);
+                ResetClock(snapshot_.position100ns);
+                RebuildMediaInfo();
+            }
+        }
+        UpdateAudioDiagnostics();
         PublishSnapshot();
         if (snapshot_.duration100ns > 0 && snapshot_.position100ns >= snapshot_.duration100ns)
             FlushAtEnd();
@@ -9026,7 +9102,12 @@ void PlayerSession::PumpPlayback() noexcept {
         DecodePendingPacket(true);
         return;
     }
-    if (videoStream_ < 0 && audioRenderer_ && audioBuffered >= audioTargetBuffer100ns_) { Sleep(2); return; }
+    // Audio-only sessions deliberately have no separate "audio buffered full" exit
+    // here: they fall through to the same demux and back-pressure gates as a video
+    // session. While the renderer target is full, surplus packets queue in the
+    // shared pendingAudioPackets_ lane and the common tail below sleeps; once the
+    // target frees up the same pending lane feeds the decoder. The old dedicated
+    // Sleep(2) exit skipped demux, external-audio pumping and the shared gates.
     if (externalFormat_ != nullptr && audioRenderer_ && !delayAudioUntilVideo &&
         audioBuffered < audioTargetBuffer100ns_) PumpExternalAudio();
     if (demuxEnded_) {
@@ -9372,6 +9453,8 @@ bool PlayerSession::TryOpenIamfAudioDecoder() noexcept {
         Emit(FFF3FPEvent::DeviceChanged,
             "{\"type\":\"audio\",\"iamf\":true,\"fallback\":true,\"reason\":\"" +
             EscapeJson(error) + "\"}");
+        NoteSessionDiagnostic(SessionNoticeAudioIamf,
+            "音频回退：IAMF 空间音频解码器不可用，已回退到常规解码（原因：" + error + "）");
         return false;
     }
     iamfDecoder_ = std::move(decoder);
@@ -9458,6 +9541,8 @@ void PlayerSession::FallBackFromIamf(const std::string& reason) noexcept {
     Emit(FFF3FPEvent::DeviceChanged,
         "{\"type\":\"audio\",\"iamf\":true,\"fallback\":true,\"reason\":\"" +
         EscapeJson(reason) + "\"}");
+    NoteSessionDiagnostic(SessionNoticeAudioIamf,
+        "音频回退：IAMF 空间音频解码失败，已回退到常规解码（原因：" + reason + "）");
     // Re-open the ordinary decoder for the same stream. The demuxer is untouched,
     // so packets already read stay valid; only the decode path changes.
     if (audioDecoder_ == nullptr && audioStream_ >= 0) {
@@ -9737,6 +9822,9 @@ void PlayerSession::FallBackFromPassthrough(const char* reason) noexcept {
     Emit(FFF3FPEvent::DeviceChanged,
         std::string("{\"type\":\"audio\",\"passthrough\":true,\"fallback\":true,\"reason\":\"") +
         EscapeJson(reason ? reason : "unknown") + "\"}");
+    NoteSessionDiagnostic(SessionNoticeAudioPassthrough,
+        "音频回退：源码直通未生效，已回退到常规解码（原因：" +
+        std::string(reason ? reason : "unknown") + "）");
 }
 
 FFFResult PlayerSession::RecreateAudioRendererWithBitstream(
@@ -9838,16 +9926,23 @@ bool PlayerSession::HandlePassthroughPacket(const AVPacket* packet) noexcept {
 
     // -- seek filter (QueueAudioFrame's rule): frames entirely before the seek
     // target are preroll the decoder would have trimmed; bursts must not queue
-    // them or the clock would start before the requested position.
-    if (position100ns != AV_NOPTS_VALUE && seekTarget100ns_ >= 0) {
-        const auto stream = format_->streams[audioStream_];
-        const auto frameDuration = packet->duration > 0
-            ? av_rescale_q(packet->duration, stream->time_base,
-                AVRational{1, static_cast<int>(TicksPerSecond)})
-            : av_rescale(frameSize, TicksPerSecond,
-                std::max(1, static_cast<int>(ptLane_.Format().linkSampleRate) * 2 *
-                    static_cast<int>(ptLane_.Format().linkChannels)));
-        if (position100ns + frameDuration < seekTarget100ns_) return true;
+    // them or the clock would start before the requested position. Audio-only
+    // owns its target in audioOnlySeekFilter100ns_ because the regular target
+    // is cleared as soon as the seek pump sees the audio-only path.
+    const auto audioSeekTarget = seekTarget100ns_ >= 0 ? seekTarget100ns_
+        : (videoStream_ < 0 ? audioOnlySeekFilter100ns_ : -1);
+    if (audioSeekTarget >= 0) {
+        if (position100ns != AV_NOPTS_VALUE) {
+            const auto stream = format_->streams[audioStream_];
+            const auto frameDuration = packet->duration > 0
+                ? av_rescale_q(packet->duration, stream->time_base,
+                    AVRational{1, static_cast<int>(TicksPerSecond)})
+                : av_rescale(frameSize, TicksPerSecond,
+                    std::max(1, static_cast<int>(ptLane_.Format().linkSampleRate) * 2 *
+                        static_cast<int>(ptLane_.Format().linkChannels)));
+            if (position100ns + frameDuration < audioSeekTarget) return true;
+        }
+        if (videoStream_ < 0 && audioOnlySeekFilter100ns_ >= 0) audioOnlySeekFilter100ns_ = -1;
     }
 
     if (ptBurstBuffer_.size() < FFF3FP_AUDIO_PASSTHROUGH_BURST_CAPACITY_MIN)
@@ -10261,7 +10356,11 @@ bool PlayerSession::PumpVideoPresentation() noexcept {
                 // A run of timeouts means this track is not going to deliver the
                 // pairings the caller expects. Present the frame and, once the
                 // run is long enough to rule out a one-off stall, stop holding.
-                if (++auxPairTimeouts_ >= 5) auxPairWaitAbandoned_ = true;
+                if (++auxPairTimeouts_ >= 5) {
+                    auxPairWaitAbandoned_ = true;
+                    NoteSessionDiagnostic(SessionNoticeAuxUnpaired,
+                        "增强层未配对：连续多次等待配对超时，已停止等待并仅显示基层");
+                }
             } else {
                 auxPairTimeouts_ = 0;
             }
@@ -10506,11 +10605,14 @@ FFFResult PlayerSession::OpenAuxiliaryDecoder() noexcept {
     // exactly there.
     auxDecoderIsHardware_ = false;
     FFFResult result = FFFResult::NotSupported;
-    if (!AuxiliarySoftwareDecodeForced() && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu) {
-        std::string hardwareFailure;
+    std::string hardwareFailure;
+    const bool auxHardwareAttempted = !AuxiliarySoftwareDecodeForced() &&
+        snapshot_.decodeMode == FFF3FPDecodeMode::Gpu;
+    if (auxHardwareAttempted) {
         result = OpenHardwareVideoDecoder(format_, auxStream_, &auxDecoder_, &hardwareFailure);
         auxDecoderIsHardware_ = result == FFFResult::Success && auxDecoder_ != nullptr;
     }
+    const bool auxHardwareRefused = auxHardwareAttempted && !auxDecoderIsHardware_;
     if (!auxDecoderIsHardware_) {
         // Software stays the guaranteed route: a track the GPU refuses (an exotic
         // profile, no free decode session) still pairs, at the cost this layer has
@@ -10523,8 +10625,14 @@ FFFResult PlayerSession::OpenAuxiliaryDecoder() noexcept {
         auxDecoder_ = nullptr;
         auxStream_ = -1;
         auxDecoderIsHardware_ = false;
+        NoteSessionDiagnostic(SessionNoticeAuxUnavailable,
+            "增强层不可用：辅助视频流解码器打开失败，仅显示基层");
         return result == FFFResult::Success ? FFFResult::NativeFailure : result;
     }
+    if (auxHardwareRefused)
+        NoteSessionDiagnostic(SessionNoticeAuxSoftware,
+            "增强层回退：硬件解码失败，已改用软件解码" +
+            (hardwareFailure.empty() ? std::string{} : "（原因：" + hardwareFailure + "）"));
     if (auxDecodeFrame_ == nullptr) auxDecodeFrame_ = av_frame_alloc();
     if (auxDecodeFrame_ == nullptr) {
         FreeDecoderContext(&auxDecoder_);
@@ -11757,7 +11865,22 @@ void PlayerSession::PresentVideoFrame(AVFrame* frame, AVFormatContext* owner,
     snapshot_.frameTimeBaseDenominator = stream->time_base.den;
     snapshot_.actualColorMode = videoRenderer_.ActualColorMode();
     snapshot_.sourcePeakNits = static_cast<std::uint32_t>(std::lround(videoRenderer_.SourcePeakNits()));
-    ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), videoRenderer_.HdrState());
+    const auto frameHdrState = videoRenderer_.HdrState();
+    ApplyHdrState(snapshot_, videoRenderer_.StreamHdrState(), frameHdrState);
+    if (frameHdrState.dynamic.degrade != HdrMetadataDegrade::None) {
+        const char* degradeName = "未知原因";
+        switch (frameHdrState.dynamic.degrade) {
+        case HdrMetadataDegrade::WindowCountInvalid: degradeName = "处理窗口数量非法"; break;
+        case HdrMetadataDegrade::NonMonotonicDistribution: degradeName = "分布单调性异常"; break;
+        case HdrMetadataDegrade::AnchorsOutOfRange: degradeName = "锚点超出范围"; break;
+        case HdrMetadataDegrade::ToneMappingAbsent: degradeName = "缺少色调映射信息"; break;
+        case HdrMetadataDegrade::TooFewAnchors: degradeName = "锚点数量不足"; break;
+        case HdrMetadataDegrade::NonFiniteValues: degradeName = "数值非法（非有限值）"; break;
+        default: break;
+        }
+        NoteSessionDiagnostic(SessionNoticeDynamicMetadataDegrade,
+            std::string("动态 HDR 元数据降级：") + degradeName);
+    }
     UpdateAudioDiagnostics();
     PublishSnapshot();
     if (firstFrameForMedia && !seekPreview) {
@@ -11807,8 +11930,16 @@ void PlayerSession::QueueAudioFrame(AVFrame* frame, AVFormatContext* owner, cons
         // frames skip this whole block (pts == AV_NOPTS_VALUE), so they are not shifted.
         else position += audioDelay100ns_;
     }
-    if (pts != AV_NOPTS_VALUE && seekTarget100ns_ >= 0) {
-        if (position + av_rescale(frame->nb_samples, TicksPerSecond, frame->sample_rate) < seekTarget100ns_) return;
+    const auto audioSeekTarget = seekTarget100ns_ >= 0 ? seekTarget100ns_
+        : (videoStream_ < 0 ? audioOnlySeekFilter100ns_ : -1);
+    if (pts != AV_NOPTS_VALUE && audioSeekTarget >= 0) {
+        const auto frameDuration100ns = av_rescale(
+            frame->nb_samples, TicksPerSecond, frame->sample_rate);
+        if (position + frameDuration100ns < audioSeekTarget) return;
+        if (videoStream_ < 0 && audioOnlySeekFilter100ns_ >= 0) audioOnlySeekFilter100ns_ = -1;
+    } else if (pts == AV_NOPTS_VALUE && videoStream_ < 0 && audioOnlySeekFilter100ns_ >= 0) {
+        // Untimed audio has no preroll to trim; accept it and stop filtering.
+        audioOnlySeekFilter100ns_ = -1;
     }
     ++snapshot_.decodedAudioFrames;
     const auto timestampResolution = av_rescale_q(1, stream->time_base, AVRational{1, TicksPerSecond});
@@ -13123,6 +13254,7 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     asrShadowDisabled_ = false;
     internalAudioDecodeErrorCount_ = 0;
     seekTarget100ns_ = position; seekTargetFrame_ = targetFrame;
+    audioOnlySeekFilter100ns_ = videoStream_ < 0 ? position : -1;
     keyframeSeekPending_ = !exact && videoStream_ >= 0; draining_ = false;
     seekReadRetryStartMs_ = GetTickCount64();
     seekTargetUnresolved_ = false;
@@ -13528,7 +13660,17 @@ bool PlayerSession::ShouldPreviewSeekFrame(const AVFrame* frame,
 void PlayerSession::DecodeUntilSeekTarget(const bool timeSliced) noexcept {
     if (format_ == nullptr || videoDecoder_ == nullptr) {
         // Audio-only seeks have no video chain to rebuild; the input pump is the
-        // only reader and can resume immediately.
+        // only reader and can resume immediately. The demuxer seek has already
+        // installed the new timeline, so there is no video target left to reach;
+        // leaving these set kept every pump tick in the seek-batch branch (stop
+        // and restart the input pump) and made RunSeekPump report a spurious
+        // "did not reach its target before EOF" error after every paused audio
+        // seek. audioOnlySeekFilter100ns_ keeps dropping preroll until the first
+        // at-target frame arrives; WasapiRenderer also trims pre-target samples.
+        seekTarget100ns_ = -1;
+        seekTargetFrame_ = -1;
+        keyframeSeekPending_ = false;
+        seekTargetUnresolved_ = false;
         (void)StartInputPump();
         return;
     }
@@ -14077,7 +14219,9 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     ClearStreamSideData();
     timedTextContentCache_.clear();
     externalAudioOffset100ns_ = 0; seekTarget100ns_ = seekTargetFrame_ = -1;
+    audioOnlySeekFilter100ns_ = -1;
     keyframeSeekPending_ = false; lastVideoFrameDuration100ns_ = 0; ResetCadenceSpread();
+    audioRetryRendererTickMs_ = 0;
     // The session is losing its media identity: with the content period zeroed the
     // ceiling must go panel-only too, or Stop/Close followed by nothing would keep
     // the previous file's bound, and the same-HWND re-open path below DoOpen would

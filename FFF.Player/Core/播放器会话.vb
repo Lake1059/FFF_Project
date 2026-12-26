@@ -1212,6 +1212,14 @@ Public NotInheritable Class 播放器会话
         End Get
     End Property
 
+    ''' <summary>本次播放期间内核记录的就地诊断（换行分隔 UTF-8）。
+    ''' 只驻内存、不落盘；每次打开新媒体时由内核清空。</summary>
+    Public ReadOnly Property 诊断记录 As String
+        Get
+            Return 读取原生文本(AddressOf 播放器原生接口.FFF3FP_GetDiagnosticNotices)
+        End Get
+    End Property
+
     Public ReadOnly Property 当前光盘状态 As 光盘状态
         Get
             Return JsonSerializer.Deserialize(Of 光盘状态)(读取原生文本(AddressOf 播放器原生接口.FFF3FP_GetDiscStatus))
@@ -1256,7 +1264,7 @@ Public NotInheritable Class 播放器会话
 
     ''' <summary>把当前帧存为 JPEG XL 10 位 HDR 文件（Rec.2100 PQ、BT.2020、4:4:4，
     ''' 绝对 PQ 码——真实 HDR，不做色调映射）。HDR / 宽色域 scRGB 输出链可用；
-    ''' 仅 HDR 输出链可用；SDR 链、内核缺 jxl.dll 或旧内核不支持时返回 False。</summary>
+    ''' 仅 HDR 输出链可用；SDR 链、内核缺 JXL 编码器或旧内核不支持时返回 False。</summary>
     Public Function 保存原始帧为Jxl(路径 As String) As Boolean
         If String.IsNullOrWhiteSpace(路径) Then Return False
         If Not 播放器原生接口.支持帧回读 Then Return False

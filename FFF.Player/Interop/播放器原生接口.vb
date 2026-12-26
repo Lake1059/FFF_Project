@@ -1104,7 +1104,7 @@ Friend Module 播放器原生接口
     End Function
 
     ' JPEG XL 10 位 HDR 截图（Rec.2100 PQ/BT.2020/4:4:4，绝对 PQ 码）。追加导出，
-    ' 旧内核缺席时能力属性答 False；SDR 输出链和 jxl.dll 缺席时内核答"不支持"。
+    ' 旧内核缺席时能力属性答 False；SDR 输出链和内核未启用 JXL 编码器时内核答"不支持"。
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 保存截图Jxl原型(播放器 As 播放器原生句柄,
         <MarshalAs(UnmanagedType.LPUTF8Str)> 路径UTF8 As String) As 原生播放器结果
@@ -2169,6 +2169,11 @@ Friend Module 播放器原生接口
     End Function
     <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
     Friend Function FFF3FP_GetLastError(播放器 As 播放器原生句柄, 输出UTF8 As IntPtr, 输出大小 As UInteger, ByRef 所需大小 As UInteger) As 原生播放器结果
+    End Function
+    ' 本次播放期间内核记录的就地诊断（换行分隔 UTF-8；只驻内存、不落盘）。
+    ' 缓冲契约同 FFF3FP_GetLastError：先探所需大小，再按长度取。
+    <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
+    Friend Function FFF3FP_GetDiagnosticNotices(播放器 As 播放器原生句柄, 输出UTF8 As IntPtr, 输出大小 As UInteger, ByRef 所需大小 As UInteger) As 原生播放器结果
     End Function
     <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
     Friend Sub FFF3FP_Destroy(播放器 As IntPtr)

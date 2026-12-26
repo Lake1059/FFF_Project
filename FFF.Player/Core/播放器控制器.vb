@@ -362,6 +362,11 @@ Public NotInheritable Class 播放器控制器
         Return 安全读取会话(Function(目标) 目标.当前媒体信息)
     End Function
 
+    ''' <summary>本次播放期间内核记录的就地诊断（换行分隔；只驻内存、不落盘；无会话/无记录答空串）。</summary>
+    Public Function 安全读取诊断记录() As String
+        Return 安全读取会话(Function(目标) 目标.诊断记录, String.Empty)
+    End Function
+
     ''' <summary>当前会话的原生句柄；无会话 / 会话已释放答 Nothing。
     ''' AI 字幕管道的取数线程每轮调它：句柄随会话销毁自然失效，不存在悬空解引用
     ''' （"取到句柄后会话恰好释放"的竞态由管道逐轮 ObjectDisposedException 容错兜住）。</summary>
