@@ -862,14 +862,15 @@ bool ReadLeb128(const std::uint8_t* data, const std::size_t size,
     return false;
 }
 
-void FilterAv1HardwareTimecodeMetadata(const AVCodecContext* decoder,
-    AVPacket* packet) noexcept {
+void PrepareAv1HardwarePacket(const AVCodecContext* decoder,
+    AVPacket* packet, bool needKeyframe) noexcept {
     if (decoder == nullptr || packet == nullptr || packet->data == nullptr || packet->size <= 0 ||
         decoder->codec_id != AV_CODEC_ID_AV1 || decoder->hw_device_ctx == nullptr) return;
 
     auto* source = packet->data;
     const auto sourceSize = static_cast<std::size_t>(packet->size);
-    const auto readObu = [&source, sourceSize](std::size_t& offset, std::size_t& obuStart,
+    bool sequenceHeader = false, keyframe = false;
+    const auto readObu = [&](std::size_t& offset, std::size_t& obuStart,
         std::size_t& obuEnd, bool& remove) noexcept {
         obuStart = offset;
         const auto header = source[offset++];
@@ -887,6 +888,18 @@ void FilterAv1HardwareTimecodeMetadata(const AVCodecContext* decoder,
             payloadSize > sourceSize - offset) return false;
         const auto payloadStart = offset;
         obuEnd = offset + static_cast<std::size_t>(payloadSize);
+        // A libaom temporal unit can start with a hidden KEY_FRAME but end
+        // with a displayed INTER_FRAME. FFmpeg may leave AV_PKT_FLAG_KEY clear.
+        // Only the first frame after an in-band, non-reduced sequence header
+        // can reopen the gate. Its first bits are show_existing_frame, frame_type.
+        if (needKeyframe) {
+            if (type == 1)
+                sequenceHeader = payloadSize > 0 && !(source[payloadStart] & 0x08);
+            if (type == 3 || type == 6) {
+                keyframe = sequenceHeader && payloadSize > 0 && !(source[payloadStart] & 0xe0);
+                needKeyframe = false;
+            }
+        }
         remove = false;
         if (type == 5 && payloadSize > 0) {
             std::size_t metadataOffset = payloadStart;
@@ -912,6 +925,7 @@ void FilterAv1HardwareTimecodeMetadata(const AVCodecContext* decoder,
         if (remove) removedTimecode = true;
         else filteredSize += obuEnd - obuStart;
     }
+    if (keyframe && !(packet->flags & AV_PKT_FLAG_CORRUPT)) packet->flags |= AV_PKT_FLAG_KEY;
     if (!removedTimecode || filteredSize == 0 || filteredSize > static_cast<std::size_t>(INT_MAX)) return;
     if (av_packet_make_writable(packet) < 0) return;
     source = packet->data;
@@ -10054,6 +10068,7 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
     // picture before the decoder's reference chain exists; the decoder answers that
     // with AVERROR_EXTERNAL, which used to end as a permanent CPU session. Dropping
     // to the next keyframe is the recovery, not a decoder switch.
+    if (video) PrepareAv1HardwarePacket(decoder, packet, baseHardwareDecoder && hardwareKeyframeGate_);
     if (baseHardwareDecoder && packet != nullptr && hardwareKeyframeGate_) {
         if ((packet->flags & AV_PKT_FLAG_KEY) != 0) {
             hardwareKeyframeGate_ = false;
@@ -10156,9 +10171,6 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
         }
         return receiveResult;
     };
-    if (video) {
-        FilterAv1HardwareTimecodeMetadata(decoder, packet);
-    }
     // Generic/hardware decode arm timing. Only the video path feeds
     // videoDecode100ns_ (audio decoding has its own story and the software video
     // worker records its own arm); early returns below (fallbacks, failures,
