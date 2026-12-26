@@ -14,7 +14,7 @@
   <ItemGroup Condition="'$(PublishSingleFile)'=='true' and '$(SkipNativeRuntime)' != 'true'">
     <Content Include="@(DiscRuntime)" Link="%(Filename)%(Extension)">
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
     </Content>
   </ItemGroup>
   <Target Name="CopyDiscRuntime" AfterTargets="Build" Condition="'$(SkipNativeRuntime)' != 'true'">

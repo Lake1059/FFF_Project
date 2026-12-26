@@ -37,11 +37,11 @@ if ($ReadyToRun) { $PublishArgs += '-p:PublishReadyToRun=true' }
 $StagingDirectory = New-PublishStagingDirectory
 try {
     & $DotNet publish $Project -c $Configuration -r win-x64 --self-contained false -o $StagingDirectory `
-        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false `
+        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
         -p:DebugType=None -p:DebugSymbols=false @PublishArgs
     if ($LASTEXITCODE -ne 0) { throw "FFF.Player single-file publish failed." }
 
-    Publish-PortableExecutableSet -StagingDirectory $StagingDirectory -OutputDirectory $OutputDirectory `
+    Publish-SingleExecutable -StagingDirectory $StagingDirectory -OutputDirectory $OutputDirectory `
         -Product "FFF.Player" -Framework $Framework `
         -AllowFrameworkMismatch:$AllowFrameworkMismatch
 }

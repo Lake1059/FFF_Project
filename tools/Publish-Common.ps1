@@ -1,7 +1,11 @@
-﻿# 发布规范：禁止写系统缓存目录（%TEMP%\.net、DOTNET_BUNDLE_EXTRACT_BASE_DIR 等）。
-# 单文件发布只内嵌托管程序集；所有原生 DLL 必须用 ExcludeFromSingleFile=true 留在 exe 同目录。
-# 禁止 IncludeAllContentForSelfExtract / IncludeNativeLibrariesForSelfExtract=true：那会让 .NET 宿主
-# 每次启动在系统缓存解压一份哈希目录，卸载后仍残留。
+﻿# 发布规范：
+# - 3FP 发布为单文件：FFF.Player.exe 内嵌托管程序集与全部原生 DLL
+#   （IncludeNativeLibrariesForSelfExtract=true），输出目录只放这一个 exe。
+#   运行时 .NET 宿主会把内嵌原生 DLL 解到系统临时目录（%TEMP%\.net），这是
+#   .NET 单文件在 Windows 上加载原生库的固有机制；不要设置
+#   DOTNET_BUNDLE_EXTRACT_BASE_DIR 指向用户目录。
+# - 运行数据（设置、播放进度、AI 字幕、关键帧索引）写在 exe 同目录，
+#   不写 %LOCALAPPDATA% 等用户数据目录。
 function Get-PublishOutputDirectory {
     param([string]$ProjectRoot, [string]$OutputDirectory, [string]$DefaultDirectory)
     if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = $DefaultDirectory }
@@ -96,6 +100,14 @@ function Publish-SingleExecutable {
     if (-not $AllowFrameworkMismatch) { Assert-ProductFrameworkPair @pair -CheckOnly }
 
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    # The output folder is owned by publish: drop stale product binaries from
+    # an older layout, but keep runtime data that lives beside the exe:
+    # settings, playback progress, logs, AI subtitle data, etc.
+    foreach ($existing in @(Get-ChildItem -LiteralPath $OutputDirectory -File -Force)) {
+        if ($existing.Name -ne $fileName -and $existing.Extension -match '^\.(dll|exe)$') {
+            Remove-Item -LiteralPath $existing.FullName -Force
+        }
+    }
     $executable = Join-Path $OutputDirectory $fileName
     $pending = Join-Path $OutputDirectory ("$fileName.new-" + [Guid]::NewGuid().ToString('N'))
     try {
@@ -111,53 +123,6 @@ function Publish-SingleExecutable {
     }
     Assert-ProductFrameworkPair @pair
     Write-Host "Single-file publish completed: $executable ($($entries[0].Length) bytes)"
-}
-
-function Publish-PortableExecutableSet {
-    param([string]$StagingDirectory, [string]$OutputDirectory, [string]$Product,
-        [string]$Framework, [switch]$AllowFrameworkMismatch)
-
-    $entries = @(Get-ChildItem -LiteralPath $StagingDirectory -Force -File)
-    $fileName = "$Product.exe"
-    $launcher = @($entries | Where-Object { $_.Name -eq $fileName })
-    $native = @($entries | Where-Object { $_.Extension -eq '.dll' })
-    if ($launcher.Count -ne 1 -or $native.Count -eq 0) {
-        throw "Expected $fileName with side-by-side native DLLs in ${StagingDirectory}; found: $($entries.Name -join ', ')"
-    }
-    $pair = @{ OutputDirectory = $OutputDirectory; Product = $Product; Framework = $Framework; AllowMismatch = $AllowFrameworkMismatch }
-    if (-not $AllowFrameworkMismatch) { Assert-ProductFrameworkPair @pair -CheckOnly }
-
-    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-    $expected = @{}
-    foreach ($entry in $entries) { $expected[$entry.Name] = $true }
-    # Remove stale product binaries (for example the old self-extracting single-exe
-    # layout or DLLs dropped from the product), but keep runtime data that lives
-    # beside the exe: settings, playback progress, logs, AI subtitle data, etc.
-    foreach ($existing in @(Get-ChildItem -LiteralPath $OutputDirectory -File -Force)) {
-        if (-not $expected.ContainsKey($existing.Name) -and $existing.Extension -match '^\.(dll|exe)$') {
-            Remove-Item -LiteralPath $existing.FullName -Force
-        }
-    }
-    $executable = Join-Path $OutputDirectory $fileName
-    $pending = Join-Path $OutputDirectory ("$fileName.new-" + [Guid]::NewGuid().ToString('N'))
-    try {
-        Copy-Item -LiteralPath $launcher[0].FullName -Destination $pending
-        if (Test-Path -LiteralPath $executable -PathType Leaf) {
-            [IO.File]::Replace($pending, $executable, [NullString]::Value)
-        } else {
-            Move-Item -LiteralPath $pending -Destination $executable
-        }
-    }
-    finally {
-        if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending -Force }
-    }
-    foreach ($entry in $entries) {
-        if ($entry.Name -eq $fileName) { continue }
-        Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $OutputDirectory $entry.Name) -Force
-    }
-    Assert-ProductFrameworkPair @pair
-    $total = ($entries | Measure-Object -Property Length -Sum).Sum
-    Write-Host "Portable publish completed: $OutputDirectory ($($entries.Count) files, $total bytes; native DLLs beside exe, no self-extract cache)"
 }
 
 function Assert-PlayerRawKernel {
