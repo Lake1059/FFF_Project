@@ -133,6 +133,10 @@ struct HdrDynamicMetadata {
     // HdrProcessor::ActiveColorTransform. The kernel does not interpret what
     // produced the table.
     bool externalTransform = false;
+    /// ST 2094-40 application_version (0 or 1; 1 is the deployed HDR10+ payload,
+    /// 0 the earlier edition that may carry windows 1/2 and actual-peak tables).
+    /// 0xFF = not supplied (Vivid, injected tables, or no metadata).
+    std::uint8_t applicationVersion = 0xFF;
     /// Bumped every time a frame carried fresh metadata (diagnostics + tests).
     std::uint64_t serial = 0;
     /// How many consecutive frames have reused this snapshot instead of a new one.

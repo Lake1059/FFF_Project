@@ -50,7 +50,7 @@ Public NotInheritable Class 播放器会话
     ''' <summary>快照自己的版本，须与 PlayerSession.cpp 的 SnapshotVersion 同步。</summary>
     ''' <remarks>与 期望API版本 是两个独立的门，都是严格相等：导出面只追加所以 API 轴很少动，
     ''' 快照结构追加字段时版本独立递增。当前宿主请求完整布局，创建时校验此版本。</remarks>
-    Friend Const 原生播放器快照版本 As UInteger = 24UI
+    Friend Const 原生播放器快照版本 As UInteger = 25UI
 
     Public Sub New(配置 As 播放器配置)
         ArgumentNullException.ThrowIfNull(配置)
@@ -1201,6 +1201,10 @@ Public NotInheritable Class 播放器会话
                 当前视频.外部色彩变换可用 = 色彩模块实例 IsNot Nothing OrElse 外部模块接口.模块在盘上()
                 当前视频.动态HDR元数据 = 快照.动态HDR元数据有效
                 当前视频.HDR回退 = 快照.HDR回退有效
+                If 当前视频.HDR10Plus应用版本 < 0 AndAlso
+                   快照.动态HDR元数据应用版本 >= 0 AndAlso 快照.动态HDR元数据应用版本 < 255 Then
+                    当前视频.HDR10Plus应用版本 = 快照.动态HDR元数据应用版本
+                End If
             End If
             Return 信息
         End Get

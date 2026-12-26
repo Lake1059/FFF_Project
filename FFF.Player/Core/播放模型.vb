@@ -212,6 +212,9 @@ Public NotInheritable Class 播放器快照
         视频队列帧数 = CInt(值.视频队列帧数)
         解码跳帧档位 = CInt(值.解码跳帧档位)
         解码跳帧原因 = CInt(值.解码跳帧原因)
+        动态HDR元数据应用版本 = CInt(值.动态HDR元数据应用版本)
+        动态HDR元数据窗口数 = CInt(值.动态HDR元数据窗口数)
+        动态HDR元数据目标尼特 = CInt(值.动态HDR元数据目标尼特)
         源峰值尼特 = 值.源峰值尼特
         已解码音频帧数 = 值.已解码音频帧数
         音频位置 = TimeSpan.FromTicks(值.音频位置100纳秒)
@@ -325,6 +328,12 @@ Public NotInheritable Class 播放器快照
     Public ReadOnly Property 解码跳帧档位 As Integer
     ''' <summary>跳帧原因位：1=确认解码瓶颈，2=确认呈现瓶颈；0=未跳帧。</summary>
     Public ReadOnly Property 解码跳帧原因 As Integer
+    ''' <summary>ST 2094-40 应用版本：0=早期版，1=现行 HDR10+；255=没有 HDR10+ 元数据。</summary>
+    Public ReadOnly Property 动态HDR元数据应用版本 As Integer
+    ''' <summary>当前帧 ST 2094-40 处理窗口数；0=没有动态元数据。</summary>
+    Public ReadOnly Property 动态HDR元数据窗口数 As Integer
+    ''' <summary>ST 2094-40 目标显示峰值（cd/m²）；0=未知。</summary>
+    Public ReadOnly Property 动态HDR元数据目标尼特 As Integer
     Public ReadOnly Property 源峰值尼特 As UInteger
     Public ReadOnly Property 已解码音频帧数 As ULong
     ''' <summary>床由外部渲染器拥有；缺席或未解锁时为假。</summary>
@@ -871,6 +880,9 @@ Public NotInheritable Class 媒体流信息
     Public Property HDR回退 As Boolean
     <JsonPropertyName("dynamicHdrMetadata")>
     Public Property 动态HDR元数据 As Boolean
+    ' ST 2094-40 application_version（0/1）；旧内核或非 HDR10+ 流没有此键，默认 -1。
+    <JsonPropertyName("hdr10PlusApplicationVersion")>
+    Public Property HDR10Plus应用版本 As Integer = -1
     <JsonPropertyName("externalColorExtensionAvailable")>
     Public Property 外部色彩变换可用 As Boolean
     <JsonPropertyName("externalColorExtensionActive")>

@@ -19,6 +19,14 @@ Public Class Form媒体信息
     Private 最近实际帧率 As Double
     Private 元数据签名 As String = String.Empty
     Private 布局校准已排队 As Boolean
+    ' 动态元数据在媒体信息页的“开流取一次”粘滞：逐帧值直接进签名会让 200ms
+    ' 刷新反复重建列表并清掉选中项。换片/换流/换档后重置，取到首个有效读数冻结。
+    Private 动态亮度键 As String = String.Empty
+    Private 动态亮度已取 As Boolean
+    Private 动态亮度版本 As Integer = -1
+    Private 动态亮度窗口数 As Integer
+    Private 动态亮度目标尼特 As Integer
+    Private 动态亮度峰值尼特 As Integer
 
     Public Sub New(Optional mediaProvider As Func(Of 媒体信息) = Nothing,
                    Optional snapshotProvider As Func(Of 播放器快照) = Nothing,
@@ -173,6 +181,27 @@ Public Class Form媒体信息
     End Sub
 
     Private Sub 刷新列表(信息 As 媒体信息, 快照 As 播放器快照)
+        Dim 动态键 = If(信息 Is Nothing OrElse 快照 Is Nothing, String.Empty,
+            $"{信息.文件大小}|{信息.时长100纳秒}|{快照.当前视频流}|{快照.实际色彩模式}")
+        If 动态键 <> 动态亮度键 Then
+            动态亮度键 = 动态键
+            动态亮度已取 = False
+            动态亮度版本 = -1
+            动态亮度窗口数 = 0
+            动态亮度目标尼特 = 0
+            动态亮度峰值尼特 = 0
+        End If
+        If Not 动态亮度已取 AndAlso 快照 IsNot Nothing AndAlso 快照.动态HDR元数据有效 Then
+            Dim 版本 = 快照.动态HDR元数据应用版本
+            If (版本 >= 0 AndAlso 版本 < 255) OrElse 快照.动态HDR元数据窗口数 > 0 OrElse
+               快照.动态HDR元数据目标尼特 > 0 OrElse 快照.源峰值尼特 > 0 Then
+                动态亮度已取 = True
+                If 版本 >= 0 AndAlso 版本 < 255 Then 动态亮度版本 = 版本
+                动态亮度窗口数 = 快照.动态HDR元数据窗口数
+                动态亮度目标尼特 = 快照.动态HDR元数据目标尼特
+                动态亮度峰值尼特 = CInt(快照.源峰值尼特)
+            End If
+        End If
         ' 签名只收“换片/换流/用户动作”才会变的东西。HDR规格、HDR处理路径、
         ' 动态HDR元数据有效是内核逐帧口径（无 SEI 的帧会被判回流级状态），
         ' 进签名会让列表每个 200ms 周期整体重建、选中项反复被清——正是那个
@@ -181,7 +210,7 @@ Public Class Form媒体信息
         Dim HDR签名 = If(快照 Is Nothing, String.Empty,
             $"{快照.当前视频流}:{快照.实际色彩模式}:{快照.HDR回退有效}:{快照.显示器峰值尼特}:{快照.HDR有效目标峰值尼特}")
         Dim 诊断文本 As String = If(获取诊断记录 Is Nothing, String.Empty, If(安全获取(获取诊断记录), String.Empty))
-        Dim 签名 = If(信息 Is Nothing, "", $"{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}|diag:{诊断文本}")
+        Dim 签名 = If(信息 Is Nothing, "", $"{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.HDR10Plus应用版本}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}|dyn:{动态亮度已取}:{动态亮度版本}:{动态亮度窗口数}:{动态亮度目标尼特}:{动态亮度峰值尼特}|diag:{诊断文本}")
         If 签名 = 元数据签名 Then Return
         元数据签名 = 签名
         ' 重建前捕获选中项的稳定标识（分组名 + 首子项文本），填充完成后恢复；
@@ -225,10 +254,18 @@ Public Class Form媒体信息
                     Dim 当前流 = 快照 IsNot Nothing AndAlso 快照.当前视频流 = 流.索引
                     添加条目如果有值(group, "HDR 处理路径", 流.HDR处理说明)
                     If 快照 IsNot Nothing AndAlso 快照.当前视频流 = 流.索引 Then
-                        ' 流级口径：这条只在流真的声明了动态元数据时出现。
-                        ' 内核媒体 JSON 的 dynamicHdrMetadata 已脱钩逐帧状态（流声明恒定），
-                        ' 不再有"当前帧已启用/未启用"的逐帧横跳。
-                        添加条目如果有值(group, "动态 HDR 映射", If(流.动态HDR元数据, "流声明动态元数据", String.Empty))
+                        ' 流级口径：容器声明或逐帧 SEI 证据提升后都算已识别；
+                        ' 内核媒体 JSON 的 dynamicHdrMetadata 不随单帧缺失横跳。
+                        添加条目如果有值(group, "动态 HDR 映射", If(流.动态HDR元数据, "动态元数据已启用", String.Empty))
+                        If 动态亮度已取 Then
+                            Dim 版本 = If(动态亮度版本 >= 0, 动态亮度版本, 流.HDR10Plus应用版本)
+                            If 版本 >= 0 Then 添加条目如果有值(group, "HDR10+ 版本", HDR10Plus版本说明(版本))
+                            Dim 范围 As New System.Collections.Generic.List(Of String)
+                            If 动态亮度峰值尼特 > 0 Then 范围.Add($"场景峰值 {动态亮度峰值尼特} cd/m²")
+                            If 动态亮度目标尼特 > 0 Then 范围.Add($"目标显示 {动态亮度目标尼特} cd/m²")
+                            If 动态亮度窗口数 > 0 Then 范围.Add($"{动态亮度窗口数} 个处理窗口")
+                            添加条目如果有值(group, "动态亮度范围", String.Join("，", 范围))
+                        End If
                         If 快照.实际色彩模式 = 色彩输出模式.峰值映射HDR Then
                             If 快照.显示器峰值尼特 > 0 Then
                                 添加条目(group, "HDR 显示范围", $"峰值 {快照.显示器峰值尼特:0} cd/m²，全屏 {快照.显示器全屏峰值尼特:0} cd/m²")
@@ -312,6 +349,14 @@ Public Class Form媒体信息
             UltraDetailListView1.EndUpdate() : UltraDetailListView1.RefreshItems()
         End Try
     End Sub
+
+    Friend Shared Function HDR10Plus版本说明(版本 As Integer) As String
+        Select Case 版本
+            Case 0 : Return "v0（ST 2094-40 早期版本）"
+            Case 1 : Return "v1（application_version=1，现行 HDR10+）"
+            Case Else : Return $"v{版本}"
+        End Select
+    End Function
 
     Private Sub 添加分组(name As String, text As String)
         UltraDetailListView1.Groups.Add(New LakeUI.UltraDetailListView.ListGroup(name, text))

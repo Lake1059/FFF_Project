@@ -108,6 +108,7 @@ Friend Module 外部模块ABI回归
         检查整数("snap.ptActive offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.音频直通已接管))), 592)
         检查整数("snap.decodeSkipRung offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧档位))), 604)
         检查整数("snap.decodeSkipReason offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧原因))), 608)
+        检查整数("snap.dynamicMetadataAppVersion offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.动态HDR元数据应用版本))), 612)
 
         ' imageInfo：
         检查整数("imgInfo.frameCount offset", CInt(Marshal.OffsetOf(Of 原生图片信息)(NameOf(原生图片信息.帧数))), 8)

@@ -107,6 +107,12 @@ Friend NotInheritable Class 播放器信息图层呈现器
     ' 直接显示会横跳；本流内一旦见过就保持显示，换片/换流时重置。
     Private 粘滞动态媒体键 As String = String.Empty
     Private 粘滞动态已见过 As Boolean
+    ' 动态元数据的最近一次有效读数（换片/换流时重置）：版本来自 ST 2094-40
+    ' application_version，目标与场景峰值给出动态亮度范围。
+    Private 粘滞动态应用版本 As Integer = 255
+    Private 粘滞动态窗口数 As Integer
+    Private 粘滞动态目标尼特 As Integer
+    Private 粘滞动态峰值尼特 As Integer
     ' HDR 行快照派生段的"开流取一次"锁存：源峰值/显示目标/回退位/规格回退枚举
     ' 全是逐帧口径，实时显示就是横跳本身。打开后的第一次有效读数取一次，
     ' 整轮冻结；键含请求色彩模式 —— 用户主动换档是合法变化，必须重新可见。
@@ -353,9 +359,21 @@ Friend NotInheritable Class 播放器信息图层呈现器
             If 粘滞键 <> 粘滞动态媒体键 Then
                 粘滞动态媒体键 = 粘滞键
                 粘滞动态已见过 = False
+                粘滞动态应用版本 = 255
+                粘滞动态窗口数 = 0
+                粘滞动态目标尼特 = 0
+                粘滞动态峰值尼特 = 0
                 粘滞外部峰值已见过 = False
             End If
-            If 快照.动态HDR元数据有效 Then 粘滞动态已见过 = True
+            If 快照.动态HDR元数据有效 Then
+                粘滞动态已见过 = True
+                If 快照.动态HDR元数据应用版本 >= 0 AndAlso 快照.动态HDR元数据应用版本 < 255 Then
+                    粘滞动态应用版本 = 快照.动态HDR元数据应用版本
+                End If
+                If 快照.动态HDR元数据窗口数 > 0 Then 粘滞动态窗口数 = 快照.动态HDR元数据窗口数
+                If 快照.动态HDR元数据目标尼特 > 0 Then 粘滞动态目标尼特 = 快照.动态HDR元数据目标尼特
+                If 快照.源峰值尼特 > 0 Then 粘滞动态峰值尼特 = CInt(快照.源峰值尼特)
+            End If
             ' 外部逐帧峰值：>0 即启用粘滞并跟随刷新（换片/换流时随键重置；
             ' 0 是“本帧无模块峰值/未解锁”，保持末值，不把读数回跳到零）。
             ' -1 是“通路没在跑”（泵已停）：末值已经冻结，粘滞位必须作废，
@@ -666,7 +684,7 @@ Friend NotInheritable Class 播放器信息图层呈现器
                     规格显示文本(粘滞HDR规格枚举, 流.HDR格式),
                     规格显示文本(HDR格式.SDR, 流.HDR格式))
         ' 动态段与模块内容并存：模块注入的是额外内容，宿主的动态判定不因此消失。
-        Dim 动态 = If(粘滞动态已见过, "动态元数据已用于处理", String.Empty)
+        Dim 动态 = 动态元数据文本()
         ' 扩展合成状态：模块注入泵自己的措辞，原样追加（模块说"已请求"就是请求——
         ' 配对与否宿主无从知晓，也不许宿主替模块下结论）。泵没说时这段自然不出现。
         Dim 合成 = 合成文本
@@ -681,6 +699,21 @@ Friend NotInheritable Class 播放器信息图层呈现器
         End If
         Dim 回退 = If(粘滞回退, "HDR fallback", String.Empty)
         Return HDR行文本(基础规格, 等级, 动态, 合成, 亮度, 回退)
+    End Function
+
+    ' 宿主动态段的完整文本：保留原句，再附 ST 2094-40 识别出的版本、窗口数、
+    ' 目标显示峰值与最近一帧的场景峰值（动态亮度范围），没有读数时只留原句。
+    Private Function 动态元数据文本() As String
+        If Not 粘滞动态已见过 Then Return String.Empty
+        Dim 详情 As New System.Collections.Generic.List(Of String)
+        If 粘滞动态应用版本 >= 0 AndAlso 粘滞动态应用版本 < 255 Then
+            详情.Add(If(粘滞动态应用版本 = 1, "HDR10+ v1", $"HDR10+ v{粘滞动态应用版本}"))
+        End If
+        If 粘滞动态窗口数 > 0 Then 详情.Add($"窗口 {粘滞动态窗口数}")
+        If 粘滞动态目标尼特 > 0 Then 详情.Add($"目标 {粘滞动态目标尼特}尼特")
+        If 粘滞动态峰值尼特 > 0 Then 详情.Add($"场景峰值 {粘滞动态峰值尼特}尼特")
+        If 详情.Count = 0 Then Return "动态元数据已用于处理"
+        Return "动态元数据已用于处理（" & String.Join(" · ", 详情) & "）"
     End Function
 
     ''' <summary>HDR 行拼装：基础规格保留，模块内容作为「内容：」额外段追加。

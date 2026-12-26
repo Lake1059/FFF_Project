@@ -66,6 +66,7 @@ float TargetedDisplayToNits(const double rationalValue) noexcept {
 HdrDynamicMetadata FromHdr10Plus(const AVDynamicHDRPlus& plus) noexcept {
     HdrDynamicMetadata result{};
     result.kind = HdrMetadataKind::Hdr10Plus;
+    result.applicationVersion = plus.application_version;
 
     // ---- window count -----------------------------------------------------
     // Spec: 1..3. Anything else is non-conforming; keep the sample usable by

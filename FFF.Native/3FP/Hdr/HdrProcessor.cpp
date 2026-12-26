@@ -457,6 +457,19 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
             next.sourcePeakNits = peak;
             dynamicSourcePeak = true;
         }
+        // Frame-level SEI is evidence about the stream even when the container
+        // carries no AV_PKT_DATA_DYNAMIC_HDR10_PLUS entry (many HDR10+ files
+        // only signal on frames). Without promoting streamState_ the snapshot
+        // and media-info JSON kept calling the stream plain HDR10 / static
+        // while the per-frame curve was already driving the renderer.
+        if (streamState_.format != FFF3FPHdrFormat::Hdr10Plus) {
+            streamState_.format = FFF3FPHdrFormat::Hdr10Plus;
+            streamState_.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+            streamState_.processingPath = FFF3FPHdrProcessingPath::Hdr10PlusDynamic;
+        }
+        streamState_.dynamicMetadata = true;
+        streamState_.dynamic.kind = HdrMetadataKind::Hdr10Plus;
+        streamState_.dynamic.applicationVersion = next.dynamic.applicationVersion;
     }
 
     ApplyInjectionLocked(frameIndex, next);

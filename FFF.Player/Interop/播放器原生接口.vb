@@ -259,6 +259,10 @@ Friend Structure 原生播放器快照
     ' 暂停/seek 时内核临时回到全解，所以档位读 0；播放策略仍保留到恢复的那一 tick。
     Public 解码跳帧档位 As UInteger
     Public 解码跳帧原因 As UInteger
+    ' ST 2094-40 应用版本（0=早期版，1=现行 HDR10+ 载荷，CTA-861-H 固定写 1）；
+    ' 0xFF 表示当前帧没有 HDR10+ 元数据（SDR/HLG/Vivid/外部注入）。
+    ' 复用 decodeSkipReason 之后的 4 字节尾填充，结构大小仍为 616 B。
+    Public 动态HDR元数据应用版本 As UInteger
 End Structure
 
 <StructLayout(LayoutKind.Sequential)>

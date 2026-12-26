@@ -261,7 +261,7 @@ constexpr std::int64_t TicksPerSecond = 10'000'000;
 // 23 -> 24: FFF3FPSnapshot gained decodeSkipRung/decodeSkipReason at its tail.
 // A v23 host still gets its 608-byte layout through the bounded previous-layout
 // read; it simply cannot see the skip state.
-constexpr std::uint32_t SnapshotVersion = 24;
+constexpr std::uint32_t SnapshotVersion = 25;
 constexpr std::uint32_t SnapshotPreviousVersion = 23;
 constexpr std::uint32_t SnapshotPreviousSize = 608;
 constexpr std::uint32_t SnapshotPrefixVersion = 21;
@@ -864,6 +864,8 @@ void ApplyHdrState(FFF3FPSnapshot& snapshot, const HdrFrameState& stream,
     snapshot.dynamicMetadataHeldFrames = frame.dynamic.heldFrames;
     snapshot.dynamicMetadataTargetedNits =
         toUnsigned(frame.dynamic.targetedDisplayNits);
+    snapshot.dynamicMetadataApplicationVersion =
+        static_cast<std::uint32_t>(frame.dynamic.applicationVersion);
 }
 
 bool ReadLeb128(const std::uint8_t* data, const std::size_t size,
@@ -14953,7 +14955,18 @@ void PlayerSession::RebuildMediaInfo() noexcept {
             // "do not leave the colour line blank" leg, with provenance attached.
             HdrProcessor streamHdr;
             streamHdr.ConfigureStream(parameters);
-            const auto hdr = streamHdr.State();
+            // The live renderer stream state also carries frame-evidence
+            // promotions (HDR10+ SEI on frames, no stream side data); report
+            // that for the active stream instead of re-deriving a static
+            // declaration from the container alone.
+            const auto declaredHdr = streamHdr.State();
+            const auto liveHdr = isCurrentVideoStream
+                ? videoRenderer_.StreamHdrState() : HdrFrameState{};
+            const auto hdr = isCurrentVideoStream &&
+                    (liveHdr.format != FFF3FPHdrFormat::Sdr ||
+                     liveHdr.dynamicMetadata ||
+                     liveHdr.processingPath != FFF3FPHdrProcessingPath::None)
+                ? liveHdr : declaredHdr;
             const auto frameColor = isCurrentVideoStream
                 ? videoRenderer_.FrameSourceColor() : HdrSourceColor{};
             const auto hdrForApplied = isCurrentVideoStream && frameColor.observed
@@ -14989,6 +15002,11 @@ void PlayerSession::RebuildMediaInfo() noexcept {
                  << ",\"hdrProcessingPath\":\"" << EscapeJson(processingPath) << "\""
                  << ",\"hdrFallback\":" << (hdr.fallback ? "true" : "false")
                  << ",\"dynamicHdrMetadata\":" << (hdr.dynamicMetadata ? "true" : "false");
+            if (hdr.dynamic.kind == HdrMetadataKind::Hdr10Plus &&
+                hdr.dynamic.applicationVersion != 0xFF) {
+                json << ",\"hdr10PlusApplicationVersion\":"
+                     << static_cast<std::uint32_t>(hdr.dynamic.applicationVersion);
+            }
             if (masteringData != nullptr && masteringData->size >= sizeof(AVMasteringDisplayMetadata)) {
                 const auto* mastering = reinterpret_cast<const AVMasteringDisplayMetadata*>(masteringData->data);
                 std::string primaries;

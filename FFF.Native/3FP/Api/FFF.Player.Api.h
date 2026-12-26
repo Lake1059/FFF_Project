@@ -499,6 +499,11 @@ struct FFF3FPSnapshot {
     // Appended at the end for the offset reason above.
     std::uint32_t decodeSkipRung;
     std::uint32_t decodeSkipReason;
+    // ST 2094-40 application_version of the HDR10+ payload in force (0 = early
+    // edition, 1 = deployed HDR10+ payload; CTA-861-H sets 1). 0xFF when the
+    // frame has no HDR10+ metadata (SDR/HLG/Vivid/injected tables). Uses the
+    // 4-byte tail padding that followed decodeSkipReason, so sizeof stays 616.
+    std::uint32_t dynamicMetadataApplicationVersion;
 };
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
@@ -544,6 +549,7 @@ static_assert(offsetof(FFF3FPSnapshot, audioPassthroughCodec) == 600, "offset pi
 // left after audioPassthroughCodec, so 608 -> 616 rather than 608 -> 620.
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipRung) == 604, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipReason) == 608, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, dynamicMetadataApplicationVersion) == 612, "offset pin");
 
 
 struct FFF3FPAudioPeakLevels {
