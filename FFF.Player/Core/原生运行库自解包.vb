@@ -7,7 +7,7 @@ Imports System.Security.Cryptography
 ''' 单文件发布的原生运行库自解包：构建时 PlayerBundledNative / DiscRuntime 经 Brotli 压缩后
 ''' 以嵌入资源（NativeRuntime.<文件名>.br）编进托管程序集，另有 NativeRuntime.manifest
 ''' 记录每个文件的原始长度与 SHA-256。启动时按需解压写回 exe 同目录，由现有 FFF.Native
-''' 搜索序直接加载，不写 %TEMP%\.net 或任何用户目录。散装发布没有这些资源，本方法为空操作。
+''' 搜索序直接加载，不写 %TEMP%\.net 或任何用户目录。非单文件构建没有这些资源，本方法为空操作。
 ''' </summary>
 Friend Module 原生运行库自解包
     Private Const 资源前缀 As String = "NativeRuntime."
@@ -19,7 +19,7 @@ Friend Module 原生运行库自解包
         已完成 = True
         Dim 程序集 = GetType(原生运行库自解包).Assembly
         Using 清单流 = 程序集.GetManifestResourceStream(清单资源名)
-            If 清单流 Is Nothing Then Return ' 散装发布：无内嵌原生运行库
+            If 清单流 Is Nothing Then Return ' 非单文件构建：无内嵌原生运行库
             Dim 目标目录 = AppContext.BaseDirectory
             Using 读取器 = New StreamReader(清单流, Text.Encoding.UTF8)
                 Dim 行 = 读取器.ReadLine()

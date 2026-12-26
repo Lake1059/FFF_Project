@@ -69,7 +69,7 @@
   <ItemGroup>
     <ProductNative Include="..\FFF.Native\x64\$(Configuration)\FFF.Native.dll" />
     <!-- RAW 内核用 /DELAYLOAD 依赖 libraw.dll，运行时从 FFF.Native.dll 所在目录加载。
-         必须与产品内核一起进散装输出与发布目录；单文件模式另见下方 PublishSingleFile 的 Content。 -->
+         单文件发布时由下方 CompressPlayerNativeResources 压缩内嵌并在启动时解包到 exe 同目录。 -->
     <LibRawRuntime Include="..\third_party\libraw\bin\x64\libraw.dll" Condition="Exists('..\third_party\libraw\bin\x64\libraw.dll')" />
     <!-- Side-lane helper is optional: when it has not been built the kernel
          degrades to the in-process lane, so an empty item must not break build. -->

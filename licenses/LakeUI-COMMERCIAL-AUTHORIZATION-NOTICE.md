@@ -6,7 +6,7 @@
 
 - `FFF.Player` 对 `LakeUI.dll` 的引用与随包分发；
 - `FFF.Recorder` 对 `LakeUI` / `LakeUI.Notifications` 的引用与随包分发；
-- 当前散装（DLL 同目录）与单文件发布形态。
+- 当前 3FP 单文件发布形态（原生 DLL 压缩内嵌于 `FFF.Player.exe`，运行时解压到程序同目录）；3FR 按其自身发布流程。
 
 ## 凭证归档
 

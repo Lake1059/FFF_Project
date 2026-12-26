@@ -4,7 +4,7 @@
 本文件是**事实与分发边界清单**，不是法律意见；许可条款以各组件原文为准。
 最后核对：2026-12-22。
 
-文件位置：仓库内 `LICENSE.txt` 位于根目录，`NOTICE`、`LICENSING.md`、`THIRD-PARTY-NOTICES.md`、`ASSETS.md` 位于 `licenses/`。散装发布包会把后四者复制到包根，并保留 `licenses/` 子树；下文对这些文件的引用在仓库与发布包两种布局中均按同名文件解析。
+文件位置：仓库内 `LICENSE.txt` 位于根目录，`NOTICE`、`LICENSING.md`、`THIRD-PARTY-NOTICES.md`、`ASSETS.md` 位于 `licenses/`。当前仅提供单文件发布（只产出 `FFF.Player.exe` 与校验文件），不输出散装许可副本；下文对这些文件的引用均按仓库内同名文件解析。
 
 ## 0. 本仓自身
 
@@ -22,12 +22,10 @@
 
 ## 1. 分发形态与 FFmpeg 边界
 
-- **3FP 本体包**：`FFF.Player.exe`、`FFF.Native.dll`、`libraw.dll`、本仓第一方代码、libass 字幕栈与 .NET 运行依赖。**本体不内嵌、不随包 FFmpeg**；FFmpeg 是用户自备或另行分发的**外部/独立运行时**。
-- **完整运行时包（可选）**：仅在显式使用 `发布3FP.ps1 -IncludeExternalRuntime` 时，才会检查并复制 `avcodec-*` / `avformat-*` / `avutil-*` / `avfilter-*` / `swresample-*` / `swscale-*` 六个 DLL；该模式是“外部运行时打包”，不是 3FP 本体的一部分。
-- 默认 `发布3FP.ps1` 生成本体包，并在暂存目录校验 FFmpeg 的 `av*.dll` 和 `sw*.dll`；不得把开发输出目录 `bin` 直接当发布包分发。
-- 单文件形态（`tools/发布3FP单文件.ps1`）按项目分发策略只产出 `FFF.Player.exe`。AI 字幕扩展包所需的许可文本随资源内嵌。程序“关于”页提供本仓主页链接（<https://github.com/Lake1059/FFF_Project>），许可入口以仓库主页与 `licenses/LICENSING.md` 为准。散装本体包仍按上一款保留上述文件。
-- 开发用 FFmpeg DLL 位于 `third_party/ffmpeg/bin/x64/`。完整运行时包以实际 DLL 的构建选项为准，发布脚本会检查 `--enable-nonfree`。`third_party/ffmpeg/` 有 `COPYING.LGPLv2.1`、`COPYING.LGPLv3`；GPLv2/GPLv3 原文已补到 `licenses/GPL-2.0-only.txt`、`licenses/GPL-3.0-only.txt`（完整运行时包适用）。
-- 因此：**本体包不得出现 FFmpeg DLL**；若另行分发完整运行时包，必须补齐对应 GPL/LGPL 文本、源码获取方式，并按 `--enable-nonfree` 构建的实际条件处理。`FFF_ALLOW_NONFREE=1` 只能作为显式承担后果的放行，不是正常公开 Release 开关。
+- **3FP 单文件本体**：当前唯一发布流程 `tools/发布3FP.ps1` 只产出 `FFF.Player.exe` 及 `FFF.Player.exe.sha256`。`FFF.Native.dll`、`libraw.dll`、libass 字幕栈等原生运行库压缩内嵌在 exe 内，首次启动时解压到程序同目录再加载；本仓第一方代码、.NET 运行依赖均随单文件交付。**本体不内嵌、不随包 FFmpeg**；FFmpeg 是用户自备或另行分发的**外部/独立运行时**。
+- 单文件发布不输出散装许可文件副本；AI 字幕扩展包所需的许可文本随资源内嵌。程序“关于”页提供本仓主页链接（<https://github.com/Lake1059/FFF_Project>），许可入口以仓库主页与 `licenses/LICENSING.md` 为准。
+- 开发用 FFmpeg DLL 位于 `third_party/ffmpeg/bin/x64/`。另存在 `third_party/ffmpeg/COPYING.LGPLv2.1`、`COPYING.LGPLv3`；GPLv2/GPLv3 原文见 `licenses/GPL-2.0-only.txt`、`licenses/GPL-3.0-only.txt`（另行分发 FFmpeg 时适用）。FFmpeg 以实际 DLL 的构建选项为准（检查 `--enable-nonfree`）。
+- 因此：**单文件产物不得出现 FFmpeg DLL**；若另行分发 FFmpeg 运行时，必须补齐对应 GPL/LGPL 文本、源码获取方式，并按 `--enable-nonfree` 构建的实际条件处理。`FFF_ALLOW_NONFREE=1` 只能作为显式承担后果的放行，不是正常公开 Release 开关。
 - FFmpeg 许可说明：<https://ffmpeg.org/legal.html>。
 
 ## 2. libass 字幕栈（vcpkg 传递依赖，随完整包 12 个 DLL）
@@ -145,5 +143,4 @@ AI 字幕的宿主侧集成代码（控制器、菜单、设置页、worker 启�
 
 - `licenses/`：本仓第一方收集的第三方许可原文（abseil、libiamf、OAR/OBR、pffft、FLAC、opus、LibRaw 双许可、GPLv2/GPLv3、LGPL-2.1、LGPL 版权归属、LakeUI GPL-3.0、vcpkg 回退文本（含 JPEG XL 静态库组件许可）、NuGet 汇总等）。
 - `licenses/ai/`：AI 扩展包用的 Apache-2.0、MIT、BSD-3-Clause、PSF-2.0 与 AI NOTICE。
-- `tools/发布3FP.ps1` **已实现**在打包时收集 `ASSETS.md`、`NOTICE`、本文件、`LICENSING.md`、`licenses/`（含 `LIBASS-SOURCE-OFFER.md`、`NUGET-NOTICES.md`、`LakeUI-COMMERCIAL-AUTHORIZATION-NOTICE.md`、`libraw-*`）与 vcpkg/LakeUI 文本；缺件默认中止，`FFF_ALLOW_MISSING_LICENSES=1` 只能显式放行。
-- 默认 `发布3FP.ps1` 生成本体包。`-IncludeExternalRuntime` 检查并复制 FFmpeg 运行库，生成完整运行时包。
+- 当前唯一发布流程 `tools/发布3FP.ps1` 为单文件发布，只产出 `FFF.Player.exe` 与 `FFF.Player.exe.sha256`，不复制散装许可文件；许可入口以仓库主页与本文件为准，AI 字幕扩展包所需的许可文本（`AI字幕包声明.txt`、`licenses/ai/`）随资源内嵌。原散装与完整运行时包发布流程（含 `-IncludeExternalRuntime`）已移除。

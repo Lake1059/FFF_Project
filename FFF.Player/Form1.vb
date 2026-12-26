@@ -116,7 +116,7 @@ Public Class Form1
     Protected Overrides Sub OnLoad(e As EventArgs)
         MyBase.OnLoad(e)
         ' 图标加载（.NET 11 WFO3000：运行时逻辑不得留在 InitializeComponent，移到此处）。
-        ' 散装包从 ICO.ico 加载；单文件包不携带 sidecar，回退到 exe 内嵌图标的关联图标。
+        ' 非单文件构建从 ICO.ico 加载；单文件发布不携带 sidecar，回退到 exe 内嵌图标的关联图标。
         Dim 图标路径 As String = IO.Path.Combine(AppContext.BaseDirectory, "ICO.ico")
         If IO.File.Exists(图标路径) Then
             Icon = New Icon(图标路径)

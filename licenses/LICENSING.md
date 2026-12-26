@@ -3,7 +3,7 @@
 本文件说明 FFF Project / 3FP 的许可与第三方归属，不是法律意见；具体条款以
 `LICENSE.txt`、`NOTICE`、`THIRD-PARTY-NOTICES.md` 和各组件许可原文为准。
 
-文件位置：仓库内 `LICENSE.txt` 位于根目录，`NOTICE`、`LICENSING.md`、`THIRD-PARTY-NOTICES.md`、`ASSETS.md` 位于 `licenses/`。散装发布包会将后四者复制到包根，并保留 `licenses/` 子树；本文按同名文件引用。
+文件位置：仓库内 `LICENSE.txt` 位于根目录，`NOTICE`、`LICENSING.md`、`THIRD-PARTY-NOTICES.md`、`ASSETS.md` 位于 `licenses/`。当前仅提供单文件发布（只产出 `FFF.Player.exe` 与 `FFF.Player.exe.sha256`，不输出散装许可副本）；本文按仓库内同名文件引用。
 
 ## 1. 第一方代码
 
@@ -34,11 +34,8 @@ BSD-3-Clause、PSF-2.0）条件下使用。该组许可允许嵌入、复制与�
 
 ## 3. 分发时的归属规则
 
-1. 散装本体包在包根保留 `LICENSE.txt`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、`ASSETS.md`，并保留 `licenses/` 子树（含 LibRaw 双许可原文）。
-   单文件形态是明确例外：`发布3FP单文件.ps1` 只输出 `FFF.Player.exe`。AI 字幕扩展包所需的许可文本随资源内嵌，单文件通过“关于”页的“项目主页 / GitHub”链接指向本仓主页，许可入口以仓库主页和本文件为准。
-2. `发布3FP.ps1` 默认生成本体包，不包含外部 FFmpeg runtime；完整运行时包需显式
-   `-IncludeExternalRuntime`，并按各自许可补齐文本、版权声明和源码获取方式。
-   不要把“本体不内嵌 FFmpeg”当成“完整包无需处理”。
+1. 当前唯一发布流程 `tools/发布3FP.ps1` 为单文件发布，只产出 `FFF.Player.exe` 与 `FFF.Player.exe.sha256`；原生运行库（含 LibRaw 动态库等）压缩内嵌在 exe 内，运行时解压到程序目录。发布包不输出散装许可文件副本；AI 字幕扩展包所需的许可文本随资源内嵌，单文件通过“关于”页的“项目主页 / GitHub”链接指向本仓主页，许可入口以仓库主页、本文件与 `licenses/THIRD-PARTY-NOTICES.md` 为准。
+2. FFmpeg 运行库为外部/独立运行时，不内嵌、不随单文件产物分发；如需另行分发 FFmpeg，须按各自许可补齐文本、版权声明和源码获取方式。不要把“单文件本体不内嵌 FFmpeg”当成“分发 FFmpeg 无需处理”。
 3. AI 字幕宿主集成随本体按 MIT 分发；第三方模型/运行时如随包嵌入，保留
    `AI字幕包声明.txt`、`licenses/ai/` 与 manifest 的 `notice`/`license` 字段；
    运行期下载包同样必须带这些文件。
