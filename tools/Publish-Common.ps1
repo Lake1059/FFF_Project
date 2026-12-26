@@ -1,9 +1,9 @@
 ﻿# 发布规范：
-# - 3FP 发布为单文件：FFF.Player.exe 内嵌托管程序集与全部原生 DLL
-#   （IncludeNativeLibrariesForSelfExtract=true），输出目录只放这一个 exe。
-#   运行时 .NET 宿主会把内嵌原生 DLL 解到系统临时目录（%TEMP%\.net），这是
-#   .NET 单文件在 Windows 上加载原生库的固有机制；不要设置
-#   DOTNET_BUNDLE_EXTRACT_BASE_DIR 指向用户目录。
+# - 3FP 发布为单文件：FFF.Player.exe 内嵌托管程序集与全部原生 DLL，输出目录只放这一个 exe。
+#   原生 DLL 以 EmbeddedResource（NativeRuntime.*）编进 FFF.Player.dll，启动时由
+#   原生运行库自解包 写到 exe 同目录（FFF.Native 现有搜索序直接加载）。不使用
+#   IncludeNativeLibrariesForSelfExtract / IncludeAllContentForSelfExtract，避免 .NET 宿主
+#   把文件解到 %TEMP%\.net；也不要设置 DOTNET_BUNDLE_EXTRACT_BASE_DIR 指向用户目录。
 # - 运行数据（设置、播放进度、AI 字幕、关键帧索引）写在 exe 同目录，
 #   不写 %LOCALAPPDATA% 等用户数据目录。
 function Get-PublishOutputDirectory {

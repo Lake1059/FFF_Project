@@ -37,7 +37,7 @@ if ($ReadyToRun) { $PublishArgs += '-p:PublishReadyToRun=true' }
 $StagingDirectory = New-PublishStagingDirectory
 try {
     & $DotNet publish $Project -c $Configuration -r win-x64 --self-contained false -o $StagingDirectory `
-        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false `
         -p:DebugType=None -p:DebugSymbols=false @PublishArgs
     if ($LASTEXITCODE -ne 0) { throw "FFF.Player single-file publish failed." }
 

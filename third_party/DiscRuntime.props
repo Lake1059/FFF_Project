@@ -12,10 +12,7 @@
     <EmbeddedResource Include="$(DiscRuntimeRoot)\share\libiconv\copyright" LogicalName="ThirdParty.Licenses.libiconv.txt" />
   </ItemGroup>
   <ItemGroup Condition="'$(PublishSingleFile)'=='true' and '$(SkipNativeRuntime)' != 'true'">
-    <Content Include="@(DiscRuntime)" Link="%(Filename)%(Extension)">
-      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-      <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
-    </Content>
+    <EmbeddedResource Include="@(DiscRuntime)" WithCulture="false" LogicalName="NativeRuntime.%(Filename)%(Extension)" />
   </ItemGroup>
   <Target Name="CopyDiscRuntime" AfterTargets="Build" Condition="'$(SkipNativeRuntime)' != 'true'">
     <Copy SourceFiles="@(DiscRuntime)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
