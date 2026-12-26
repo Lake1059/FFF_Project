@@ -266,6 +266,8 @@
        must land beside the exe (ExcludeFromSingleFile) so the .NET host never
        self-extracts them into a cache directory. -->
   <Target Name="VerifyPlayerBundle" BeforeTargets="GenerateSingleFileBundle" DependsOnTargets="PrepareForBundle" Condition="'$(PublishSingleFile)' == 'true'">
+    <Error Condition="'$(IncludeNativeLibrariesForSelfExtract)' == 'true'"
+           Text="发布规范禁止写系统缓存目录：单文件不得启用 IncludeNativeLibrariesForSelfExtract=true；原生 DLL 必须留在 exe 同目录（ExcludeFromSingleFile=true）。" />
     <ItemGroup>
       <_UnexpectedBundleDll Include="@(FilesToBundle)" Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(FilesToBundle.Filename)%(FilesToBundle.Extension)', '(?i)^((av(codec|filter|format|util)|sw(resample|scale))(-\d+)?\.dll|FFF\.PrefetchHost\.exe)$'))" />
       <_BundledWinRTProjection Include="@(FilesToBundle)" Condition="'%(FilesToBundle.Filename)%(FilesToBundle.Extension)' == 'Microsoft.Windows.SDK.NET.dll' Or '%(FilesToBundle.Filename)%(FilesToBundle.Extension)' == 'WinRT.Runtime.dll'" />

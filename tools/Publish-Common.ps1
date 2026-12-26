@@ -1,4 +1,8 @@
-﻿function Get-PublishOutputDirectory {
+﻿# 发布规范：禁止写系统缓存目录（%TEMP%\.net、DOTNET_BUNDLE_EXTRACT_BASE_DIR 等）。
+# 单文件发布只内嵌托管程序集；所有原生 DLL 必须用 ExcludeFromSingleFile=true 留在 exe 同目录。
+# 禁止 IncludeAllContentForSelfExtract / IncludeNativeLibrariesForSelfExtract=true：那会让 .NET 宿主
+# 每次启动在系统缓存解压一份哈希目录，卸载后仍残留。
+function Get-PublishOutputDirectory {
     param([string]$ProjectRoot, [string]$OutputDirectory, [string]$DefaultDirectory)
     if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = $DefaultDirectory }
     if (-not [IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory = Join-Path $ProjectRoot $OutputDirectory }
