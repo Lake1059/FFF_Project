@@ -944,6 +944,108 @@ void PrepareAv1HardwarePacket(const AVCodecContext* decoder,
     av_shrink_packet(packet, static_cast<int>(filteredSize));
 }
 
+// True when the packet itself contains a KEY_FRAME random access point, rather
+// than trusting AV_PKT_FLAG_KEY (which FFmpeg's AV1 parser clears on superframe
+// temporal units whose last displayed frame is INTER, and which broken MP4
+// indexes set on 3-byte show_existing_frame packets). The first frame OBU must
+// not be show_existing_frame and must have frame_type == KEY_FRAME; a hidden
+// KEY_FRAME (show_frame == 0) additionally needs a non-reduced sequence header
+// in the same packet so a flushed hardware decoder can initialize from it.
+bool IsAv1RandomAccessPacket(const AVPacket* packet) noexcept {
+    if (packet == nullptr || packet->data == nullptr || packet->size <= 0) return false;
+    const auto* source = packet->data;
+    const auto sourceSize = static_cast<std::size_t>(packet->size);
+    bool sequenceHeader = false;
+    std::size_t offset = 0;
+    while (offset < sourceSize) {
+        const auto header = source[offset++];
+        if ((header & 0x81) != 0) return false;
+        const auto type = static_cast<unsigned>((header >> 3) & 0x0f);
+        const bool hasExtension = (header & 0x04) != 0;
+        const bool hasSize = (header & 0x02) != 0;
+        if (hasExtension) {
+            if (offset >= sourceSize) return false;
+            ++offset;
+        }
+        std::uint64_t payloadSize = sourceSize - offset;
+        if (hasSize && (!ReadLeb128(source, sourceSize, offset, payloadSize) ||
+            payloadSize > sourceSize - offset)) return false;
+        const auto* payload = source + offset;
+        if (type == 1) {
+            if (payloadSize > 0 && !(payload[0] & 0x08)) sequenceHeader = true;
+        } else if (type == 3 || type == 6) {
+            if (payloadSize == 0 || (payload[0] & 0x80) != 0) return false;
+            if (((payload[0] >> 5) & 3u) != 0) return false;
+            return (payload[0] & 0x10) != 0 || sequenceHeader;
+        }
+        offset += static_cast<std::size_t>(payloadSize);
+    }
+    return false;
+}
+
+// Matroska packets carry block->bin.pos in AVPacket::pos, whereas
+// matroska_reset_status() needs the enclosing Cluster's level-1 element offset.
+// Recover that Cluster offset from EBML headers in a read-only window.
+std::int64_t FindMatroskaClusterStart(AVFormatContext* scanFormat,
+    std::int64_t blockPos, std::int64_t fileSize,
+    std::vector<std::uint8_t>& windowBuffer,
+    std::int64_t& windowStart, std::int64_t& windowEnd) noexcept {
+    if (scanFormat == nullptr || scanFormat->pb == nullptr || blockPos < 0) return -1;
+    constexpr std::int64_t MaxWindowBack = 16ll * 1024 * 1024;
+    const auto wantStart = std::max<std::int64_t>(0, blockPos - MaxWindowBack);
+    const auto wantEnd = std::min(fileSize > 0 ? fileSize : blockPos + 4096, blockPos + 4096);
+    if (blockPos < windowStart || blockPos >= windowEnd || windowStart < 0 ||
+        windowBuffer.size() < static_cast<std::size_t>(windowEnd - windowStart)) {
+        const auto span = wantEnd - wantStart;
+        if (span <= 0 || span > 32 * 1024 * 1024) return -1;
+        windowBuffer.resize(static_cast<std::size_t>(span));
+        if (avio_seek(scanFormat->pb, wantStart, SEEK_SET) < 0) return -1;
+        std::int64_t got = 0;
+        while (got < span) {
+            const auto read = avio_read(scanFormat->pb, windowBuffer.data() + got,
+                static_cast<int>(span - got));
+            if (read <= 0) break;
+            got += read;
+        }
+        windowStart = wantStart;
+        windowEnd = wantStart + got;
+        if (blockPos < windowStart || blockPos >= windowEnd) return -1;
+    }
+    int64_t best = -1;
+    const auto size = static_cast<std::size_t>(windowEnd - windowStart);
+    for (std::size_t i = 0; i + 12 <= size; ++i) {
+        const auto* p = windowBuffer.data() + i;
+        if (p[0] != 0x1f || p[1] != 0x43 || p[2] != 0xb6 || p[3] != 0x75) continue;
+        const auto firstSizeByte = p[4];
+        if (firstSizeByte == 0) continue;
+        unsigned len = 0;
+        std::uint8_t mask = 0x80;
+        while (len < 8 && !(firstSizeByte & mask)) { ++len; mask >>= 1; }
+        if (len == 0 || len > 7 || i + 5 + len >= size) continue;
+        std::uint64_t payloadSize = firstSizeByte & (mask - 1);
+        for (unsigned k = 0; k < len; ++k) payloadSize = (payloadSize << 8) | p[5 + k];
+        const auto vintBytes = static_cast<unsigned>(len + 1);
+        const bool unknownSize = payloadSize == ((std::uint64_t{1} << (7 * vintBytes)) - 1);
+        const auto childId = p[4 + vintBytes];
+        // First Cluster child observed in files: CRC-32 (0xBF), Position (0xA7),
+        // Timestamp (0xE7), Void (0xEC), SimpleBlock (0xA3), BlockGroup (0xA0).
+        if (childId != 0xbf && childId != 0xa7 && childId != 0xe7 &&
+            childId != 0xec && childId != 0xa3 && childId != 0xa0) continue;
+        const auto headerBytes = 4 + static_cast<std::int64_t>(vintBytes);
+        const auto clusterStart = windowStart + static_cast<std::int64_t>(i);
+        std::int64_t clusterEnd = std::numeric_limits<std::int64_t>::max();
+        if (!unknownSize) {
+            if (payloadSize > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() - headerBytes))
+                continue;
+            clusterEnd = clusterStart + headerBytes + static_cast<std::int64_t>(payloadSize);
+            if (fileSize > 0 && clusterEnd > fileSize + 16) continue;
+        }
+        if (clusterStart <= blockPos && blockPos < clusterEnd && clusterStart > best)
+            best = clusterStart;
+    }
+    return best;
+}
+
 std::uint64_t TimedTextContentKey(const std::uint64_t contentId, const char* text,
     const char* fontFamily) noexcept {
     std::uint64_t hash = 1469598103934665603ull;
@@ -8719,6 +8821,12 @@ FFFResult PlayerSession::HandleVideoPacketError(AVCodecContext* decoder,
         if (videoTransferFrame_ != nullptr) av_frame_unref(videoTransferFrame_);
         avcodec_flush_buffers(decoder);
         hardwareKeyframeGate_ = false;
+        // AV1 decoder flush drops all DPB references: feed it only a verified
+        // KEY_FRAME next instead of the remaining mid-GOP packets (or SEE packets).
+        if (decoder->codec_id == AV_CODEC_ID_AV1) {
+            av1SeekKeyframeGate_ = true;
+            av1SeekKeyframeGatePackets_ = 0;
+        }
         if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
             std::fwprintf(stderr,
                 L"[decode] cpu packet error stage=%hs err=%d key=%d streak=%u pos=%.3f\n",
@@ -10068,12 +10176,39 @@ FFFResult PlayerSession::DecodePacket(AVCodecContext* decoder, AVPacket* packet,
     // picture before the decoder's reference chain exists; the decoder answers that
     // with AVERROR_EXTERNAL, which used to end as a permanent CPU session. Dropping
     // to the next keyframe is the recovery, not a decoder switch.
-    if (video) PrepareAv1HardwarePacket(decoder, packet, baseHardwareDecoder && hardwareKeyframeGate_);
+    if (video) PrepareAv1HardwarePacket(decoder, packet, false);
+    const bool av1VideoPacket = video && decoder == videoDecoder_ &&
+        decoder->codec_id == AV_CODEC_ID_AV1 && packet != nullptr;
+    const bool av1RapPacket = av1VideoPacket && IsAv1RandomAccessPacket(packet);
+    if (av1RapPacket && (packet->flags & AV_PKT_FLAG_CORRUPT) == 0)
+        packet->flags |= AV_PKT_FLAG_KEY;
+    if (av1VideoPacket && av1SeekKeyframeGate_) {
+        if (av1RapPacket && (packet->flags & AV_PKT_FLAG_CORRUPT) == 0) {
+            av1SeekKeyframeGate_ = false;
+            av1SeekKeyframeGatePackets_ = 0;
+        } else if (++av1SeekKeyframeGatePackets_ <= 2000) {
+            if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
+                std::fwprintf(stderr,
+                    L"[decode] av1 keyframe gate drop pts=%lld dts=%lld flags=0x%x n=%u mode=%u\n",
+                    static_cast<long long>(packet->pts), static_cast<long long>(packet->dts),
+                    packet->flags, av1SeekKeyframeGatePackets_,
+                    static_cast<unsigned>(snapshot_.decodeMode));
+            }
+            return FFFResult::Success;
+        } else {
+            av1SeekKeyframeGate_ = false;
+            av1SeekKeyframeGatePackets_ = 0;
+        }
+    }
     if (baseHardwareDecoder && packet != nullptr && hardwareKeyframeGate_) {
-        if ((packet->flags & AV_PKT_FLAG_KEY) != 0) {
+        // For AV1 only a bitstream-verified KEY_FRAME reopens the hardware gate:
+        // broken stss/index data marks show_existing_frame samples as KEY.
+        const bool gateOpens = decoder->codec_id == AV_CODEC_ID_AV1
+            ? av1RapPacket : (packet->flags & AV_PKT_FLAG_KEY) != 0;
+        if (gateOpens) {
             hardwareKeyframeGate_ = false;
             hardwareKeyframeGatePackets_ = 0;
-        } else if (++hardwareKeyframeGatePackets_ <= 300) {
+        } else if (++hardwareKeyframeGatePackets_ <= (decoder->codec_id == AV_CODEC_ID_AV1 ? 2000u : 300u)) {
             if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0)) {
                 std::fwprintf(stderr,
                     L"[decode] gpu keyframe gate drop pts=%lld dts=%lld flags=0x%x n=%u\n",
@@ -12548,6 +12683,11 @@ void PlayerSession::ResetKeyframeSidecar() noexcept {
     keyframeSidecarLoaded_ = false;
     keyframeSidecarStream_ = -1;
     keyframeSidecarPayloadOffset_ = 0;
+    av1RapIndex_.clear();
+    av1RapIndexStream_ = -1;
+    av1RapIndexBuilt_ = false;
+    av1RapIndexComplete_ = false;
+    av1RapIndexScannedUntilPts_ = AV_NOPTS_VALUE;
 }
 
 bool PlayerSession::LoadKeyframeIndexSidecar() noexcept {
@@ -12825,6 +12965,147 @@ bool PlayerSession::TryDirectKeyframePreview(const std::int64_t position100ns) n
     return true;
 }
 
+bool PlayerSession::TryAv1PrecedingRapSeekTimestamp(const std::int64_t position100ns,
+    const bool forceBuild, std::int64_t& outSeekTimestamp) noexcept {
+    if (format_ == nullptr || videoStream_ < 0 ||
+        videoStream_ >= static_cast<std::int32_t>(format_->nb_streams) ||
+        format_->streams[videoStream_] == nullptr || format_->pb == nullptr ||
+        (format_->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0 ||
+        networkInput_ || growingInput_ || fragmentedMp4_ || staticImage_) return false;
+    auto* stream = format_->streams[videoStream_];
+    if (stream->codecpar == nullptr || stream->codecpar->codec_id != AV_CODEC_ID_AV1)
+        return false;
+
+    if (!forceBuild) {
+        const auto indexCount = avformat_index_get_entries_count(stream);
+        const bool builtForThisStream = av1RapIndexBuilt_ && av1RapIndexStream_ == videoStream_;
+        bool unreliable = builtForThisStream || indexCount == 0;
+        if (!unreliable && indexCount > 32) {
+            // Missing stss in MP4 makes mov mark every sample AVINDEX_KEYFRAME.
+            bool allSampledKey = true;
+            for (int i = 0; i < 32; ++i) {
+                const auto idx = static_cast<int>((static_cast<std::int64_t>(indexCount - 1) * i) / 31);
+                const auto* entry = avformat_index_get_entry(stream, idx);
+                if (entry == nullptr || (entry->flags & AVINDEX_KEYFRAME) == 0) {
+                    allSampledKey = false;
+                    break;
+                }
+            }
+            unreliable = allSampledKey;
+        }
+        if (!unreliable) return false;
+    }
+
+    const auto targetStreamTs = av_rescale_q(position100ns + TimelineOrigin100ns(format_),
+        AVRational{1, static_cast<int>(TicksPerSecond)}, stream->time_base);
+    const bool cacheUsable = av1RapIndexBuilt_ && av1RapIndexStream_ == videoStream_ &&
+        (av1RapIndexComplete_ || av1RapIndexScannedUntilPts_ == AV_NOPTS_VALUE ||
+         av1RapIndexScannedUntilPts_ >= targetStreamTs);
+
+    if (!cacheUsable) {
+        const char* url = format_->url != nullptr && *format_->url != '\0'
+            ? format_->url : mediaPath_.c_str();
+        AVFormatContext* scanFormat = nullptr;
+        if (url == nullptr || *url == '\0' ||
+            avformat_open_input(&scanFormat, url, nullptr, nullptr) < 0 || scanFormat == nullptr)
+            return false;
+        if (avformat_find_stream_info(scanFormat, nullptr) < 0) {
+            avformat_close_input(&scanFormat);
+            return false;
+        }
+        const auto scanVideo = av_find_best_stream(scanFormat, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (scanVideo < 0 || scanFormat->streams[scanVideo] == nullptr) {
+            avformat_close_input(&scanFormat);
+            return false;
+        }
+        auto* scanStream = scanFormat->streams[scanVideo];
+        AVPacket* packet = av_packet_alloc();
+        if (packet == nullptr) {
+            avformat_close_input(&scanFormat);
+            return false;
+        }
+        struct Candidate {
+            std::int64_t blockPos = 0;
+            std::int64_t pts = 0;
+            std::int32_t size = 0;
+        };
+        std::vector<Candidate> candidates;
+        const auto scanFileSize = scanFormat->pb != nullptr ? avio_size(scanFormat->pb) : -1;
+        const bool smallLocalFile = scanFileSize >= 0 && scanFileSize <= 32ll * 1024 * 1024;
+        const auto startTick = GetTickCount64();
+        std::uint64_t bytesRead = 0;
+        std::int64_t maxPtsSeen = AV_NOPTS_VALUE;
+        bool foundPastTarget = false;
+        int readRet = 0;
+        while ((readRet = av_read_frame(scanFormat, packet)) >= 0) {
+            if (packet->stream_index == scanVideo && packet->pts != AV_NOPTS_VALUE) {
+                maxPtsSeen = maxPtsSeen == AV_NOPTS_VALUE ? packet->pts : std::max(maxPtsSeen, packet->pts);
+                bytesRead += static_cast<std::uint64_t>(packet->size > 0 ? packet->size : 0);
+                if (IsAv1RandomAccessPacket(packet) && packet->pos >= 0) {
+                    candidates.push_back({packet->pos, packet->pts, packet->size});
+                    if (packet->pts >= targetStreamTs) foundPastTarget = true;
+                }
+            }
+            av_packet_unref(packet);
+            if ((!smallLocalFile && foundPastTarget) || GetTickCount64() - startTick >= 1500 ||
+                bytesRead > 512ull * 1024 * 1024) break;
+        }
+        av_packet_free(&packet);
+
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            return a.pts != b.pts ? a.pts < b.pts : a.blockPos < b.blockPos;
+        });
+        candidates.erase(std::unique(candidates.begin(), candidates.end(),
+            [](const Candidate& a, const Candidate& b) { return a.pts == b.pts; }), candidates.end());
+
+        const std::string_view demuxerName = format_->iformat != nullptr && format_->iformat->name != nullptr
+            ? format_->iformat->name : "";
+        const bool isMatroska = demuxerName.find("matroska") != std::string_view::npos;
+
+        std::vector<Av1RapIndexEntry> built;
+        built.reserve(candidates.size());
+        if (isMatroska) {
+            std::vector<std::uint8_t> windowBuffer;
+            std::int64_t windowStart = -1, windowEnd = -1;
+            const auto fileSize = scanFormat->pb != nullptr ? avio_size(scanFormat->pb) : -1;
+            for (const auto& candidate : candidates) {
+                const auto clusterPos = FindMatroskaClusterStart(scanFormat, candidate.blockPos,
+                    fileSize, windowBuffer, windowStart, windowEnd);
+                if (clusterPos >= 0) built.push_back({clusterPos, candidate.pts, candidate.size});
+            }
+        } else {
+            for (const auto& candidate : candidates)
+                built.push_back({candidate.blockPos, candidate.pts, candidate.size});
+        }
+        avformat_close_input(&scanFormat);
+
+        if (built.empty()) return false;
+        av1RapIndex_ = std::move(built);
+        av1RapIndexStream_ = videoStream_;
+        av1RapIndexBuilt_ = true;
+        av1RapIndexComplete_ = readRet < 0;
+        av1RapIndexScannedUntilPts_ = av1RapIndexComplete_ ? AV_NOPTS_VALUE : maxPtsSeen;
+        for (const auto& entry : av1RapIndex_)
+            (void)av_add_index_entry(stream, entry.seekPos, entry.pts, entry.size, 0, AVINDEX_KEYFRAME);
+        if (GetEnvironmentVariableW(L"FFF_SEEK_TRACE", nullptr, 0))
+            std::fwprintf(stderr, L"[seek] av1 rap index built entries=%zu complete=%d\n",
+                av1RapIndex_.size(), av1RapIndexComplete_ ? 1 : 0);
+    }
+
+    if (av1RapIndex_.empty()) return false;
+    // Choose the last verified RAP at or before the requested position on the
+    // same 100ns timeline that PresentVideoFrame uses.
+    std::size_t chosen = 0;
+    for (std::size_t i = 0; i < av1RapIndex_.size(); ++i) {
+        const auto pos100 = StreamTimestampPosition100ns(format_, videoStream_, av1RapIndex_[i].pts);
+        if (pos100 == AV_NOPTS_VALUE) continue;
+        if (pos100 <= position100ns) chosen = i;
+        else break;
+    }
+    outSeekTimestamp = av1RapIndex_[chosen].pts;
+    return true;
+}
+
 FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t targetFrame,
     const bool exact, const bool restartNetworkInput,
     const bool preferKeyframeByteSeek) noexcept {
@@ -12994,9 +13275,14 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
         format_->streams[referenceStream]->time_base);
     // 预滚命中时不能真的再 av_seek_frame（会把已推进的读位置甩回去）；0 即
     // "主路径已成功"的等价信号。非 fragmented 时三元取原调用，行为与现状一致。
+    std::int64_t av1RapSeekTimestamp = AV_NOPTS_VALUE;
+    const bool av1RapSeekPlanned = !growingInput_ && !fragmentedPrerollHit &&
+        referenceStream == videoStream_ && targetFrame < 0 &&
+        TryAv1PrecedingRapSeekTimestamp(position, false, av1RapSeekTimestamp);
     auto seekResult = growingInput_ ? (PrepareGrowingSeek(position) ? 0 : AVERROR(EAGAIN))
         : fragmentedPrerollHit ? 0
-        : av_seek_frame(format_, referenceStream, timestamp, AVSEEK_FLAG_BACKWARD);
+        : av_seek_frame(format_, referenceStream,
+            av1RapSeekPlanned ? av1RapSeekTimestamp : timestamp, AVSEEK_FLAG_BACKWARD);
     if (seekResult < 0 && networkInput_ && !growingInput_ && !fragmentedPrerollHit &&
         (seekResult == AVERROR(EIO) || seekResult == AVERROR(ETIMEDOUT)) &&
         byteOffsetBeforeSeek >= 0 && format_->pb != nullptr &&
@@ -13009,6 +13295,18 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
         Sleep(200);
         if (!inputDeadlineTick_.load() || GetTickCount64() < inputDeadlineTick_.load()) {
             seekResult = av_seek_frame(format_, referenceStream, timestamp, AVSEEK_FLAG_BACKWARD);
+        }
+    }
+    // When container Cue/stss gave no usable landing at all (e.g. matroska without
+    // CuePoints returning EPERM, or a broken index), try a verified AV1 RAP landing
+    // before falling back to an arbitrary byte-position seek.
+    if (seekResult < 0 && referenceStream == videoStream_ && targetFrame < 0 &&
+        !growingInput_ && !fragmentedPrerollHit) {
+        std::int64_t fallbackRapTimestamp = AV_NOPTS_VALUE;
+        if (TryAv1PrecedingRapSeekTimestamp(position, true, fallbackRapTimestamp)) {
+            const auto rapSeekResult = av_seek_frame(format_, referenceStream,
+                fallbackRapTimestamp, AVSEEK_FLAG_BACKWARD);
+            if (rapSeekResult >= 0) seekResult = rapSeekResult;
         }
     }
     seekProfile.Mark("demux-seek");
@@ -13099,6 +13397,9 @@ FFFResult PlayerSession::DoSeek(std::int64_t position, const std::int64_t target
     // before the clean IDR. Hardware decoders reject that state; make the first
     // accepted video packet a keyframe so the reference chain starts defined.
     hardwareKeyframeGate_ = videoStream_ >= 0 && snapshot_.decodeMode == FFF3FPDecodeMode::Gpu;
+    av1SeekKeyframeGate_ = videoStream_ >= 0 && format_->streams[videoStream_] != nullptr &&
+        format_->streams[videoStream_]->codecpar->codec_id == AV_CODEC_ID_AV1;
+    av1SeekKeyframeGatePackets_ = 0;
     hardwareKeyframeGatePackets_ = 0;
     hardwarePacketErrorStreak_ = 0;
     hardwareDecoderRecoveryAttempts_ = 0;
@@ -13721,6 +14022,7 @@ void PlayerSession::DecodeUntilSeekTarget(const bool timeSliced) noexcept {
                 seekTarget100ns_ = -1;
                 seekTargetFrame_ = -1;
                 keyframeSeekPending_ = false;
+                av1SeekKeyframeGate_ = false;
                 cacheSeekActive_ = false;
                 seekReadRetryStartMs_ = 0;
                 rebuildingFrameIndex_ = false;
@@ -14099,6 +14401,8 @@ void PlayerSession::DoClose(const FFF3FPState finalState, const bool preserveVid
     pendingHardwareFallbackReason_.clear();
     hardwareKeyframeGate_ = false;
     hardwareKeyframeGatePackets_ = 0;
+    av1SeekKeyframeGate_ = false;
+    av1SeekKeyframeGatePackets_ = 0;
     hardwarePacketErrorStreak_ = 0;
     hardwareDecoderRecoveryAttempts_ = 0;
     hardwarePacketErrorWindowStartMs_ = 0;
