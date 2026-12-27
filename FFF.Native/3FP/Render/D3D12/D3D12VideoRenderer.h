@@ -114,7 +114,8 @@ public:
     bool CanImportAuxiliary(const AVFrame* frame) const noexcept;
     HRESULT UploadPicture(std::span<const UploadPlane, ResourceCount> planes,
         const AVFrame* decoded, UINT64& bytes,
-        const AVFrame* elDecoded = nullptr, bool directDecodeAllowed = false) noexcept;
+        const AVFrame* elDecoded = nullptr, bool directDecodeAllowed = false,
+        DXGI_FORMAT cpuBridgeFormat = DXGI_FORMAT_UNKNOWN) noexcept;
     HRESULT UpdateColorResources(std::span<const UploadPlane, ResourceCount> planes) noexcept;
     void InvalidateBackdrop() noexcept { backdropGeneration_ = 0; }
     HRESULT Submit(IDXGISwapChain4* chain, const Picture* picture,
@@ -145,7 +146,8 @@ public:
     // Clears active/yield/upscale flags for a frame that never entered the
     // bridge (cover/360/non-NV12/rotation), so the host status block cannot keep
     // claiming the previous frame's enhancement.
-    void MarkNvidiaBridgeSkipped() noexcept;
+    void MarkNvidiaBridgeSkipped(
+        const char* stage = "frame bypassed the NVIDIA bridge") noexcept;
     // Clears the same fields when the D3D12 submission itself failed, so a
     // rejected present cannot leave the previous frame's VSR/HDR active.
     void MarkNvidiaBridgeFailed(HRESULT hr) noexcept;
@@ -229,7 +231,8 @@ private:
     void Release(Buffer& buffer) noexcept;
     HRESULT Upload(std::span<const UploadPlane, ResourceCount> planes,
         const AVFrame* decoded, bool replacePicture, UINT64& bytes,
-        const AVFrame* elDecoded = nullptr, bool directDecodeAllowed = false) noexcept;
+        const AVFrame* elDecoded = nullptr, bool directDecodeAllowed = false,
+        DXGI_FORMAT cpuBridgeFormat = DXGI_FORMAT_UNKNOWN) noexcept;
     // 零拷贝导入唯一的假设是"拷进来的就是软件路径会看到的那份样本"。
     // FFF3FP_EL_VERIFY=1 时把导入面读回 CPU，与同一帧的 av_hwframe_transfer_data
     // 结果逐字节比对，并在 stderr 上按帧记账；默认关闭，关闭时零成本。

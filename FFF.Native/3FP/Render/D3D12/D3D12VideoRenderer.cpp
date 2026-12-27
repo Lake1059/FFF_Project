@@ -61,6 +61,7 @@ enum DirectNoticeBit : std::uint32_t {
     DirectNoticeNvidiaUnavailable,
     DirectNoticeNvidiaNoOutput,
     DirectNoticeScaleBudget,
+    DirectNoticeNvidiaInitFailed,
 };
 
 // One-shot notice for a decision that moves frames off the direct
@@ -307,7 +308,25 @@ void D3D12VideoRenderer::ResetNvidiaFailures() noexcept {
     nvidiaBridgeDisabled_ = false;
 }
 
-void D3D12VideoRenderer::MarkNvidiaBridgeSkipped() noexcept {
+namespace {
+// Fill the geometry/source facts from the current frame request so status reads
+// stay meaningful even when Process() is skipped or has not run yet. Target axes
+// match Process()'s rotation-adjusted swap.
+void ApplyNvidiaRequestFields(NvidiaD3D12VideoBridge::Status& status,
+    const NvidiaD3D12VideoBridge::Request& request) noexcept {
+    status.sourceWidth = request.sourceWidth;
+    status.sourceHeight = request.sourceHeight;
+    UINT targetW = request.targetWidth;
+    UINT targetH = request.targetHeight;
+    if ((request.rotation & 1u) != 0) std::swap(targetW, targetH);
+    status.targetWidth = targetW;
+    status.targetHeight = targetH;
+    status.hdrOutputAvailable = request.hdrOutputAvailable;
+    status.sourceSdr = request.sourceSdr;
+}
+} // namespace
+
+void D3D12VideoRenderer::MarkNvidiaBridgeSkipped(const char* stage) noexcept {
     nvidiaStatus_.vsrActive = false;
     nvidiaStatus_.hdrActive = false;
     nvidiaStatus_.hdrRgbActive = false;
@@ -315,10 +334,12 @@ void D3D12VideoRenderer::MarkNvidiaBridgeSkipped() noexcept {
     nvidiaStatus_.vsrNotUpscaling = false;
     nvidiaStatus_.vsrResolutionOutOfRange = false;
     nvidiaStatus_.lastHr = S_OK;
-    nvidiaStatus_.lastStage = "frame bypassed the NVIDIA bridge";
+    nvidiaStatus_.lastStage = stage != nullptr ? stage : "frame bypassed the NVIDIA bridge";
+    nvidiaStatus_.initialized = nvidiaBridge_ != nullptr;
     nvidiaStatus_.outputWidth = 0;
     nvidiaStatus_.outputHeight = 0;
     nvidiaStatus_.outputFormat = DXGI_FORMAT_UNKNOWN;
+    ApplyNvidiaRequestFields(nvidiaStatus_, nvidiaRequest_);
 }
 
 void D3D12VideoRenderer::MarkNvidiaBridgeFailed(const HRESULT hr) noexcept {
@@ -724,8 +745,8 @@ bool D3D12VideoRenderer::CanImportAuxiliary(const AVFrame* frame) const noexcept
 
 HRESULT D3D12VideoRenderer::UploadPicture(std::span<const UploadPlane, ResourceCount> planes,
     const AVFrame* decoded, UINT64& bytes, const AVFrame* elDecoded,
-    const bool directDecodeAllowed) noexcept {
-    return Upload(planes, decoded, true, bytes, elDecoded, directDecodeAllowed);
+    const bool directDecodeAllowed, const DXGI_FORMAT cpuBridgeFormat) noexcept {
+    return Upload(planes, decoded, true, bytes, elDecoded, directDecodeAllowed, cpuBridgeFormat);
 }
 
 HRESULT D3D12VideoRenderer::UpdateColorResources(std::span<const UploadPlane, ResourceCount> planes) noexcept {
@@ -735,9 +756,31 @@ HRESULT D3D12VideoRenderer::UpdateColorResources(std::span<const UploadPlane, Re
 
 HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> planes,
     const AVFrame* decoded, const bool replacePicture, UINT64& bytes,
-    const AVFrame* elDecoded, const bool directDecodeAllowed) noexcept {
+    const AVFrame* elDecoded, const bool directDecodeAllowed,
+    const DXGI_FORMAT cpuBridgeFormat) noexcept {
     bytes = 0;
     (void)ElVerifyEnabled();
+    // CPU-uploaded 4:2:0 NV12 / P010 planes can also feed the NVIDIA bridge on
+    // D3D12: pack the R8/R8G8 (or R16/R16G16) textures into the shared NV12/P010
+    // decodedTexture_ below instead of rejecting every non-decoder surface.
+    bool cpuPackedBridge = false;
+    UINT packedWidth = 0, packedHeight = 0;
+    if (!decoded && replacePicture && cpuBridgeFormat != DXGI_FORMAT_UNKNOWN &&
+        NeedsNvidiaBridgeSource() &&
+        planes[0].data != nullptr && planes[1].data != nullptr &&
+        (cpuBridgeFormat == DXGI_FORMAT_NV12
+            ? (planes[0].format == DXGI_FORMAT_R8_UNORM && planes[1].format == DXGI_FORMAT_R8G8_UNORM)
+            : (cpuBridgeFormat == DXGI_FORMAT_P010 &&
+                planes[0].format == DXGI_FORMAT_R16_UNORM && planes[1].format == DXGI_FORMAT_R16G16_UNORM))) {
+        const auto w = planes[0].width;
+        const auto h = planes[0].height;
+        if (w != 0 && h != 0 && (w & 1u) == 0 && (h & 1u) == 0 &&
+            planes[1].width == w / 2u && planes[1].height == h / 2u) {
+            cpuPackedBridge = true;
+            packedWidth = w;
+            packedHeight = h;
+        }
+    }
     auto& slot = uploads_[uploadIndex_];
     auto hr = Wait(slot.fence);
     if (FAILED(hr)) return hr;
@@ -745,13 +788,15 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
     if (replacePicture) {
         // Keep exactly one source representation resident. This only drains
         // on a source-layout change (e.g. hardware decoder fallback).
-        bool retire = !decoded && decodedTexture_.resource;
+        bool retire = !decoded && !cpuPackedBridge && decodedTexture_.resource;
         for (UINT i = 0; i < VideoPlaneCount; ++i)
             retire = retire || (!planes[i].data && textures_[i].resource);
         if (retire) {
             if (FAILED(hr = Drain())) return hr;
-            if (!decoded) Release(decodedTexture_);
-            if (!decoded) decodedTextureFenceValue_ = 0;
+            if (!decoded && !cpuPackedBridge) {
+                Release(decodedTexture_);
+                decodedTextureFenceValue_ = 0;
+            }
             for (UINT i = 0; i < VideoPlaneCount; ++i)
                 if (!planes[i].data) Release(textures_[i]);
         }
@@ -922,6 +967,16 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             elDirectFence_.Reset();
             av_buffer_unref(&elDirectFrameRef_);
         }
+    }
+    if (cpuPackedBridge) {
+        // Same shared + bind flags as the decoder-surface copy when the bridge
+        // is active (see the bridgeSource branch above): the bridge opens an
+        // NT handle and samples via D3D11 video processor input views.
+        hr = EnsureTexture(decodedTexture_, TextureDesc(packedWidth, packedHeight, cpuBridgeFormat,
+                D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            D3D12_RESOURCE_STATE_COMMON, true);
+        if (FAILED(hr)) return hr;
     }
     // Auxiliary layer. Same import contract as the base picture (this device's
     // resource, simultaneous-access P010, signalled decoder fence). When qualified
@@ -1132,6 +1187,42 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     }
     if (toShaderCount) commands_->ResourceBarrier(toShaderCount, toShader.data());
+    if (cpuPackedBridge) {
+        // textures_[0..1] were just transitioned back to PIXEL_SHADER_RESOURCE
+        // above; borrow them as COPY_SOURCE and restore PIXEL_SHADER_RESOURCE so
+        // the ordinary plane-shader fallback state contract stays intact.
+        D3D12_RESOURCE_BARRIER planeCopyBarrier[2]{};
+        for (UINT plane = 0; plane < 2; ++plane) {
+            planeCopyBarrier[plane].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            planeCopyBarrier[plane].Transition.pResource = textures_[plane].resource.Get();
+            planeCopyBarrier[plane].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            planeCopyBarrier[plane].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            planeCopyBarrier[plane].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        }
+        commands_->ResourceBarrier(2, planeCopyBarrier);
+        auto* dest = decodedTexture_.resource.Get();
+        Transition(dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (UINT plane = 0; plane < 2; ++plane) {
+            D3D12_TEXTURE_COPY_LOCATION from{};
+            from.pResource = textures_[plane].resource.Get();
+            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            from.SubresourceIndex = 0;
+            D3D12_TEXTURE_COPY_LOCATION to{};
+            to.pResource = dest;
+            to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.SubresourceIndex = plane;
+            const D3D12_BOX crop{0, 0, 0, packedWidth >> plane, packedHeight >> plane, 1};
+            commands_->CopyTextureRegion(&to, 0, 0, 0, &from, &crop);
+        }
+        Transition(dest, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        for (UINT plane = 0; plane < 2; ++plane) {
+            planeCopyBarrier[plane].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            planeCopyBarrier[plane].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+        commands_->ResourceBarrier(2, planeCopyBarrier);
+        bytes += static_cast<UINT64>(packedWidth) * packedHeight *
+            (cpuBridgeFormat == DXGI_FORMAT_NV12 ? 3u : 6u) / 2u;
+    }
     if (surface && !direct) {
         const auto src = surface->texture->GetDesc();
         auto* dest = decodedTexture_.resource.Get();
@@ -1196,7 +1287,7 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
     slot.elDecoded = elLease;
     hr = Execute(slot);
     if (FAILED(hr)) return hr;
-    if (replacePicture && decoded != nullptr) {
+    if (replacePicture && (decoded != nullptr || cpuPackedBridge)) {
         // The copy into decodedTexture_ was submitted on the graphics queue.
         // Keep its fence so a non-direct native-VP call can put a queue wait
         // before ProcessFrames instead of sampling a texture that is still
@@ -1204,12 +1295,12 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         decodedTextureFenceValue_ = slot.fence;
     }
     if (elVerify_.enabled == 1 && elSurface && !elDirect) (void)VerifyElImport(elDecoded);
-    if (surface && nvidiaSourceFence_ != nullptr) {
+    if ((surface || cpuPackedBridge) && nvidiaSourceFence_ != nullptr) {
         hr = queue_->Signal(nvidiaSourceFence_.Get(), ++nvidiaSourceFenceValue_);
         if (FAILED(hr)) return hr;
     }
     if (replacePicture) {
-        decodedActive_ = decoded != nullptr;
+        decodedActive_ = decoded != nullptr || cpuPackedBridge;
         elPacked_ = elSurface != nullptr;
         ++pictureGeneration_;
     } else {
@@ -1842,12 +1933,19 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
     active = false;
     nvidiaDrawActive_ = false;
     nvidiaOutput_ = nullptr;
-    if (picture == nullptr || !decodedActive_ || !decodedTexture_.resource) {
-        MarkNvidiaBridgeSkipped();
+    if (!nvidiaRequest_.vsrRequested && !nvidiaRequest_.hdrRequested &&
+        !nvidiaRequest_.hdrRgbRequested) {
+        nvidiaStatus_.vsrActive = false;
+        nvidiaStatus_.hdrActive = false;
+        nvidiaStatus_.hdrRgbActive = false;
+        nvidiaStatus_.vsrYieldedToHdr = false;
         return S_FALSE;
     }
-    if (!nvidiaRequest_.vsrRequested && !nvidiaRequest_.hdrRequested &&
-        !nvidiaRequest_.hdrRgbRequested) return S_FALSE;
+    if (picture == nullptr || !decodedTexture_.resource) {
+        MarkNvidiaBridgeSkipped(picture == nullptr ?
+            "frame bypassed the NVIDIA bridge" : "no shared source");
+        return S_FALSE;
+    }
     {
         static int baselineSdrDirect_ = -1;
         if (baselineSdrDirect_ < 0) {
@@ -1869,11 +1967,10 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
     if (nvidiaBridgeVendorChecked_ && !nvidiaBridgeVendorNvidia_) {
         // The RTX extensions only exist on NVIDIA video processors. Do not
         // allocate/initialize the D3D11 device every backoff on AMD/Intel.
-        MarkNvidiaBridgeSkipped();
+        MarkNvidiaBridgeSkipped("renderer adapter is not NVIDIA");
         nvidiaStatus_.initialized = false;
         nvidiaStatus_.nvidiaAdapter = false;
         nvidiaStatus_.lastHr = E_NOINTERFACE;
-        nvidiaStatus_.lastStage = "renderer adapter is not NVIDIA";
         static std::atomic<bool> consoleOnce{false};
         NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaUnavailable,
             diagnosticSink_, diagnosticSinkContext_, consoleOnce,
@@ -1884,17 +1981,17 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         return S_FALSE;
     }
     // The D3D12 bridge consumes the same unrotated NV12/P010 planes as the
-    // shader path. Projection and cover-art modes deliberately bypass the
-    // video processor in the D3D11 renderer too.
-    if (picture->planeCount != 2 || picture->coverBackdrop || !picture->allowScale) {
+    // shader path. Interlaced, projection and cover-art modes deliberately
+    // bypass the video processor, matching the D3D11 renderer.
+    if (picture->planeCount != 2 || picture->interlaced ||
+        picture->coverBackdrop || !picture->allowScale) {
         MarkNvidiaBridgeSkipped();
         return S_FALSE;
     }
     if (nvidiaBridgeDisabled_) {
-        MarkNvidiaBridgeSkipped();
+        MarkNvidiaBridgeSkipped("NVIDIA bridge disabled after repeated failures");
         nvidiaStatus_.initialized = false;
         nvidiaStatus_.lastHr = E_FAIL;
-        nvidiaStatus_.lastStage = "NVIDIA bridge disabled after repeated failures";
         static std::atomic<bool> consoleOnce{false};
         NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaUnavailable,
             diagnosticSink_, diagnosticSinkContext_, consoleOnce,
@@ -1910,11 +2007,17 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         // race: wait until the prerequisites exist, and back off after a real
         // initialization failure instead of retrying every presented frame.
         if (nvidiaSourceFenceHandle_ == nullptr || budgetAdapter_ == nullptr) {
-            MarkNvidiaBridgeSkipped();
+            MarkNvidiaBridgeSkipped("NVIDIA bridge prerequisites not ready");
             return S_FALSE;
         }
         if (nvidiaBridgeRetryCountdown_ > 0) {
             --nvidiaBridgeRetryCountdown_;
+            // Keep the previous failed init's lastStage/lastHr so status
+            // reporting sees DriverRejected rather than a generic skip.
+            nvidiaStatus_.vsrActive = nvidiaStatus_.hdrActive = nvidiaStatus_.hdrRgbActive = false;
+            nvidiaStatus_.vsrYieldedToHdr = false;
+            nvidiaStatus_.initialized = false;
+            ApplyNvidiaRequestFields(nvidiaStatus_, nvidiaRequest_);
             return S_FALSE;
         }
         auto bridge = std::make_unique<NvidiaD3D12VideoBridge>();
@@ -1928,16 +2031,30 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
             nvidiaBridgeRetryCountdown_ = 0;
         } else {
             ++nvidiaBridgeFailures_;
+            ApplyNvidiaRequestFields(nvidiaStatus_, nvidiaRequest_);
+            const auto failStage = nvidiaStatus_.lastStage != nullptr ?
+                nvidiaStatus_.lastStage : "Initialize";
+            const auto failHr = FAILED(init) ? init : nvidiaStatus_.lastHr;
+            nvidiaStatus_.lastHr = failHr;
+            {
+                static std::atomic<bool> consoleInitOnce{false};
+                NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaInitFailed,
+                    diagnosticSink_, diagnosticSinkContext_, consoleInitOnce,
+                    [&](char* text, const std::size_t size) noexcept {
+                        std::snprintf(text, size,
+                            "NVIDIA 超分/自动 HDR 桥接初始化未通过（阶段 %s，hr=0x%08X），将退避重试",
+                            failStage, static_cast<unsigned>(failHr));
+                    });
+            }
             if (nvidiaBridgeFailures_ >= 5) {
                 nvidiaBridgeDisabled_ = true;
                 nvidiaBridgeRetryCountdown_ = 0;
-                nvidiaStatus_.lastStage = "NVIDIA bridge disabled after repeated failures";
                 static std::atomic<bool> consoleOnce{false};
                 NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaUnavailable,
                     diagnosticSink_, diagnosticSinkContext_, consoleOnce,
                     [](char* text, const std::size_t size) noexcept {
                         std::snprintf(text, size,
-                            "NVIDIA 超分/自动 HDR 未生效：桥接组件初始化连续失败，已停用");
+                            "NVIDIA 超分/自动 HDR 未生效：桥接组件初始化连续失败，已停用（重新开关功能可重新探测）");
                     });
             } else {
                 nvidiaBridgeRetryCountdown_ = 60u << (nvidiaBridgeFailures_ - 1);
@@ -1946,7 +2063,8 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         }
     }
     if (!nvidiaBridge_ || !nvidiaStatus_.initialized) {
-        MarkNvidiaBridgeSkipped();
+        MarkNvidiaBridgeSkipped("bridge unavailable");
+        nvidiaStatus_.initialized = false;
         return S_FALSE;
     }
 
@@ -1986,20 +2104,31 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         nvidiaStatus_.vsrActive = false;
         nvidiaStatus_.hdrActive = false;
         nvidiaStatus_.hdrRgbActive = false;
+        if (SUCCEEDED(hr) && output == nullptr) {
+            // Clean policy skip from Process(): it already published the exact
+            // reason (vsrResolutionOutOfRange, vsrNotUpscaling, sourceSdr/HDR
+            // gates, driver rejection latch) and lastStage. Preserve them;
+            // wiping them misreported 4K/non-upscale as a driver failure and
+            // fired a bogus "produced no output" notice.
+            return S_OK;
+        }
+        // Genuine processing failure: clear derived active flags, keep the
+        // bridge's failure lastStage and lastHr for reason mapping.
         nvidiaStatus_.vsrYieldedToHdr = false;
         nvidiaStatus_.vsrNotUpscaling = false;
         nvidiaStatus_.vsrResolutionOutOfRange = false;
-        if (output == nullptr && SUCCEEDED(hr)) {
-            nvidiaStatus_.lastHr = E_FAIL;
-            nvidiaStatus_.lastStage = "NVIDIA bridge produced no output";
-            static std::atomic<bool> consoleOnce{false};
-            NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaNoOutput,
-                diagnosticSink_, diagnosticSinkContext_, consoleOnce,
-                [](char* text, const std::size_t size) noexcept {
-                    std::snprintf(text, size,
-                        "NVIDIA 超分/自动 HDR 未产出画面：已回退普通渲染路径");
-                });
-        }
+        if (FAILED(nvidiaStatus_.lastHr) == false) nvidiaStatus_.lastHr = hr;
+        const auto failStage = nvidiaStatus_.lastStage != nullptr ?
+            nvidiaStatus_.lastStage : "Process";
+        const auto failHr = nvidiaStatus_.lastHr;
+        static std::atomic<bool> consoleOnce{false};
+        NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaNoOutput,
+            diagnosticSink_, diagnosticSinkContext_, consoleOnce,
+            [&](char* text, const std::size_t size) noexcept {
+                std::snprintf(text, size,
+                    "NVIDIA 超分/自动 HDR 本帧处理未通过（阶段 %s，hr=0x%08X）：已回退普通渲染路径",
+                    failStage, static_cast<unsigned>(failHr));
+            });
         return S_OK;
     }
 
@@ -2142,12 +2271,15 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
     bool nvidiaActive = false;
     if (picture && !skipPicture) {
         if (picture->planeCount == 0 || picture->planeCount > VideoPlaneCount) return E_INVALIDARG;
-        if (decodedActive_) {
-            const auto bridgeResult = TryNvidiaBridge(picture, source, bridgePicture, nvidiaActive);
-            if (FAILED(bridgeResult)) return bridgeResult;
-            if (nvidiaActive) {
-                picture = &bridgePicture;
-            } else {
+        // Run the bridge check on every video draw (including CPU-plane frames)
+        // so per-frame status never reflects a stale previous frame and CPU
+        // NV12/P010 input packed by Upload() reaches the bridge as well.
+        const auto bridgeResult = TryNvidiaBridge(picture, source, bridgePicture, nvidiaActive);
+        if (FAILED(bridgeResult)) return bridgeResult;
+        if (nvidiaActive) {
+            picture = &bridgePicture;
+        } else if (decodedActive_) {
+            {
                 if (picture->planeCount != 2 || !decodedTexture_.resource) return E_INVALIDARG;
                     // Direct sampling is valid for scaled/rotated viewports too: the
                     // three-plane shader handles Lanczos3/bilinear sampling and UV

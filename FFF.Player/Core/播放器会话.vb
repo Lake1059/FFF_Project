@@ -568,16 +568,16 @@ Public NotInheritable Class 播放器会话
             ' 内核的 原因 初值就是 NotRequested，不等于用户没勾：请求已下发但本帧还没走到
             ' 超分那条路（自动 HDR 占用处理通道、compare 模式互斥）时它仍是这个值。
             Case 1UI : Return If(状态.请求模式 = 0UI, "未请求",
-                               "已请求，内核尚未逐帧判定（自动 HDR 可能占用了处理通道）")
+                               "已请求，内核正在初始化/尚未完成本帧判定")
             Case 2UI : Return "渲染适配器不是 NVIDIA"
             Case 3UI : Return "当前不是放大（窗口不大于画面）；把播放窗口拉大或全屏才会生效"
             Case 4UI : Return $"源高度 {状态.源高} 不在 360..1440 区间（4K/8K 源本功能不适用）"
-            Case 5UI : Return "源格式不支持送入视频处理器（如软解上传路径）；换硬件解码可播的片源才会生效"
-            Case 6UI : Return "驱动拒绝过，已闩住；关掉再打开可重新探测"
+            Case 5UI : Return "源格式/画面模式不支持送入视频处理器（需 4:2:0 NV12/P010、位深≤10、非隔行、非全景/封面）"
+            Case 6UI : Return "驱动拒绝、桥接初始化失败或已闩住；关掉再打开可重新探测"
             ' 内核明确报了这一值（FFF.Player.Api.h:753 YieldedToAutoHdr），漏了它就会落到
             ' Case Else 报"内核未报告原因"——把一条有名字的读数说成没有。
             Case 7UI : Return "自动 HDR 占用同一条视频处理器通道，本次超分未单独生效（两者互斥）"
-            Case 8UI : Return "RTX 视频超分辨率仅在 DX11 视频后端可用；DX12 使用自己的着色器缩放"
+            Case 8UI : Return "视频处理通道未接入（DX11 与 DX12 均有各自的 RTX 超分实现）"
             Case 9UI : Return "高帧率下超分跟不上片源，已自动关闭超分以保住满帧"
             Case 10UI : Return "当前帧率明显低于片源，建议关闭超分以保住帧率"
             Case Else : Return If(状态.驱动拒绝闩 <> 0UI, "驱动拒绝过", "内核未报告原因")
@@ -616,14 +616,14 @@ Public NotInheritable Class 播放器会话
         Select Case 状态.原因
             ' 与超分同理：NotRequested 是内核初值，请求已下发但本帧还没走到这条通道时
             ' 它仍是这个值，不能翻成"未请求"。
-            Case 1UI : Return If(状态.请求模式 = 0UI, "未请求", "已请求，内核尚未逐帧判定")
+            Case 1UI : Return If(状态.请求模式 = 0UI, "未请求", "已请求，内核正在初始化/尚未完成本帧判定")
             Case 2UI : Return "渲染适配器不是 NVIDIA"
             Case 3UI : Return "驱动不支持该私有流扩展（探测未读到 1）"
             Case 4UI : Return "当前源不是 SDR（HDR 源不予转换）"
             Case 5UI : Return "当前输出路径不是 HDR（需 10 位 HDR 输出契约）"
-            Case 6UI : Return "源格式不支持送入视频处理器"
-            Case 7UI : Return "驱动拒绝或 Blt 失败，已闩住；关掉再打开可重新探测"
-            Case 8UI : Return "RTX 自动 HDR 仅在 DX11 视频后端可用；不影响 DX12 对 HDR 片源的输出"
+            Case 6UI : Return "源格式/画面模式不支持送入视频处理器（需 4:2:0、非隔行等）"
+            Case 7UI : Return "驱动拒绝、Blt 失败或桥接初始化失败，已闩住；关掉再打开可重新探测"
+            Case 8UI : Return "视频处理通道未接入（DX11 与 DX12 均有各自的自动 HDR 实现）"
             Case 9UI : Return "高帧率下 TrueHDR 跟不上，已自动回退到 SDR 渲染"
             Case 10UI : Return "当前帧率明显低于片源，建议关闭自动 HDR 以保住帧率"
             Case Else : Return If(状态.驱动拒绝闩 <> 0UI, "驱动拒绝过", "内核未报告原因")

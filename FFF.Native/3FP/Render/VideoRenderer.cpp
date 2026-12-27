@@ -5165,23 +5165,38 @@ void PlayerVideoRenderer::PublishD3D12NvidiaStatus() noexcept {
         videoSuperResolutionTargetHeight_.store(0, std::memory_order_release);
     } else {
         auto reason = FFF3FPVideoSuperResolutionReason::DriverRejected;
+        const auto sourceW = bridge.sourceWidth != 0 ? bridge.sourceWidth : sourceWidth_;
+        const auto sourceH = bridge.sourceHeight != 0 ? bridge.sourceHeight : sourceHeight_;
+        const auto targetW = bridge.targetWidth;
+        const auto targetH = bridge.targetHeight;
         if (bridge.vsrActive) {
             reason = vsrCadenceWarning
                 ? FFF3FPVideoSuperResolutionReason::CadenceWarning
                 : FFF3FPVideoSuperResolutionReason::None;
         } else if (bridge.vsrYieldedToHdr) reason = FFF3FPVideoSuperResolutionReason::YieldedToAutoHdr;
-        else if (bridge.vsrNotUpscaling) reason = FFF3FPVideoSuperResolutionReason::NotUpscaling;
-        else if (bridge.vsrResolutionOutOfRange)
+        else if (!nvidia || stageContains("not NVIDIA")) reason = FFF3FPVideoSuperResolutionReason::NotNvidiaAdapter;
+        // Source-format/mode bypass must be checked before bridge.initialized:
+        // a skipped frame never initialized the bridge and is not a backend issue.
+        else if (stageContains("frame bypassed") || stageContains("not NV12") ||
+            stageContains("no shared source"))
+            reason = FFF3FPVideoSuperResolutionReason::UnsupportedSourceFormat;
+        else if (bridge.vsrResolutionOutOfRange ||
+            (sourceH != 0 && (sourceH < 360 || sourceH > 1440)))
             reason = FFF3FPVideoSuperResolutionReason::SourceResolutionOutOfRange;
-        else if (!nvidia) reason = FFF3FPVideoSuperResolutionReason::NotNvidiaAdapter;
-        else if (!bridge.initialized) reason = FFF3FPVideoSuperResolutionReason::UnsupportedRenderBackend;
-        else if (stageContains("frame bypassed")) reason = FFF3FPVideoSuperResolutionReason::UnsupportedSourceFormat;
-        else if (stageContains("not NV12")) reason = FFF3FPVideoSuperResolutionReason::UnsupportedSourceFormat;
-        else if (stageContains("target size") || stageContains("geometry")) {
-            const auto sourceW = bridge.sourceWidth;
-            const auto sourceH = bridge.sourceHeight;
-            const auto targetW = bridge.targetWidth;
-            const auto targetH = bridge.targetHeight;
+        else if (bridge.vsrNotUpscaling || stageContains("VSR target is not an upscale") ||
+            (sourceW != 0 && targetW != 0 && targetW <= sourceW && targetH <= sourceH))
+            reason = FFF3FPVideoSuperResolutionReason::NotUpscaling;
+        else if (bridge.vsrRejected || stageContains("previously rejected"))
+            reason = FFF3FPVideoSuperResolutionReason::DriverRejected;
+        else if (!bridge.initialized) {
+            // D3D12 has its own NVIDIA bridge and must never report
+            // UnsupportedRenderBackend here. Not-yet-attempted / prerequisite
+            // wait -> NotRequested (host shows "not yet evaluated"); an actual
+            // init failure (lastHr failed) -> DriverRejected.
+            reason = FAILED(bridge.lastHr)
+                ? FFF3FPVideoSuperResolutionReason::DriverRejected
+                : FFF3FPVideoSuperResolutionReason::NotRequested;
+        } else if (stageContains("target size") || stageContains("geometry")) {
             reason = targetW <= sourceW && targetH <= sourceH ?
                 FFF3FPVideoSuperResolutionReason::NotUpscaling :
                 FFF3FPVideoSuperResolutionReason::SourceResolutionOutOfRange;
@@ -5212,15 +5227,25 @@ void PlayerVideoRenderer::PublishD3D12NvidiaStatus() noexcept {
             reason = hdrCadenceWarning
                 ? FFF3FPVideoAutoHdrReason::CadenceWarning
                 : FFF3FPVideoAutoHdrReason::None;
-        } else if (!nvidia) reason = FFF3FPVideoAutoHdrReason::NotNvidiaAdapter;
-        else if (!bridge.initialized) reason = FFF3FPVideoAutoHdrReason::UnsupportedRenderBackend;
-        else if (!bridge.hdrOutputAvailable) reason = FFF3FPVideoAutoHdrReason::OutputPathNotHdr;
-        else if (!bridge.sourceSdr) reason = FFF3FPVideoAutoHdrReason::NotSdrSource;
-        else if (stageContains("frame bypassed")) reason = FFF3FPVideoAutoHdrReason::UnsupportedSourceFormat;
-        else if (stageContains("not NV12")) reason = FFF3FPVideoAutoHdrReason::UnsupportedSourceFormat;
-        else if (stageContains("TrueHDR)") || stageContains("TrueHDR")) {
+        } else if (!nvidia || stageContains("not NVIDIA")) reason = FFF3FPVideoAutoHdrReason::NotNvidiaAdapter;
+        else if (decodedTransfer_.load(std::memory_order_acquire) != 0)
+            reason = FFF3FPVideoAutoHdrReason::NotSdrSource;
+        else if (!(actualMode_ == FFF3FPColorMode::MapToHdr && swapHdr_) ||
+            !bridge.hdrOutputAvailable)
+            reason = FFF3FPVideoAutoHdrReason::OutputPathNotHdr;
+        else if (stageContains("frame bypassed") || stageContains("not NV12") ||
+            stageContains("no shared source"))
+            reason = FFF3FPVideoAutoHdrReason::UnsupportedSourceFormat;
+        else if (bridge.hdrRejected || stageContains("TrueHDR)") ||
+            stageContains("TrueHDR previously rejected")) {
             // RebuildProcessor(TrueHDR) is the capability probe/set stage.
             reason = FFF3FPVideoAutoHdrReason::NotSupportedByDriver;
+        } else if (!bridge.initialized) {
+            // Same rule as VSR: D3D12 owns a bridge path and never reports
+            // UnsupportedRenderBackend; distinguish pre-init wait from failure.
+            reason = FAILED(bridge.lastHr)
+                ? FFF3FPVideoAutoHdrReason::DriverRejected
+                : FFF3FPVideoAutoHdrReason::NotRequested;
         }
         // Same publication order as VSR: reason first, active bit second.
         videoTrueHdrReason_.store(reason, std::memory_order_release);
@@ -10317,8 +10342,19 @@ FFFResult PlayerVideoRenderer::Render(const AVFrame* frame, const std::int64_t f
         }
         const auto start = std::chrono::steady_clock::now();
         UINT64 bytes = 0;
+        // D3D12 的 RTX 超分 / TrueHDR 桥接同样接受 CPU 上传的 4:2:0 NV12/P010
+        // （软解或 D3D11VA 回读帧），与 D3D11 的视频处理器输入契约对齐。
+        DXGI_FORMAT cpuBridgeFormat = DXGI_FORMAT_UNKNOWN;
+        if (!d3d12Frame && input.layout == 2 &&
+            input.chromaWidthShift == 1 && input.chromaHeightShift == 1 &&
+            !sourceInterlaced_ && frame != nullptr) {
+            if (frame->format == AV_PIX_FMT_NV12 && input.bitDepth <= 8)
+                cpuBridgeFormat = DXGI_FORMAT_NV12;
+            else if (frame->format == AV_PIX_FMT_P010LE && input.bitDepth <= 10)
+                cpuBridgeFormat = DXGI_FORMAT_P010;
+        }
         const auto hr = d3d12_->UploadPicture(nativePlanes, d3d12Frame ? frame : nullptr, bytes,
-            auxiliarySurface, d3d12Frame);
+            auxiliarySurface, d3d12Frame, cpuBridgeFormat);
         if (FAILED(hr)) return HandleD3D12Error(hr, "D3D12 video upload/import");
         const auto elapsed = To100ns(std::chrono::steady_clock::now() - start);
         upload100ns_.fetch_add(elapsed, std::memory_order_relaxed);
