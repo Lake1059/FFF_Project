@@ -382,6 +382,12 @@ private:
     // container cues/index on every preview. Returns false when the stream has
     // no usable keyframe byte index; the caller falls back to the normal seek.
     bool TryByteKeyframeSeek(std::int64_t position100ns) noexcept;
+    // AV1 superframes with hidden KEY_FRAMEs often lose container K flags (and Cue/stss
+    // sync entries) after parser/demux rewriting. Build a bitstream-verified RAP index
+    // from a separate scan handle and return the preceding RAP timestamp so DoSeek can
+    // land on a real random-access point instead of a mid-GOP sample or a show_existing_frame.
+    bool TryAv1PrecedingRapSeekTimestamp(std::int64_t position100ns,
+        bool forceBuild, std::int64_t& outSeekTimestamp) noexcept;
     // Sidecar-backed preview: read the keyframe packet by byte range and feed it
     // straight to the already-open decoder. This never asks the container to
     // rebuild its cluster/index state, so a preview costs one packet, not the
@@ -1165,6 +1171,19 @@ private:
     std::int32_t keyframeSidecarStream_ = -1;
     std::int32_t keyframeSidecarPayloadOffset_ = 0;
     bool keyframeSidecarLoaded_ = false;
+    // Bitstream-verified AV1 random-access points for files whose Cue/stss index is
+    // missing or marks every sample keyframe. seekPos is the Matroska Cluster start
+    // (for matroska demuxer) or the sample byte position (for mov/mp4).
+    struct Av1RapIndexEntry {
+        std::int64_t seekPos = 0;
+        std::int64_t pts = 0;
+        std::int32_t size = 0;
+    };
+    std::vector<Av1RapIndexEntry> av1RapIndex_;
+    std::int32_t av1RapIndexStream_ = -1;
+    bool av1RapIndexBuilt_ = false;
+    bool av1RapIndexComplete_ = false;
+    std::int64_t av1RapIndexScannedUntilPts_ = AV_NOPTS_VALUE;
     bool seekPreviewPresented_ = false;
     std::int64_t seekPreviewMargin100ns_ = 0;
     // Pictures decoded and offered to the presenter while a seek is outstanding.
@@ -1541,6 +1560,11 @@ private:
     // AV_PKT_FLAG_KEY; it must never turn a malformed index into an endless seek.
     bool hardwareKeyframeGate_ = false;
     std::uint32_t hardwareKeyframeGatePackets_ = 0;
+    // AV1-only keyframe gate active on BOTH CPU and GPU after a seek or an AV1 packet
+    // error. Unlike hardwareKeyframeGate_ it opens only on a bitstream-verified KEY_FRAME
+    // (never on a 3-byte show_existing_frame sample that a broken index tagged as KEY).
+    bool av1SeekKeyframeGate_ = false;
+    std::uint32_t av1SeekKeyframeGatePackets_ = 0;
     std::uint32_t hardwarePacketErrorStreak_ = 0;
     std::uint32_t hardwareDecoderRecoveryAttempts_ = 0;
     std::uint64_t hardwarePacketErrorWindowStartMs_ = 0;
