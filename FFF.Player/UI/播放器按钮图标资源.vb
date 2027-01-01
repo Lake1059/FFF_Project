@@ -12,6 +12,7 @@ Friend Enum 播放器按钮图标
     剪辑区间
     元数据
     流选择
+    空间音频
 End Enum
 
 ''' <summary>从程序集资源读取 SVG，并持有按钮使用的解码后图像。</summary>
@@ -80,6 +81,7 @@ Friend NotInheritable Class 播放器按钮图标资源
             Case 播放器按钮图标.剪辑区间 : Return "ClipRange"
             Case 播放器按钮图标.元数据 : Return "Metadata"
             Case 播放器按钮图标.流选择 : Return "Streams"
+            Case 播放器按钮图标.空间音频 : Return "SpatialAudio"
             Case Else : Throw New ArgumentOutOfRangeException(NameOf(图标))
         End Select
     End Function

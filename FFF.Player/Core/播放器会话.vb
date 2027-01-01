@@ -50,7 +50,7 @@ Public NotInheritable Class 播放器会话
     ''' <summary>快照自己的版本，须与 PlayerSession.cpp 的 SnapshotVersion 同步。</summary>
     ''' <remarks>与 期望API版本 是两个独立的门，都是严格相等：导出面只追加所以 API 轴很少动，
     ''' 快照结构追加字段时版本独立递增。当前宿主请求完整布局，创建时校验此版本。</remarks>
-    Friend Const 原生播放器快照版本 As UInteger = 24UI
+    Friend Const 原生播放器快照版本 As UInteger = 25UI
 
     Public Sub New(配置 As 播放器配置)
         ArgumentNullException.ThrowIfNull(配置)
@@ -391,8 +391,9 @@ Public NotInheritable Class 播放器会话
     Public Sub 设置外部音轨偏移(偏移 As TimeSpan)
         检查结果(播放器原生接口.FFF3FP_SetExternalAudioOffset(取得句柄(), 偏移.Ticks))
     End Sub
-    ''' <summary>内嵌音轨的音频延迟（唇音同步）：正值 = 声音落后于画面。
-    ''' 外挂音轨请用 加载外部音轨/设置外部音轨偏移。内核约束 ±10 分钟；
+    ''' <summary>当前活动音轨的音频输出延迟（唇音同步）：正值 = 声音落后于画面。
+    ''' 外挂音轨的媒体对齐偏移仍用 加载外部音轨/设置外部音轨偏移；两者独立。
+    ''' 内核约束 ±10 分钟；
     ''' 会话级偏好：跨 关闭/打开媒体 保留。内核收到后会重 seek 使其立即生效。</summary>
     Public Sub 设置音频延迟(延迟 As TimeSpan)
         检查结果(播放器原生接口.FFF3FP_SetAudioDelay(取得句柄(), 延迟.Ticks))

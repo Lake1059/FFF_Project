@@ -1,7 +1,7 @@
-# 准备 Libiamf：把 IAMF 参考解码器落到 third_party\libiamf，供 FFF.Native 链接。
+# 准备 Libiamf：把 IAMF 参考解码器落到本地依赖根下，供 FFF.Native 链接。
 #
 # 为什么需要这个脚本：内核用 libiamf 渲染 IAMF 空间音频（FFmpeg 只能给出子流，混不成目标
-# 布局），而 third_party\ 被 .gitignore 排除，与 FFmpeg/Libass 同一策略 —— 所以新克隆必须
+# 布局），而 .deps\native\ 被 .gitignore 排除，与其他私有依赖相同 —— 所以新克隆必须
 # 先跑本脚本，否则 FFF.Native.vcxproj 找不到 iamf.lib/oar.lib。
 #
 # 关键：必须带 -DIAMF_ENABLE_BINAURALIZER=ON。不带它 libiamf 只产 iamf.lib + oar.lib，
@@ -10,17 +10,17 @@
 # Upstream's own copy omits the binauralizer switch, so following its README and then applying this bucket guarantees LNK2019 (29 unresolved externals).
 #
 # 产物（Release 在 lib\x64，Debug 在 lib\x64\debug）：
-#   third_party\libiamf\include\        IAMF_decoder.h IAMF_defines.h vlogging_tool_sr.h
-#   third_party\libiamf\oar\include\    oar.h oar_base.h oar_metadata.h animation.h
-#   third_party\libiamf\lib\x64\        iamf.lib oar.lib obr.lib obr_capi.lib pffft.lib FLAC.lib opus.lib fdk-aac.lib
+#   .deps\native\libiamf\include\        IAMF_decoder.h IAMF_defines.h vlogging_tool_sr.h
+#   .deps\native\libiamf\oar\include\    oar.h oar_base.h oar_metadata.h animation.h
+#   .deps\native\libiamf\lib\x64\        iamf.lib oar.lib obr.lib obr_capi.lib pffft.lib FLAC.lib opus.lib fdk-aac.lib
 #                                      （fdk-aac.lib 仅是 libiamf 构建缓存；公开 3FP 本体不链接它，
 #                                        AAC-in-IAMF 由 FFF.Native/3FP/Audio/FdkAacStub.cpp 拒绝）
-#   third_party\libiamf\lib\x64\absl\   工程引用的 Abseil 静态库
-#   third_party\libiamf\LICENSE.libiamf.txt
+#   .deps\native\libiamf\lib\x64\absl\   工程引用的 Abseil 静态库
+#   .deps\native\libiamf\LICENSE.libiamf.txt
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File tools\准备Libiamf.ps1
-#   powershell -ExecutionPolicy Bypass -File tools\准备Libiamf.ps1 -RepoPath $env:TEMP\libiamf-src   # 已 clone 好的仓库；缺省用 $env:TEMP\libiamf-prepare\repo
+#   powershell -ExecutionPolicy Bypass -File tools\准备Libiamf.ps1 -RepoPath .tmp-tests\libiamf-src   # 已 clone 好的仓库；缺省用 .tmp-tests\dependency-work\libiamf\repo
 #   Git/CMake 优先使用环境配置，缺失时自动查找 Visual Studio（含 Build Tools/Preview）自带工具。
 #   也可用 -CmakeExe <路径> 显式指定 CMake；无需提前打开 VS 开发者命令行。
 #   构建 Debug 依赖：tools\准备Libiamf.ps1 -Configuration Debug
@@ -38,9 +38,17 @@ param(
 
     # 本机验证过的那一版；libiamf 的头与 ABI 在 main 上会动，所以钉住。
     [Parameter(Mandatory = $false)]
-    [string]$PinnedCommit = "b276f4371a8ae4f370a656e914f7b07e4cd5a2fa",
+    [string]$PinnedCommit = "67eaf127c78e4ca02f84c187a1511e731a459ad4",
+
+    [string]$DependencyRoot = "",
+
+    [string]$WorkRoot = "",
 
     [string]$BuildDirectory = "",
+
+    # 3FP's element tap + FLAC read fix. Applied after checkout so a fresh clone
+    # reproduces the same iamf.lib the kernel links against.
+    [string]$PatchPath = "",
 
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
@@ -66,11 +74,28 @@ Write-Host "Git: $GitExe"
 Write-Host "CMake: $CmakeExe"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
-$StageRoot = Join-Path $ProjectRoot "third_party\libiamf"
-$WorkRoot = Join-Path $env:TEMP "libiamf-prepare"
+if ([string]::IsNullOrWhiteSpace($PatchPath)) {
+    $PatchPath = Join-Path $PSScriptRoot "libiamf-3fp.patch"
+} elseif (-not [IO.Path]::IsPathRooted($PatchPath)) {
+    $PatchPath = [IO.Path]::GetFullPath((Join-Path $ProjectRoot $PatchPath))
+}
+$DependencyRoot = if ([string]::IsNullOrWhiteSpace($DependencyRoot)) {
+    Join-Path $ProjectRoot ".deps\native"
+} elseif ([IO.Path]::IsPathRooted($DependencyRoot)) {
+    [IO.Path]::GetFullPath($DependencyRoot)
+} else { [IO.Path]::GetFullPath((Join-Path $ProjectRoot $DependencyRoot)) }
+$StageRoot = Join-Path $DependencyRoot "libiamf"
+$WorkRoot = if ([string]::IsNullOrWhiteSpace($WorkRoot)) {
+    Join-Path $ProjectRoot ".tmp-tests\dependency-work\libiamf"
+} elseif ([IO.Path]::IsPathRooted($WorkRoot)) {
+    [IO.Path]::GetFullPath($WorkRoot)
+} else { [IO.Path]::GetFullPath((Join-Path $ProjectRoot $WorkRoot)) }
+New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
 $BuildDir = if ([string]::IsNullOrWhiteSpace($BuildDirectory)) {
     Join-Path $WorkRoot "build"
-} else { [IO.Path]::GetFullPath($BuildDirectory) }
+} elseif ([IO.Path]::IsPathRooted($BuildDirectory)) {
+    [IO.Path]::GetFullPath($BuildDirectory)
+} else { [IO.Path]::GetFullPath((Join-Path $ProjectRoot $BuildDirectory)) }
 
 if ([string]::IsNullOrWhiteSpace($RepoPath)) {
     $RepoPath = Join-Path $WorkRoot "repo"
@@ -80,6 +105,8 @@ if ([string]::IsNullOrWhiteSpace($RepoPath)) {
         & $GitExe clone https://github.com/AOMediaCodec/libiamf $RepoPath
         if ($LASTEXITCODE -ne 0) { throw "git clone 失败（rc=$LASTEXITCODE）" }
     }
+} elseif (-not [IO.Path]::IsPathRooted($RepoPath)) {
+    $RepoPath = [IO.Path]::GetFullPath((Join-Path $ProjectRoot $RepoPath))
 }
 if (-not (Test-Path -LiteralPath $RepoPath)) { throw "仓库路径不存在：$RepoPath" }
 $RepoPath = (Resolve-Path -LiteralPath $RepoPath).ProviderPath
@@ -101,6 +128,22 @@ try {
     }
     & $GitExe submodule update --init --recursive
     if ($LASTEXITCODE -ne 0) { throw "初始化 libiamf 子模块失败（rc=$LASTEXITCODE）" }
+
+    if (Test-Path -LiteralPath $PatchPath) {
+        $patchFull = (Resolve-Path -LiteralPath $PatchPath).ProviderPath
+        & $GitExe apply --reverse --check $patchFull 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "3FP libiamf patch already applied: $patchFull"
+        } else {
+            & $GitExe apply --check $patchFull
+            if ($LASTEXITCODE -ne 0) { throw "libiamf 补丁无法应用：$patchFull" }
+            & $GitExe apply $patchFull
+            if ($LASTEXITCODE -ne 0) { throw "应用 libiamf 补丁失败：$patchFull" }
+            Write-Host "Applied 3FP libiamf patch: $patchFull"
+        }
+    } elseif ($PatchPath) {
+        throw "libiamf 补丁不存在：$PatchPath"
+    }
 } finally { Pop-Location }
 
 # 动态 CRT 是硬要求：Release /MD、Debug /MDd，与 FFF.Native 配置一致。用 /MT 会报
@@ -169,7 +212,8 @@ foreach ($artifact in $artifacts) {
     Copy-Item -LiteralPath $artifact.Source -Destination $artifact.Destination -Force
 }
 Copy-Item -LiteralPath (Join-Path $RepoPath "LICENSE") -Destination (Join-Path $StageRoot "LICENSE.libiamf.txt") -Force
-Assert-LibiamfReady -ProjectRoot $ProjectRoot -Configuration $Configuration -IncludeDebugSymbols
+Assert-LibiamfReady -ProjectRoot $ProjectRoot -DependencyRoot $DependencyRoot `
+    -Configuration $Configuration -IncludeDebugSymbols
 
 Write-Host ""
 Write-Host "已落地 $StageRoot"

@@ -24,6 +24,27 @@ std::int32_t StreamIndex(const AVFormatContext* format, const AVStream* stream) 
     return -1;
 }
 
+std::size_t StreamEntryCount(const AVStreamGroup* group) noexcept {
+    if (group == nullptr || group->entries == nullptr) return 0;
+    std::size_t count = 0;
+    for (unsigned index = 0; index < group->nb_entries; ++index) {
+        const auto* entry = group->entries[index];
+        if (entry != nullptr && entry->type == AV_STREAM_GROUP_ENTRY_STREAM) ++count;
+    }
+    return count;
+}
+
+const AVStream* StreamEntryAt(const AVStreamGroup* group, std::size_t streamIndex) noexcept {
+    if (group == nullptr || group->entries == nullptr) return nullptr;
+    for (unsigned index = 0; index < group->nb_entries; ++index) {
+        const auto* entry = group->entries[index];
+        if (entry == nullptr || entry->type != AV_STREAM_GROUP_ENTRY_STREAM) continue;
+        if (streamIndex == 0) return entry->stream;
+        --streamIndex;
+    }
+    return nullptr;
+}
+
 // Fills the whole canvas with the group's background colour. A zero background
 // keeps the old black-fill path (and its exact limited/full-range behaviour);
 // anything else goes through swscale, which writes the native components of the
@@ -63,7 +84,8 @@ bool AvifTileGridComposer::Describe(AVFormatContext* format, std::int32_t& width
         const auto* grid = entry->params.tile_grid;
         if (grid == nullptr || grid->nb_tiles == 0 || grid->coded_width <= 0 || grid->coded_height <= 0)
             return false;
-        if (grid->nb_tiles > entry->nb_streams) return false;
+        const auto streamEntryCount = StreamEntryCount(entry);
+        if (grid->nb_tiles > streamEntryCount) return false;
         // grid->coded_width/height describe the coded canvas; width/height are
         // the final presentation size after the group's right/bottom crop. The
         // old code used coded_width/height, so a cropped grid showed the cropped
@@ -78,9 +100,10 @@ bool AvifTileGridComposer::Describe(AVFormatContext* format, std::int32_t& width
         tiles.clear();
         tiles.reserve(grid->nb_tiles);
         for (unsigned tile = 0; tile < grid->nb_tiles; ++tile) {
-            if (grid->offsets[tile].idx >= entry->nb_streams) return false;
+            const auto streamEntryIndex = static_cast<std::size_t>(grid->offsets[tile].idx);
+            if (streamEntryIndex >= streamEntryCount) return false;
             Tile placement;
-            placement.streamIndex = StreamIndex(format, entry->streams[grid->offsets[tile].idx]);
+            placement.streamIndex = StreamIndex(format, StreamEntryAt(entry, streamEntryIndex));
             placement.left = grid->offsets[tile].horizontal - cropX;
             placement.top = grid->offsets[tile].vertical - cropY;
             if (placement.streamIndex < 0) return false;

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tiny local Range-capable HTTP server for 3FP I/O smoke tests."""
 import argparse
+import json
 import os
 import re
 import sys
@@ -10,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class RangeHandler(BaseHTTPRequestHandler):
+    run_id = ""
     root = "."
     delay = 0.0
     latency_file = ""
@@ -44,6 +46,14 @@ class RangeHandler(BaseHTTPRequestHandler):
         return self.delay
 
     def do_GET(self):
+        if self.path == "/__fff_test_ready":
+            body = self.run_id.encode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.record_request()
         rel = self.path.split("?", 1)[0].lstrip("/")
 
@@ -223,15 +233,24 @@ def main():
     ap.add_argument("--delay", type=float, default=0.0)
     ap.add_argument("--latency-file", default="")
     ap.add_argument("--stats-file", default="")
+    ap.add_argument("--ready-file", default="")
+    ap.add_argument("--run-id", default="")
     args = ap.parse_args()
     RangeHandler.root = os.path.abspath(args.root)
     RangeHandler.delay = max(0.0, args.delay)
     RangeHandler.latency_file = os.path.abspath(args.latency_file) if args.latency_file else ""
     RangeHandler.stats_file = os.path.abspath(args.stats_file) if args.stats_file else ""
+    RangeHandler.run_id = args.run_id
     if RangeHandler.stats_file:
         with open(RangeHandler.stats_file, "w", encoding="utf-8") as fh:
             fh.write("0")
-    ThreadingHTTPServer(("127.0.0.1", args.port), RangeHandler).serve_forever()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), RangeHandler) as server:
+        if args.ready_file:
+            ready_file = os.path.abspath(args.ready_file)
+            with open(ready_file + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump({"port": server.server_port, "pid": os.getpid(), "runId": args.run_id}, fh)
+            os.replace(ready_file + ".tmp", ready_file)
+        server.serve_forever()
 
 
 if __name__ == "__main__":

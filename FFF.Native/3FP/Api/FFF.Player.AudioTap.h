@@ -3,13 +3,15 @@
 // new exports follow the existing convention (PlayerApi.cpp tail-append, same
 // as the render plug entries before them).
 //
-// Why a tap at all: real-time speech recognition needs the decoded audio bed
-// *before* any bed route, fold-down, resample or gain touches it, and the
+// Why a tap at all: real-time speech recognition needs the selected decode
+// route's PCM before 3FP applies its native spatial and tempo stages, and the
 // recognition engine deliberately lives outside the player process (a separate
-// worker, per docs/ai-subtitles/IMPLEMENTATION_ANALYSIS.md). This is the
-// neutral socket that carries raw frames across that boundary: the kernel keeps
-// a bounded ring, the host pulls blocks on its own thread, and the audio path
-// pays one pointer load in Enqueue() while the tap is off.
+// worker, per docs/ai-subtitles/IMPLEMENTATION_ANALYSIS.md). The tap observes
+// the PCM handoff into TempoAudio: ordinary FFmpeg input is the decoded bed,
+// while module/IAMF routes that already provide rendered PCM remain rendered.
+// Passthrough uses its independent shadow decoder. The kernel keeps a bounded
+// ring and the host pulls blocks on its own thread; with the tap disabled, the
+// session PCM ingress pays only a null shared-pointer check.
 //
 // Everything here is plain-old-data. No AVFrame, no AVChannelLayout, no FFmpeg
 // type or symbol may appear, for the same reason the render plug header keeps

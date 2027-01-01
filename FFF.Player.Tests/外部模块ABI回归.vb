@@ -13,10 +13,13 @@ Friend Module 外部模块ABI回归
     Friend Function 运行() As Integer
         失败数 = 0
         用例数 = 0
+        ' 测试进程显式开启环境变量覆盖；正常播放器启动不会走这条路。
+        外部模块接口.启用测试模块覆盖()
         测结构布局()
         测内核快照与直通模式()
         测模块缺席()
         测中性模块()
+        测二级码格式()
         测假模块分支()
         Console.WriteLine()
         Console.WriteLine($"外部模块 ABI 回归：{用例数} 条，失败 {失败数} 条")
@@ -56,13 +59,14 @@ Friend Module 外部模块ABI回归
         检查整数("aux.frame offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.帧序号))), 8)
         检查整数("aux.enabled offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.是否启用))), 16)
         检查整数("aux.max offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.最大值))), 28)
+        检查文本("IAMF 7.1.6 布局名", 原生IAMF声场系统.布局名(七点一点五点四), "7.1.6")
 
         ' ---- 全量 Sequential 结构 ABI 矩阵（2026-11-15）----
         ' 每个结构至少 size + 关键字段 offset；值与 FFF.Player.Api.h 的 static_assert pin 一致。
         ' size 对齐：
         检查整数("config 112 B", Marshal.SizeOf(Of 原生播放器配置)(), 112)
         检查整数("pacing 80 B", Marshal.SizeOf(Of 原生呈现节律状态)(), 80)
-        检查整数("snapshot 616 B", Marshal.SizeOf(Of 原生播放器快照)(), 616)
+        检查整数("snapshot 624 B", Marshal.SizeOf(Of 原生播放器快照)(), 624)
         检查整数("imageInfo 64 B", Marshal.SizeOf(Of 原生图片信息)(), 64)
         检查整数("pixelProbe 48 B", Marshal.SizeOf(Of 原生视频像素探针)(), 48)
         检查整数("audioPeak 80 B", Marshal.SizeOf(Of 原生音频峰值)(), 80)
@@ -100,6 +104,8 @@ Friend Module 外部模块ABI回归
         检查整数("snap.ptActive offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.音频直通已接管))), 592)
         检查整数("snap.decodeSkipRung offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧档位))), 604)
         检查整数("snap.decodeSkipReason offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧原因))), 608)
+        检查整数("snap.audioNeedsModule offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.需要授权模块))), 612)
+        检查整数("snap.audioModuleReason offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.音频模块原因))), 616)
 
         ' imageInfo：
         检查整数("imgInfo.frameCount offset", CInt(Marshal.OffsetOf(Of 原生图片信息)(NameOf(原生图片信息.帧数))), 8)
@@ -195,6 +201,7 @@ Friend Module 外部模块ABI回归
             假.授权状态值 = 2
             检查整数("就绪状态", CInt(假.模块.授权状态()), CInt(外部授权状态.就绪))
             检查文本("授权文本", 假.模块.授权文本(外部授权文本用途.未授权解释), "模块原话")
+            检查文本("V2 VaultOnly 文本", 假.模块.授权文本(外部授权文本用途.VaultOnly提示), "假模块 VaultOnly 提示")
 
             Dim 详情 As String = Nothing
             检查整数("解锁接受", CInt(假.模块.提交解锁码("good", 详情)), CInt(外部解锁结果.已接受))
@@ -226,6 +233,19 @@ Friend Module 外部模块ABI回归
         End Using
     End Sub
 
+
+    Private Sub 测二级码格式()
+        检查整数("V2 文本用途：VaultOnly 提示", CInt(外部授权文本用途.VaultOnly提示), 5)
+        Dim 合法 = New String("A"c, 外部模块接口.二级码字符数)
+        检查布尔("V2 二级码：22 位合法", 外部模块接口.二级码格式有效(合法), True)
+        检查布尔("V2 二级码：接受 Base64url '-'", 外部模块接口.二级码格式有效(New String("A"c, 21) & "-"), True)
+        检查布尔("V2 二级码：接受 Base64url '_'", 外部模块接口.二级码格式有效(New String("A"c, 21) & "_"), True)
+        检查布尔("V2 二级码：拒绝 V1 八位码", 外部模块接口.二级码格式有效("12345678"), False)
+        检查布尔("V2 二级码：拒绝 21 位", 外部模块接口.二级码格式有效(New String("A"c, 21)), False)
+        检查布尔("V2 二级码：拒绝 23 位", 外部模块接口.二级码格式有效(New String("A"c, 23)), False)
+        检查布尔("V2 二级码：拒绝 padding", 外部模块接口.二级码格式有效(New String("A"c, 21) & "="), False)
+        检查布尔("V2 二级码：拒绝非法字符", 外部模块接口.二级码格式有效(New String("A"c, 21) & "+"), False)
+    End Sub
 
     Private 原分支 As String
     Private 原文件名 As String
@@ -494,6 +514,7 @@ Friend Class 假中性模块
     Private ReadOnly _处理器表 As IntPtr
     Private ReadOnly _直通表 As IntPtr
     Private ReadOnly _文本指针 As IntPtr
+    Private ReadOnly _V2提示指针 As IntPtr
     Private ReadOnly _状态文本 As Byte()
     Private ReadOnly _详情文本 As Byte()
     Private _处理器运行 As UInteger
@@ -511,6 +532,8 @@ Friend Class 假中性模块
 
         _文本指针 = Marshal.StringToCoTaskMemUTF8("模块原话")
         _保留文本.Add(_文本指针)
+        _V2提示指针 = Marshal.StringToCoTaskMemUTF8("假模块 VaultOnly 提示")
+        _保留文本.Add(_V2提示指针)
         _状态文本 = 文本缓冲("处理中")
         _详情文本 = 文本缓冲("已匹配")
 
@@ -604,7 +627,14 @@ Friend Class 假中性模块
     End Function
 
     Private Function 模拟取授权文本(context As IntPtr, 用途 As UInteger) As IntPtr
-        Return If(用途 = 1UI, _文本指针, IntPtr.Zero)
+        Select Case 用途
+            Case 1UI
+                Return _文本指针
+            Case 5UI
+                Return _V2提示指针
+            Case Else
+                Return IntPtr.Zero
+        End Select
     End Function
 
     Private Function 模拟提交授权(context As IntPtr, 代码UTF8 As IntPtr) As Integer

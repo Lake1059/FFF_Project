@@ -69,6 +69,7 @@ Public Class Form1
     Private 显示器唤醒 As 显示器唤醒请求
     Private 按钮图标 As 播放器按钮图标资源
     Private 设置窗口 As Form设置
+    Private 声航控制器 As 播放器声航控制器
     Private 媒体信息窗口 As Form媒体信息
     Private 当前视频打开尺寸策略 As 视频打开尺寸策略?
     Private ReadOnly 播放列表数据 As New 播放列表 With {.播放模式 = 列表播放模式.顺序播放}
@@ -309,7 +310,8 @@ Public Class Form1
             Function() 播放控制器.读取原始帧(),
             AddressOf 播放控制器.设置播放速度,
             Function() 播放控制器.当前视图旋转,
-            AddressOf 播放控制器.安全读取媒体信息)
+            AddressOf 播放控制器.安全读取媒体信息,
+            AddressOf 打开声航模式)
         视角360控制器 = New 播放器360视角控制器(
             Me, 画面控件, MCM_标题栏菜单,
             Sub(启用, 水平角度, 垂直角度, 视场角)
@@ -583,6 +585,7 @@ Public Class Form1
         按钮图标.应用(MB_剪辑区间模式, 播放器按钮图标.剪辑区间)
         按钮图标.应用(MB_查看当前媒体信息, 播放器按钮图标.元数据)
         按钮图标.应用(MB_选择流, 播放器按钮图标.流选择)
+        按钮图标.应用(MB_空间音频, 播放器按钮图标.空间音频)
     End Sub
 
     Private Sub 创建图层呈现器()
@@ -843,14 +846,17 @@ Public Class Form1
         播放控制器?.应用蓝牙音频延迟()
     End Sub
 
-    ''' <summary>输码闭环：输入 → 提交 → 错了再来（有上限）→ 接受或放弃。码不落日志。
+    ''' <summary>V2 二级码闭环：输入 22 位 Base64url → 提交 → 错了再来（有上限）→ 接受或放弃。
+    ''' 码不落日志；旧版 8 位 TOTP 解锁码会被宿主直接判为格式错误。
     ''' 只由 <see cref="解锁轮询_Tick"/> 调用（每进程至多一次）。</summary>
     Private Sub 解锁对话框循环()
+        Dim 初始提示 As String =
+            "检测到可选扩展模块「" & 外部模块接口.显示名称() & "」，但尚未解锁。" & vbCrLf &
+            "请输入解锁码；留空或取消则本次按基础画面播放。"
         For 尝试 As Integer = 1 To 解锁最大尝试次数
             Dim 提示文本 As String
             If 尝试 = 1 Then
-                提示文本 = "检测到可选扩展模块「" & 外部模块接口.显示名称() & "」，但尚未解锁。" & vbCrLf &
-                    "请输入解锁码；留空或取消则本次按基础画面播放。"
+                提示文本 = 初始提示
             Else
                 提示文本 = "解锁码不正确，请重新输入。（第 " & 尝试.ToString() & " / " &
                     解锁最大尝试次数.ToString() & " 次）" & vbCrLf &
@@ -860,8 +866,11 @@ Public Class Form1
             Dim 码 = LakeUI.ExInputBox(Me, 提示文本, "扩展模块解锁")
             If String.IsNullOrWhiteSpace(码) Then Return   ' 取消 / 空输入 ⇒ 放弃，静默
 
+            Dim 整理 = 码.Trim()
+            If Not 外部模块接口.二级码格式有效(整理) Then Continue For
+
             Dim 详情 As String = Nothing
-            Select Case 外部模块接口.提交解锁码(码.Trim(), 详情)
+            Select Case 外部模块接口.提交解锁码(整理, 详情)
                 Case 外部模块接口.解锁结果.已接受
                     ' 泵的补装载预算可能已经用尽（用户输码慢于 60 秒）：显式唤醒，
                     ' 否则这一场播放不会开始注入，而用户已经看到“已解锁”。
@@ -874,17 +883,14 @@ Public Class Form1
                     Return
 
                 Case 外部模块接口.解锁结果.已接受未落盘
-                    ' 码是对的，但票据写不进目标位置（常见于装在不可写目录）：
-                    ' 本次进程能用，重启后要重输。这句必须说清，否则用户以为"没成功"。
-                    ' 这条路径的授权只活在本进程的内存里，唤醒同样必须做——
-                    ' 否则用户会看到"已通过"但画面毫无变化。
+                    ' 码是对的，但 TPM 保险箱没有接受这个二级段：本次进程可用，
+                    ' 重启后要重输。界面不额外解释，统一按已解锁处理。
                     播放控制器?.唤醒色彩变换通路()
                     If 设置窗口 IsNot Nothing AndAlso Not 设置窗口.IsDisposed Then
                         设置窗口.刷新扩展设置页(True)
                     End If
-                    LakeUI.ExOverlayMsgBox(Me,
-                        "解锁码已通过，但票据无法写入目标位置：本次运行可用，重启后需要重新输入。",
-                        MsgBoxStyle.Exclamation Or MsgBoxStyle.OkOnly, "扩展模块解锁")
+                    LakeUI.ExOverlayMsgBox(Me, "扩展模块已解锁。",
+                        MsgBoxStyle.Information Or MsgBoxStyle.OkOnly, "扩展模块解锁")
                     Return
 
                 Case 外部模块接口.解锁结果.被拒
@@ -960,6 +966,7 @@ Public Class Form1
         End If
         光盘控制器?.Dispose()
         画面菜单控制器?.Dispose()
+        声航控制器?.Dispose()
         窗口布局控制器?.释放()
         界面呈现器?.释放()
         信息图层呈现器?.释放()
@@ -1450,6 +1457,10 @@ Public Class Form1
 
     Private Sub MB_选择流_Click(sender As Object, e As EventArgs) Handles MB_选择流.Click
         If Not 正在关闭 Then 流选择器?.显示()
+    End Sub
+
+    Private Sub MB_空间音频_Click(sender As Object, e As EventArgs) Handles MB_空间音频.Click
+        If Not 正在关闭 Then 打开声航模式()
     End Sub
 
     Private Sub MB_查看当前媒体信息_MouseClick(sender As Object, e As MouseEventArgs) Handles MB_查看当前媒体信息.MouseClick
@@ -2306,5 +2317,16 @@ Public Class Form1
     Private Sub MB_标题栏菜单按钮_Click(sender As Object, e As EventArgs) Handles MB_标题栏菜单按钮.Click
         光盘控制器?.请求扫描光驱()
         MCM_标题栏菜单.Show(MP_DX视频容器, New Point(0, 0))
+    End Sub
+
+    Private Sub 打开声航模式()
+        If 声航控制器 Is Nothing Then
+            声航控制器 = New 播放器声航控制器(Me, Function() 播放控制器?.取当前句柄())
+        End If
+        If Not 声航控制器.显示() Then
+            LakeUI.ExOverlayMsgBox(Me,
+                "当前没有可用的空间场景：可能尚未打开媒体，或内核未提供声航场景接口。",
+                MsgBoxStyle.Information Or MsgBoxStyle.OkOnly, "声航模式")
+        End If
     End Sub
 End Class

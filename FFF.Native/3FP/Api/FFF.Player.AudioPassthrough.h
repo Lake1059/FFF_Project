@@ -19,10 +19,13 @@ enum FFF3FPAudioPassthroughCodec : std::uint32_t {
     FFF3FP_PT_CODEC_TYPE3 = 3,
     FFF3FP_PT_CODEC_TYPE4 = 4,
     FFF3FP_PT_CODEC_TYPE5 = 5,
+    // Generic sixth family slot (used by the kernel for AC-4 when the module
+    // advertises it). The module still owns the family meaning and may decline.
+    FFF3FP_PT_CODEC_TYPE6 = 6,
 };
 
 #define FFF3FP_PT_MODE_AUTO 0u    // engage when module accepts and endpoint supports it
-#define FFF3FP_PT_MODE_FORCE 1u   // same decision, host treats failures as loud
+#define FFF3FP_PT_MODE_FORCE 1u   // all-or-nothing: a failed route stops the track, no PCM fallback
 #define FFF3FP_PT_MODE_OFF 2u
 
 // Module decision flags. Bit meanings are owned by the module; the kernel only

@@ -1,11 +1,12 @@
 <Project>
   <PropertyGroup>
-    <DiscRuntimeRoot>$(MSBuildThisFileDirectory)vcpkg_installed\x64-windows</DiscRuntimeRoot>
+    <NativeDependencyRoot Condition="'$(NativeDependencyRoot)'==''">$(MSBuildThisFileDirectory)..\.deps\native</NativeDependencyRoot>
+    <DiscRuntimeRoot>$(NativeDependencyRoot)\vcpkg_installed\x64-windows</DiscRuntimeRoot>
     <DiscRuntimeDirectory Condition="'$(Configuration)'=='Debug'">$(DiscRuntimeRoot)\debug\bin</DiscRuntimeDirectory>
     <DiscRuntimeDirectory Condition="'$(Configuration)'!='Debug'">$(DiscRuntimeRoot)\bin</DiscRuntimeDirectory>
   </PropertyGroup>
   <ItemGroup Condition="'$(SkipNativeRuntime)' != 'true'">
-    <DiscRuntime Include="$(DiscRuntimeDirectory)\bluray-3.dll;$(DiscRuntimeDirectory)\udfread-3.dll;$(DiscRuntimeDirectory)\libxml2.dll;$(DiscRuntimeDirectory)\iconv-2.dll;$(DiscRuntimeDirectory)\charset-1.dll" />
+    <DiscRuntime Include="$(DiscRuntimeDirectory)\bluray-4.dll;$(DiscRuntimeDirectory)\udfread-3.dll;$(DiscRuntimeDirectory)\libxml2.dll;$(DiscRuntimeDirectory)\iconv-2.dll;$(DiscRuntimeDirectory)\charset-1.dll" />
     <EmbeddedResource Include="$(DiscRuntimeRoot)\share\libbluray\copyright" LogicalName="ThirdParty.Licenses.libbluray.txt" />
     <EmbeddedResource Include="$(DiscRuntimeRoot)\share\libudfread\copyright" LogicalName="ThirdParty.Licenses.libudfread.txt" />
     <EmbeddedResource Include="$(DiscRuntimeRoot)\share\libxml2\copyright" LogicalName="ThirdParty.Licenses.libxml2.txt" />

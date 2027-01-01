@@ -1,9 +1,18 @@
-param([string]$VisualStudioDirectory = "")
+param(
+    [string]$VisualStudioDirectory = "",
+    [string]$DependencyRoot = "",
+    [string]$WorkRoot = ""
+)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'Resolve-Toolchain.ps1')
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$installRoot = Join-Path $projectRoot 'third_party\libraw'
+$DependencyRoot = if ([string]::IsNullOrWhiteSpace($DependencyRoot)) {
+    Join-Path $projectRoot '.deps\native'
+} elseif ([IO.Path]::IsPathRooted($DependencyRoot)) {
+    [IO.Path]::GetFullPath($DependencyRoot)
+} else { [IO.Path]::GetFullPath((Join-Path $projectRoot $DependencyRoot)) }
+$installRoot = Join-Path $DependencyRoot 'libraw'
 $vsDirectory = Get-VisualStudioInstallation -PreferredDirectory $VisualStudioDirectory
 $vsDevCmd = Join-Path $vsDirectory 'Common7\Tools\VsDevCmd.bat'
 if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
@@ -15,7 +24,12 @@ if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
 $version = '0.22.3'
 $archiveName = "LibRaw-$version.zip"
 $archiveSha256 = '114CA5CF9F774114CB99CE7ACBB521AF5F6895E76372098EA4BEF5741BD089AC'
-$tempRoot = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd('\')
+$tempRoot = if ([string]::IsNullOrWhiteSpace($WorkRoot)) {
+    Join-Path $projectRoot '.tmp-tests\dependency-work\libraw'
+} elseif ([IO.Path]::IsPathRooted($WorkRoot)) {
+    [IO.Path]::GetFullPath($WorkRoot)
+} else { [IO.Path]::GetFullPath((Join-Path $projectRoot $WorkRoot)) }
+New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 $tempDirectory = Join-Path $tempRoot ('fff-libraw-' + [Guid]::NewGuid().ToString('N'))
 $workDirectory = (New-Item -ItemType Directory -Path $tempDirectory).FullName
 try {

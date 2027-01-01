@@ -1,7 +1,6 @@
 {
   "name": "libbluray",
-  "version-semver": "1.4.1",
-  "port-version": 1,
+  "version-semver": "1.5.2",
   "description": "Blu-ray navigation using the official VideoLAN release archive",
   "homepage": "https://www.videolan.org/developers/libbluray.html",
   "license": "LGPL-2.1-or-later",

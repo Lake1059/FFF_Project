@@ -180,6 +180,7 @@ Friend Module 文件关联回归
         Dim 位置 As New 文件关联注册表位置(
             根 & "\Classes", 根 & "\Application", 根 & "\RegisteredApplications")
         Dim 程序路径 = Path.Combine(AppContext.BaseDirectory, "FFF.Player.exe")
+        Console.WriteLine($"INFO  临时注册表根：HKCU\{根}")
         Try
             If Not File.Exists(程序路径) Then
                 失败 += 1
@@ -246,8 +247,17 @@ Friend Module 文件关联回归
         Finally
             Try
                 Registry.CurrentUser.DeleteSubKeyTree(根, False)
+                Using 剩余根 = Registry.CurrentUser.OpenSubKey(根)
+                    If 剩余根 IsNot Nothing Then
+                        失败 += 1
+                        Console.WriteLine($"FAIL  临时注册表根清理后仍存在：HKCU\{根}")
+                    Else
+                        Console.WriteLine($"PASS  临时注册表根已清理：HKCU\{根}")
+                    End If
+                End Using
             Catch ex As Exception
-                Console.WriteLine($"WARN  清理临时注册表根失败：{ex.Message}")
+                失败 += 1
+                Console.WriteLine($"FAIL  清理临时注册表根失败：HKCU\{根}：{ex.Message}")
             End Try
         End Try
     End Sub
@@ -274,6 +284,7 @@ Friend Module 文件关联回归
             Console.WriteLine("INFO  未找到 RawStillSource.cpp，跳过宿主/内核扩展名一致性检查")
             Return
         End If
+        Console.WriteLine($"INFO  RAW 一致性源码：{源路径}")
         Dim 文本 = File.ReadAllText(源路径)
         Dim 数组起点 = 文本.IndexOf("kExtensions[]", StringComparison.Ordinal)
         If 数组起点 < 0 Then
@@ -308,14 +319,24 @@ Friend Module 文件关联回归
                           If(内核额外 = String.Empty, "", "；内核额外：" & 内核额外))
     End Sub
 
-    Private Function 查找内核源文件() As String
-        Dim 目录 = New DirectoryInfo(AppContext.BaseDirectory)
-        For 层 = 0 To 6
-            Dim 候选 = Path.Combine(目录.FullName, "FFF.Native\3FP\Core\RawStillSource.cpp")
-            If File.Exists(候选) Then Return 候选
-            If 目录.Parent Is Nothing Then Exit For
-            目录 = 目录.Parent
-        Next
+    Private Function 查找内核源文件(
+        <System.Runtime.CompilerServices.CallerFilePath> Optional 测试源文件 As String = Nothing) As String
+        Dim 显式源路径 = Environment.GetEnvironmentVariable("FFF_RAW_SOURCE_FILE")
+        If Not String.IsNullOrWhiteSpace(显式源路径) Then
+            Dim 预期源路径 = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(测试源文件),
+                "..\FFF.Native\3FP\Core\RawStillSource.cpp"))
+            Dim 完整源路径 = Path.GetFullPath(显式源路径)
+            If Not String.Equals(完整源路径, 预期源路径, StringComparison.OrdinalIgnoreCase) Then
+                Throw New InvalidOperationException("FFF_RAW_SOURCE_FILE 仅允许当前测试源码对应的 FFF.Native\3FP\Core\RawStillSource.cpp")
+            End If
+            If Not File.Exists(完整源路径) Then Throw New FileNotFoundException("FFF_RAW_SOURCE_FILE 指定的源码不存在", 完整源路径)
+            Return 完整源路径
+        End If
+        ' 独立测试运行器不一定从工作树根启动；固定到本测试源码对应的 Native 源文件，
+        ' 不沿 AppContext.BaseDirectory 的祖先目录扫描，避免误读其他工作树或跳过检查。
+        Dim 固定源路径 = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(测试源文件),
+            "..\FFF.Native\3FP\Core\RawStillSource.cpp"))
+        If File.Exists(固定源路径) Then Return 固定源路径
         Return String.Empty
     End Function
 

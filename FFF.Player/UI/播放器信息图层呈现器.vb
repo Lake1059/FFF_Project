@@ -804,7 +804,6 @@ Friend NotInheritable Class 播放器信息图层呈现器
         If 快照.音频时间戳抖动帧数 > 0 Then 问题.Add($"抖动 {快照.音频时间戳抖动帧数}")
         If 快照.音频插入静音帧数 > 0 Then 问题.Add($"补静音 {快照.音频插入静音帧数}")
         If 快照.音频丢弃重叠帧数 > 0 Then 问题.Add($"丢重叠 {快照.音频丢弃重叠帧数}")
-        If 快照.音频拒绝帧数 > 0 Then 问题.Add($"拒绝 {快照.音频拒绝帧数}")
         If 问题.Count = 0 Then Return String.Empty
         Return 合并字段(问题.ToArray())
     End Function

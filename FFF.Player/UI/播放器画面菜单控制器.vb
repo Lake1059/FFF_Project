@@ -24,6 +24,16 @@ Friend NotInheritable Class 播放器画面菜单控制器
     Private ReadOnly 尺寸菜单 As LakeUI.ModernContextMenu
     Private ReadOnly 截图菜单 As LakeUI.ModernContextMenu
     Private ReadOnly 速度菜单 As LakeUI.ModernContextMenu
+    Private ReadOnly 监听菜单 As LakeUI.ModernContextMenu
+    Private ReadOnly 监听摘要 As New LakeUI.ModernContextMenu.ModernMenuItem("等待播放会话") With {.IsDescription = True}
+    Friend Enum 监听操作
+        衰减
+        切断
+        恢复节目
+        停止测试
+        重置测量
+    End Enum
+    Friend Event 请求监听操作(操作 As 监听操作)
     Private ReadOnly 窗口布局控制器 As 播放器窗口布局控制器
     Private ReadOnly 快照提供器 As Func(Of 播放器快照)
     Private ReadOnly 初始画面尺寸提供器 As Func(Of Size)
@@ -34,6 +44,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
     Private ReadOnly 原始帧提供器 As Func(Of Bitmap)
     Private ReadOnly 当前旋转提供器 As Func(Of UInteger)
     Private ReadOnly 媒体信息提供器 As Func(Of 媒体信息)
+    Private ReadOnly 打开声航 As Action
     Private 已释放 As Boolean
 
     Friend Sub New(宿主窗口值 As Form,
@@ -49,7 +60,8 @@ Friend NotInheritable Class 播放器画面菜单控制器
                    原始帧提供器值 As Func(Of Bitmap),
                    设置播放速度 As Action(Of Double),
                    Optional 当前旋转提供器值 As Func(Of UInteger) = Nothing,
-                   Optional 媒体信息提供器值 As Func(Of 媒体信息) = Nothing)
+                   Optional 媒体信息提供器值 As Func(Of 媒体信息) = Nothing,
+                   Optional 打开声航值 As Action = Nothing)
         ArgumentNullException.ThrowIfNull(宿主窗口值)
         ArgumentNullException.ThrowIfNull(画面控件值)
         ArgumentNullException.ThrowIfNull(标题栏菜单值)
@@ -76,28 +88,9 @@ Friend NotInheritable Class 播放器画面菜单控制器
         原始帧提供器 = 原始帧提供器值
         当前旋转提供器 = 当前旋转提供器值
         媒体信息提供器 = 媒体信息提供器值
+        打开声航 = 打开声航值
 
-        速度菜单 = New LakeUI.ModernContextMenu With {
-            .AnimationFPS = 尺寸菜单.AnimationFPS,
-            .BackColor = 尺寸菜单.BackColor,
-            .BackdropBlurRadius = 尺寸菜单.BackdropBlurRadius,
-            .BackdropMode = 尺寸菜单.BackdropMode,
-            .BackdropNoiseOpacity = 尺寸菜单.BackdropNoiseOpacity,
-            .BackdropTintColor = 尺寸菜单.BackdropTintColor,
-            .BorderSize = 尺寸菜单.BorderSize,
-            .DescriptionFont = CType(尺寸菜单.DescriptionFont.Clone(), Font),
-            .DescriptionForeColor = 尺寸菜单.DescriptionForeColor,
-            .HoverBackColor = 尺寸菜单.HoverBackColor,
-            .HoverRadius = 尺寸菜单.HoverRadius,
-            .IconSize = 尺寸菜单.IconSize,
-            .ItemHeight = 尺寸菜单.ItemHeight,
-            .ItemPadding = 尺寸菜单.ItemPadding,
-            .MenuFont = CType(尺寸菜单.MenuFont.Clone(), Font),
-            .MenuPadding = 尺寸菜单.MenuPadding,
-            .PressedBackColor = 尺寸菜单.PressedBackColor,
-            .SeparatorColor = 尺寸菜单.SeparatorColor,
-            .SeparatorHeight = 尺寸菜单.SeparatorHeight
-        }
+        速度菜单 = 创建子菜单()
         For Each 速度 In {0.1R, 0.2R, 0.25R, 0.5R, 0.75R, 1.0R, 1.25R, 1.5R, 1.75R, 2.0R, 3.0R, 4.0R, 5.0R}
             Dim 当前速度 = 速度
             Dim 项 As New LakeUI.ModernContextMenu.ModernMenuItem With {
@@ -119,7 +112,63 @@ Friend NotInheritable Class 播放器画面菜单控制器
         标题栏菜单.Items.Insert(Math.Max(0, 位置 + 1),
             New LakeUI.ModernContextMenu.ModernMenuItem With {.Text = "播放速度", .SubMenu = 速度菜单})
 
+        If 打开声航 IsNot Nothing Then
+            Dim 声航项 As New LakeUI.ModernContextMenu.ModernMenuItem With {
+                .Text = "声航 · 专业监听",
+                .CloseOnClick = True
+            }
+            AddHandler 声航项.Click, Sub() 打开声航()
+            Dim 速度位置 = 标题栏菜单.Items.FindIndex(Function(项) 读取菜单文字(项) = "播放速度")
+            标题栏菜单.Items.Insert(Math.Max(0, 速度位置 + 1), 声航项)
+            监听菜单 = 创建子菜单()
+            监听菜单.Items.Add(监听摘要)
+            添加监听操作("停止测试", 监听操作.停止测试)
+            添加监听操作("恢复完整节目 · 保留 CUT", 监听操作.恢复节目)
+            添加监听操作("切换 DIM", 监听操作.衰减)
+            添加监听操作("切换 CUT", 监听操作.切断)
+            添加监听操作("重置节目与输出测量", 监听操作.重置测量)
+            标题栏菜单.Items.Insert(速度位置 + 2, New LakeUI.ModernContextMenu.ModernMenuItem("监听快捷操作") With {.SubMenu = 监听菜单})
+        End If
+
         挂接菜单()
+    End Sub
+
+    Private Function 创建子菜单() As LakeUI.ModernContextMenu
+        Return New LakeUI.ModernContextMenu With {
+            .AnimationFPS = 尺寸菜单.AnimationFPS,
+            .BackColor = 尺寸菜单.BackColor,
+            .BackdropBlurRadius = 尺寸菜单.BackdropBlurRadius,
+            .BackdropMode = 尺寸菜单.BackdropMode,
+            .BackdropNoiseOpacity = 尺寸菜单.BackdropNoiseOpacity,
+            .BackdropTintColor = 尺寸菜单.BackdropTintColor,
+            .BorderSize = 尺寸菜单.BorderSize,
+            .DescriptionFont = CType(尺寸菜单.DescriptionFont.Clone(), Font),
+            .DescriptionForeColor = 尺寸菜单.DescriptionForeColor,
+            .HoverBackColor = 尺寸菜单.HoverBackColor,
+            .HoverRadius = 尺寸菜单.HoverRadius,
+            .IconSize = 尺寸菜单.IconSize,
+            .ItemHeight = 尺寸菜单.ItemHeight,
+            .ItemPadding = 尺寸菜单.ItemPadding,
+            .MenuFont = CType(尺寸菜单.MenuFont.Clone(), Font),
+            .MenuPadding = 尺寸菜单.MenuPadding,
+            .PressedBackColor = 尺寸菜单.PressedBackColor,
+            .SeparatorColor = 尺寸菜单.SeparatorColor,
+            .SeparatorHeight = 尺寸菜单.SeparatorHeight
+        }
+    End Function
+
+    Private Sub 添加监听操作(名称 As String, 操作 As 监听操作)
+        Dim 项 As New LakeUI.ModernContextMenu.ModernMenuItem(名称) With {.CloseOnClick = True}
+        AddHandler 项.Click, Sub() RaiseEvent 请求监听操作(操作)
+        监听菜单.Items.Add(项)
+    End Sub
+
+    Friend Sub 更新监听摘要(摘要 As String)
+        If Not 已释放 AndAlso 监听摘要.Text <> 摘要 Then 监听摘要.Text = 摘要
+    End Sub
+
+    Friend Sub 显示监听快捷菜单(来源 As Control, 位置 As Point)
+        If Not 已释放 Then 监听菜单?.Show(来源, 位置)
     End Sub
 
     Friend Sub 应用全局字体(fontName As String)
@@ -430,6 +479,7 @@ Friend NotInheritable Class 播放器画面菜单控制器
         For Each 菜单项 In 截图菜单.Items
             RemoveHandler 菜单项.Click, AddressOf 截图菜单项_Click
         Next
+        监听菜单?.Dispose()
         速度菜单.Dispose()
     End Sub
 End Class

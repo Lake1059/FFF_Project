@@ -221,6 +221,8 @@ Public NotInheritable Class 播放器快照
         音频不连续次数 = 值.音频不连续次数
         音频插入静音帧数 = 值.音频插入静音帧数
         音频丢弃重叠帧数 = 值.音频丢弃重叠帧数
+        需要授权模块 = 值.需要授权模块 <> 0
+        音频模块原因 = 值.音频模块原因
         已合并视频帧数 = 值.已合并视频帧数
         音频拒绝帧数 = 值.音频拒绝帧数
         交换链呈现次数 = 值.交换链呈现次数
@@ -314,7 +316,8 @@ Public NotInheritable Class 播放器快照
     Public ReadOnly Property 是HDR源 As Boolean
     Public ReadOnly Property 正在使用外部音轨 As Boolean
     Public ReadOnly Property 外部音轨偏移 As TimeSpan
-    ''' <summary>内嵌音轨的音频延迟（唇音同步）：正值 = 声音落后于画面。
+    ''' <summary>当前活动音轨的音频输出延迟（唇音同步）：正值 = 声音落后于画面。
+    ''' 外挂音轨的媒体对齐偏移仍由 外部音轨偏移 单独表示。
     ''' 会话级偏好；经 设置音频延迟 修改。</summary>
     Public ReadOnly Property 音频延迟 As TimeSpan
     Public ReadOnly Property 已解码视频帧数 As ULong
@@ -336,7 +339,12 @@ Public NotInheritable Class 播放器快照
     Public ReadOnly Property 音频不连续次数 As ULong
     Public ReadOnly Property 音频插入静音帧数 As ULong
     Public ReadOnly Property 音频丢弃重叠帧数 As ULong
+    ''' <summary>当前选中音轨是授权载体且没有生效模块路由；开放编码恒为假。</summary>
+    Public ReadOnly Property 需要授权模块 As Boolean
+    ''' <summary>模块门原因：0=无，1=未安装，2=未授权，3=打开失败，4=解码失败，5=直通失败。</summary>
+    Public ReadOnly Property 音频模块原因 As UInteger
     Public ReadOnly Property 已合并视频帧数 As ULong
+    ''' <summary>保留原生 ABI 兼容槽；当前无损背压机制始终返回 0。</summary>
     Public ReadOnly Property 音频拒绝帧数 As ULong
     Public ReadOnly Property 交换链呈现次数 As ULong
     Public ReadOnly Property 呈现等待时长 As TimeSpan

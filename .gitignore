@@ -69,6 +69,7 @@ publish/
 runtime/
 # Prepared dependencies and download caches stay local.
 # Open the parent directories needed by the checked-in vcpkg port.
+/.deps/
 /third_party/*
 !/third_party/DiscRuntime.props
 !/third_party/FFmpegRuntime.props

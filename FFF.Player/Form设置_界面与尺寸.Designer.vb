@@ -1,4 +1,4 @@
-﻿<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
+<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
 Partial Class Form设置_界面与尺寸
     Inherits System.Windows.Forms.Form
 
@@ -227,7 +227,7 @@ Partial Class Form设置_界面与尺寸
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_界面与尺寸"
-        Text = "Form设置_界面与尺寸"
+        Text = "界面与尺寸"
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         Panel2.ResumeLayout(False)
