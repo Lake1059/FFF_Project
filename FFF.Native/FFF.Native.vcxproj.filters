@@ -168,6 +168,18 @@
     <ClInclude Include="3FP\Api\FFF.Player.AudioTap.h">
       <Filter>3FP\Api</Filter>
     </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.Spatial.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Api\FFF.Player.LicensedSpatial.h">
+      <Filter>3FP\Api</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Audio\CodecRouter.h">
+      <Filter>3FP\Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="3FP\Audio\LicensedSpatialHost.h">
+      <Filter>3FP\Audio</Filter>
+    </ClInclude>
     <ClInclude Include="3FP\Api\FFF.Player.Prefetch.h">
       <Filter>3FP\Api</Filter>
     </ClInclude>
@@ -405,6 +417,12 @@
       <Filter>3FP\Audio</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Audio\AudioPassthrough.cpp">
+      <Filter>3FP\Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Audio\CodecRouter.cpp">
+      <Filter>3FP\Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="3FP\Audio\LicensedSpatialHost.cpp">
       <Filter>3FP\Audio</Filter>
     </ClCompile>
     <ClCompile Include="3FP\Audio\WasapiRenderer.cpp">

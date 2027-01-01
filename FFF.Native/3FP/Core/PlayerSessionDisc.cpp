@@ -121,6 +121,7 @@ bool PlayerSession::ReopenDiscDemux() {
             Fail(FFFResult::DeviceFailure, error, "disc-audio"); return false;
         }
     }
+    if (!programmePreserveScope_) BeginProgrammeGroup();
     discPositionOffset_ = disc_->Menu() ? 0 : disc_->Position();
     snapshot_.position100ns = discPositionOffset_;
     snapshot_.duration100ns = disc_->Duration();
@@ -137,7 +138,7 @@ bool PlayerSession::ReopenDiscDemux() {
     draining_ = demuxEnded_ = audioDecoderDrained_ = externalAudioDrained_ = audioClockFinished_ = discDrained_ = false;
     ResetTempo(discPositionOffset_);
     ResetClock(discPositionOffset_);
-    if (audioRenderer_) audioRenderer_->Reset(discPositionOffset_);
+    if (audioRenderer_) audioRenderer_->Reset(discPositionOffset_, programmePreserveScope_);
     ArmAudioUntilVideoFrame();
     if (playing) playbackPreroll_ = true;
     RebuildMediaInfo(); PublishSnapshot(); PublishDisc();
@@ -160,15 +161,19 @@ bool PlayerSession::HoldDisc() {
         PumpVideoPresentation();
         if (videoRenderer_.HasPendingVideoPresentation()) return true;
     }
-    if (!pendingAudioPackets_.empty()) {
-        if (audioRenderer_ && audioRenderer_->Buffered100ns() > 1200000) { PumpVideoPresentation(); Sleep(1); return true; }
+    TryReleaseAudioAfterVideoPresentation();
+    ResolveAudioPrerollPressure();
+    TryCompletePlaybackPreroll();
+    if (PumpPendingAudioOutput()) return true;
+    if (!pendingAudioPackets_.empty() && AudioNeedsData()) {
         DecodePendingPacket(false);
         return true;
     }
-    // The boundary can arrive during preroll with only video queued. Mark
-    // audio drained as soon as its packet queue is empty so the video queue
-    // can make progress before we drain the video decoder.
-    if (!audioDecoderDrained_) {
+    // Start one complete EOF batch only when it can be admitted. When audio is
+    // full, continue the video side below instead of flushing over pressure or
+    // waiting on a first-video gate that this same worker still has to release.
+    if (!audioDecoderDrained_ && pendingAudioPackets_.empty() &&
+        !audioDecoderOutputPending_ && AudioNeedsData()) {
         audioDecoderDrained_ = true;
         if (audioDecoder_) DecodePacket(audioDecoder_, nullptr, false, format_);
         if (audioRenderer_ && tempoGraph_) (void)TempoAudio(nullptr, 0);
@@ -199,6 +204,7 @@ bool PlayerSession::HoldDisc() {
         for (int attempt = 0; attempt < 4 && videoFrameQueue_.empty(); ++attempt)
             DecodePacket(videoDecoder_, nullptr, true, format_);
     }
+    if (audioBlockedUntilVideoFrame_ && videoFrameQueue_.empty()) ReleaseAudioWithoutVideo();
     TryCompletePlaybackPreroll();
     // The last video frame can be later than the final audio sample. Once
     // audio drains, advance the clock before waiting for queued video.
@@ -207,6 +213,7 @@ bool PlayerSession::HoldDisc() {
         if (!PumpVideoPresentation()) Sleep(1);
         return true;
     }
+    if (!audioDecoderDrained_) { Sleep(1); return true; }
     if (audioRenderer_ && audioRenderer_->Buffered100ns() > 0) {
         TryReleaseAudioAfterVideoPresentation(); Sleep(2); return true;
     }
@@ -216,9 +223,8 @@ bool PlayerSession::HoldDisc() {
     if (format_->pb) { format_->pb->eof_reached = 0; format_->pb->error = 0; }
     avformat_flush(format_);
     if (videoDecoder_) avcodec_flush_buffers(videoDecoder_);
-    if (audioDecoder_) avcodec_flush_buffers(audioDecoder_);
+    if (audioDecoder_) FlushDecoderContext(audioDecoder_);
     audioDecoderDrained_ = false;
     draining_ = discDrained_ = false;
     return true;
 }
-

@@ -1,4 +1,4 @@
-﻿<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
+<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _
 Partial Class Form设置_文件关联
     Inherits System.Windows.Forms.Form
 
@@ -89,7 +89,7 @@ Partial Class Form设置_文件关联
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_文件关联"
-        Text = "Form设置_文件关联"
+        Text = "文件关联"
         ModernPanel1.ResumeLayout(False)
         ResumeLayout(False)
     End Sub

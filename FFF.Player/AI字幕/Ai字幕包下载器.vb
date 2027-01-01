@@ -267,7 +267,9 @@ Friend NotInheritable Class Ai字幕包下载器
     ''' <summary>按上游快照下载整包，再写入 ai-subtitles.json。返回空串表示成功。</summary>
     Friend Shared Async Function 下载包Async(目标目录 As String, 类型 As 包类型,
                                               进度 As IProgress(Of 下载进度),
-                                              取消 As CancellationToken) As Task(Of String)
+                                              取消 As CancellationToken,
+                                              Optional 测试清单 As List(Of 包文件项) = Nothing,
+                                              Optional 测试客户端 As HttpClient = Nothing) As Task(Of String)
         Dim 根 = Path.GetFullPath(目标目录)
         ' 归属与误删防护的第一道闸：绝不往「盘符根 / 用户主目录 / 有内容却非本程序建的
         ' 目录」里下载。旧版下载器只看「文件已存在就跳过」，配合删除按钮的
@@ -285,7 +287,13 @@ Friend NotInheritable Class Ai字幕包下载器
         进度?.Report(New 下载进度 With {.文本 = "正在读取上游模型清单…"})
         Dim 清单 As List(Of 包文件项)
         Try
-            清单 = Await 组下载清单Async(类型, 取消)
+            ' 可选依赖仅供隔离回归提供内存中的小型 ZIP/文件夹具；正式调用仍每次
+            ' 从上游读取提交与哈希，且不改变默认下载路径。
+            If 测试清单 Is Nothing Then
+                清单 = Await 组下载清单Async(类型, 取消)
+            Else
+                清单 = 测试清单
+            End If
         Catch ex As IOException
             Return ex.Message
         End Try
@@ -312,7 +320,7 @@ Friend NotInheritable Class Ai字幕包下载器
             If 可复用 Then
                 报告(已完成字节 + 项.源列表(0).字节, $"{项.相对路径} 已校验，复用文件")
             Else
-                Dim 错误 = Await 下载文件Async(目标, 项, 已完成字节, 总字节, 进度, 取消)
+                Dim 错误 = Await 下载文件Async(目标, 项, 已完成字节, 总字节, 进度, 取消, 测试客户端)
                 If 错误 <> "" Then
                     If 项.完整Python Then
                         总字节 += 清单.Where(AddressOf 是Python散件).Sum(Function(散件) 散件.源列表(0).字节) - 项.源列表(0).字节
@@ -500,4 +508,3 @@ Friend NotInheritable Class Ai字幕包下载器
         End Using
     End Function
 End Class
-

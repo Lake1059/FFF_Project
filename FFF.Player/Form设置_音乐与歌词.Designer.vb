@@ -189,7 +189,7 @@ Partial Class Form设置_音乐与歌词
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_音乐与歌词"
-        Text = "Form设置_音乐与歌词"
+        Text = "音乐与歌词"
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()
         Panel1.ResumeLayout(False)

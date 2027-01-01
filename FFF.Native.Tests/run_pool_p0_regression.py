@@ -42,10 +42,10 @@ POOL_LINE = re.compile(
 
 
 def run_probe(probe: Path, media: Path, release_dir: Path, seconds: int,
-              single_route: bool, log_path: Path) -> tuple[int, list[dict]]:
+              single_route: bool, log_path: Path, native_root: Path) -> tuple[int, list[dict]]:
     eval_dir = probe.parent
-    ffmpeg_bin = release_dir.parent.parent / "third_party" / "ffmpeg" / "bin" / "x64"
-    vcpkg_bin = release_dir.parent.parent / "third_party" / "vcpkg_installed" / "x64-windows" / "bin"
+    ffmpeg_bin = native_root / "ffmpeg" / "bin" / "x64"
+    vcpkg_bin = native_root / "vcpkg_installed" / "x64-windows" / "bin"
     env = os.environ.copy()
     env["PATH"] = ";".join(str(p) for p in (release_dir, ffmpeg_bin, vcpkg_bin, eval_dir) if p.exists()) \
         + ";" + env.get("PATH", "")
@@ -73,6 +73,8 @@ def main() -> int:
                         help="FFF.Native x64/Release directory (DLL + lib)")
     parser.add_argument("--probe", type=Path, help="pool_probe.exe path")
     parser.add_argument("--media", type=Path, help="1080p60 AVC mp4")
+    parser.add_argument("--native-dependency-root", type=Path,
+                        help="native dependency root (defaults to .deps/native in the 3FP worktree)")
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--min-limit", type=int, default=8,
                         help="steady-state admission floor for this tier (see docstring)")
@@ -82,8 +84,14 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
+    native_root = args.native_dependency_root or (root / ".deps" / "native")
+    if not native_root.is_absolute():
+        native_root = root / native_root
+    native_root = native_root.resolve()
+    if native_root != root.resolve() and root.resolve() not in native_root.parents:
+        parser.error(f"--native-dependency-root must stay inside the 3FP worktree: {native_root}")
     release_dir = args.release_dir or root / "FFF.Native" / "x64" / "Release"
-    eval_dir = root.parent / "build" / "dynamic-pool-eval"
+    eval_dir = root / ".tmp-tests" / "dynamic-pool-eval"
     probe = args.probe or eval_dir / "pool_probe.exe"
     media = args.media or eval_dir / "media" / "1080p60_avc_l51.mp4"
     if not media.exists():
@@ -103,7 +111,7 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     code, samples = run_probe(probe, media, release_dir, args.seconds, True,
-                              log_dir / "p0_regression_single.log")
+                              log_dir / "p0_regression_single.log", native_root)
     if code != 0:
         print(f"FAIL: probe exited {code}")
         return 1
@@ -135,7 +143,7 @@ def main() -> int:
 
     if args.control_nosingle:
         ctl_code, ctl = run_probe(probe, media, release_dir, args.seconds, False,
-                                  log_dir / "p0_regression_nosingle.log")
+                                  log_dir / "p0_regression_nosingle.log", native_root)
         if ctl_code != 0 or not ctl:
             failures.append(f"nosingle control did not run (exit={ctl_code}, samples={len(ctl)})")
         else:

@@ -10,13 +10,16 @@
 
 struct AVFrame;
 
-// Bounded single-producer / single-consumer ring of raw decoded audio frames:
-// the ASR (real-time subtitle) data source. Design and ABI:
+// Bounded single-producer / single-consumer ring of PCM at the selected decode
+// route's handoff into TempoAudio. Ordinary FFmpeg PCM is the decoded bed before
+// spatial/tempo processing; v1 module and IAMF fallback inputs may already be
+// finished spatial PCM. Passthrough uses a separate shadow decoder. This is the
+// ASR (real-time subtitle) data source. Design and ABI:
 // docs/ai-subtitles/IMPLEMENTATION_ANALYSIS.md section 4.
 //
-// The producer is exactly one thread -- the session worker that calls
-// PlayerWasapiRenderer::Enqueue -- and it never blocks, never allocates in
-// steady state, and never takes a lock while the ring has room. The consumer
+// The producer is exactly one thread -- the session worker, before spatial and
+// tempo processing (or its passthrough shadow decoder). It never allocates in
+// steady state and takes the consumer lock only to evict on overflow. The consumer
 // is the host's pump thread (via FFF3FP_ReadAudioTap); an internal mutex
 // serializes consumers because the HOST may call from more than one thread,
 // which the audio path must not care about.
@@ -58,9 +61,9 @@ public:
     AsrAudioTap& operator=(const AsrAudioTap&) = delete;
 
     // ---- producer side: session worker thread only ----
-    // Copies one decoded frame (header + PCM) into the ring. Frames wider than
-    // MaximumChannels, or with an unreadable layout, are skipped and counted in
-    // blocksDropped. `position100ns` is the media position the session already
+    // Copies one PCM handoff frame (header + PCM) into the ring. Frames wider
+    // than MaximumChannels, or with an unreadable layout, are skipped and counted
+    // in blocksDropped. `position100ns` is the media position the session already
     // computed (AV_NOPTS_VALUE when the frame is untimed).
     void Produce(const AVFrame* frame, std::int64_t position100ns) noexcept;
     void Suspend(bool value) noexcept { suspended_.store(value, std::memory_order_relaxed); }

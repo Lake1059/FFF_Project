@@ -741,7 +741,7 @@ Partial Class Form设置_设备与性能
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         Name = "Form设置_设备与性能"
-        Text = "Form设置_设备与性能"
+        Text = "设备与性能"
         ModernPanel6.ResumeLayout(False)
         ModernPanel1.ResumeLayout(False)
         ModernPanel1.PerformLayout()

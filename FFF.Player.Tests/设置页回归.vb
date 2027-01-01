@@ -27,6 +27,13 @@ Friend Module 设置页回归
         Using 窗口 As New Form设置()
             Dim 页面 = 窗口.ModernTabListControl1.Items.Where(Function(项) Not 项.IsSeparator).
                 ToDictionary(Function(项) 项.Text, Function(项) 项.BoundControl)
+            For Each 项 In 窗口.ModernTabListControl1.Items.Where(Function(x) Not x.IsSeparator)
+                Dim 页面窗体 = TryCast(项.BoundControl, Form)
+                If 页面窗体 IsNot Nothing Then
+                    断言(Not 页面窗体.Text.StartsWith("Form设置_", StringComparison.Ordinal),
+                        $"设置页标题不暴露内部类名：{项.Text}")
+                End If
+            Next
             断言(TypeOf 页面("播放行为") Is Form设置_播放行为, "播放行为绑定到同名导航")
             断言(TypeOf 页面("HDR") Is Form设置_HDR, "HDR 导航不串页")
             断言(TypeOf 页面("字幕") Is Form设置_字幕, "字幕导航不串页")
@@ -116,6 +123,9 @@ Friend Module 设置页回归
             Dim 使用说明 = 页面.HCL_使用说明.Text
             页面.初始化页面()
             断言(页面.MP_高级下拉.Visible AndAlso 页面.MP_高级时间.Visible, "打开页面时高级设置直接显示")
+            断言(页面.HCL_使用说明.Text.Contains("窗口是每次送入识别的音频时长") AndAlso
+                页面.HCL_使用说明.Text.Contains("实时系数为处理耗时除以音频时长"),
+                "AI 字幕说明解释窗口、步长和实时系数")
             断言(Not 页面.MP_下载进度条的容器.Visible, "空闲时不占用进度容器")
             页面.更新下载进度(64, "正在下载模型", 512 * 1024)
             断言(页面.EPB_下载.Value = 64 AndAlso 页面.EPB_下载.Text = "64%　正在下载模型　512.0 KB/s" AndAlso
