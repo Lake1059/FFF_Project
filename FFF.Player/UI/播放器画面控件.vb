@@ -20,8 +20,8 @@ Friend NotInheritable Class 播放器画面控件
     End Function
 
     <DllImport("user32.dll", SetLastError:=False)>
-    Private Shared Function SendMessage(窗口句柄 As IntPtr, 消息 As Integer,
-                                        w参数 As IntPtr, l参数 As IntPtr) As IntPtr
+    Private Shared Function PostMessage(窗口句柄 As IntPtr, 消息 As Integer,
+                                        w参数 As IntPtr, l参数 As IntPtr) As Boolean
     End Function
 
     Friend Sub New()
@@ -125,7 +125,12 @@ Friend NotInheritable Class 播放器画面控件
         If e.Button <> MouseButtons.Left OrElse 宿主窗口 Is Nothing OrElse
             宿主窗口.WindowState <> FormWindowState.Normal Then Return
         ReleaseCapture()
-        SendMessage(宿主窗口.Handle, WM_NCLBUTTONDOWN, CType(HTCAPTION, IntPtr), IntPtr.Zero)
+        ' 异步投递并携带真实屏幕坐标：在子控件 MouseDown 中同步 SendMessage 会把
+        ' 系统模态移动循环嵌套进本控件的鼠标消息栈，且 lParam=0 时锚点坐标错误。
+        ' 投递后先让本次 MouseDown 正常返回，单击不移动时也能正常收到抬起消息结束移动。
+        Dim 屏幕点 = 视频输出窗口.PointToScreen(e.Location)
+        Dim l参数 = New IntPtr((CLng(屏幕点.Y) And &HFFFFL) << 16 Or (CLng(屏幕点.X) And &HFFFFL))
+        PostMessage(宿主窗口.Handle, WM_NCLBUTTONDOWN, CType(HTCAPTION, IntPtr), l参数)
     End Sub
 
     Private Sub 视频输出窗口_MouseMove(sender As Object, e As MouseEventArgs)

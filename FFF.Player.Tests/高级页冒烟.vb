@@ -11,6 +11,11 @@ Imports System.Windows.Forms
 Friend Module 高级页冒烟
     Friend Function 运行() As Integer
         Dim 失败 As Integer = 0
+        ' 冒烟可配置假模块分支（FFF_TEST_MODULE_BRANCH）；与 ABI 回归一样显式开启
+        ' 测试模块覆盖，正常播放器启动不读取环境变量覆盖。
+        If Not String.IsNullOrEmpty(Environment.GetEnvironmentVariable("FFF_TEST_MODULE_BRANCH")) Then
+            外部模块接口.启用测试模块覆盖()
+        End If
         Try
             Using 设置页 As New Form设置()
                 Dim 导航 = 取得导航控件(设置页)

@@ -50,7 +50,7 @@ Public NotInheritable Class 播放器会话
     ''' <summary>快照自己的版本，须与 PlayerSession.cpp 的 SnapshotVersion 同步。</summary>
     ''' <remarks>与 期望API版本 是两个独立的门，都是严格相等：导出面只追加所以 API 轴很少动，
     ''' 快照结构追加字段时版本独立递增。当前宿主请求完整布局，创建时校验此版本。</remarks>
-    Friend Const 原生播放器快照版本 As UInteger = 24UI
+    Friend Const 原生播放器快照版本 As UInteger = 26UI
 
     Public Sub New(配置 As 播放器配置)
         ArgumentNullException.ThrowIfNull(配置)
@@ -113,7 +113,8 @@ Public NotInheritable Class 播放器会话
             检查结果(播放器原生接口.FFF3FP_ConfigurePlaybackPerformance(句柄,
                 配置.首选解码适配器索引, CUInt(配置.视频缓冲区策略), CUInt(配置.音频缓冲区策略)))
             检查结果(播放器原生接口.FFF3FP_SetMonoAudio(句柄, If(配置.启用单声道音频, 1UI, 0UI)))
-            If 配置.渲染引擎 = 播放器渲染引擎.Direct3D12 AndAlso 播放器原生接口.支持渲染后端 Then
+            ' 渲染后端始终显式下发：原生默认已是 D3D12，D3D11 用户同样需要显式选择。
+            If 播放器原生接口.支持渲染后端 Then
                 检查结果(播放器原生接口.设置渲染后端(句柄, 配置.渲染引擎))
             End If
         Catch
@@ -153,18 +154,24 @@ Public NotInheritable Class 播放器会话
         ArgumentException.ThrowIfNullOrWhiteSpace(本地路径)
         SyncLock 色彩模块锁
             ' 先清掉旧片的处理器游标和变换表。视频处理器在 OpenCompleted 后才接触新一代边数据环。
+            Dim 原结果就绪 = Volatile.Read(色彩变换结果就绪)
             Dim 已停泵 = 停止色彩变换处理器()
             准备外部模块()
             Try
                 调用打开路径(本地路径)
             Catch
-                If 已停泵 Then 启动色彩变换处理器()
+                If 已停泵 Then
+                    启动色彩变换处理器()
+                    Volatile.Write(色彩变换结果就绪, 原结果就绪)
+                End If
                 Throw
             End Try
             ' 双流素材的辅助层请求必须在播放器第一次推进 demuxer 之前挂上。
             ' OpenCompleted 是事件循环里才派发的，等它会把首段 EL 包跑过去；
-            ' 这里在 Open 返回后立即启动同一套模块注入泵，OpenCompleted 的
-            ' 再次调用只是幂等兜底。没有新增任何格式专用接口。
+            ' 这里在 Open 返回后立即启动同一套模块注入泵。
+            ' 注意这条“早期泵”仍在旧媒体的流侧数据/帧环尚未拆除时启动（原生 Open
+            ' 只是入队），它读到的可能是上一部片的 DOVI 配置/帧元数据；因此结果就绪
+            ' 保持为 0，等 OpenCompleted 新流绑定后再重起泵、丢弃旧状态。
             启动色彩变换处理器(允许打开中:=True)
             ' VRR 低时延偏好只在自适应降速时生效，旧内核忽略。
             播放器原生接口.设置呈现配置(取得句柄(), True)
@@ -222,6 +229,8 @@ Public NotInheritable Class 播放器会话
     End Function
 
     Private Function 停止色彩变换处理器() As Boolean
+        ' 任何停止（换片、停止播放、关闭媒体）都立即撤销旧结果的可读性。
+        Volatile.Write(色彩变换结果就绪, 0)
         If 色彩模块实例 Is Nothing OrElse Not 色彩模块实例.处理器可用 Then Return False
         Dim 已停泵 = 色彩模块实例.停止处理器(句柄.DangerousGetHandle())
         ' 处理器交给别的会话后，旧会话的渲染器仍可能持有上一条变换表。
@@ -229,12 +238,28 @@ Public NotInheritable Class 播放器会话
         Return 已停泵
     End Function
 
+    ''' <summary>
+    ''' OpenCompleted：新流已经绑定、旧帧环/流侧数据已清空。此时重起注入泵
+    ''' （Start 会清零模块状态），丢弃打开期间早期泵在旧媒体上可能读到的
+    ''' DOVI 配置/P5 标签/峰值。否则新片没有 DOVI 帧时，旧标签会一直留在模块状态里。
+    ''' 调用方持有色彩模块锁。
+    ''' </summary>
+    Private Sub 媒体绑定后重启色彩变换处理器()
+        停止色彩变换处理器()
+        Dim 已启动 = 启动色彩变换处理器()
+        If 已启动 OrElse 色彩模块实例 Is Nothing OrElse Not 色彩模块实例.处理器可用 Then
+            Volatile.Write(色彩变换结果就绪, 1)
+        End If
+    End Sub
+
     ''' <summary>解锁后装载模块并启动注入泵。没有可用处理器时返回 False。</summary>
     Public Function 唤醒色彩变换通路() As Boolean
         SyncLock 色彩模块锁
             If Volatile.Read(已释放) <> 0 Then Return False
             准备外部模块()
-            Return 启动色彩变换处理器()
+            Dim 已启动 = 启动色彩变换处理器()
+            If 已启动 Then Volatile.Write(色彩变换结果就绪, 1)
+            Return 已启动
         End SyncLock
     End Function
 
@@ -377,7 +402,22 @@ Public NotInheritable Class 播放器会话
         检查结果(播放器原生接口.FFF3FP_StepKeyframe(取得句柄(), 1))
     End Sub
     Public Sub 选择视频流(索引 As Integer)
-        检查结果(播放器原生接口.FFF3FP_SelectVideoStream(取得句柄(), 索引))
+        ' 轨道切换同样会重建帧环/流侧数据。先停泵并撤销旧结果，等 select-video
+        ' 操作完成（新轨道已绑定）后由事件重启泵，否则旧轨道的 P5 标签会挂到
+        ' 无 DOVI 元数据的新轨道上。
+        SyncLock 色彩模块锁
+            Dim 原结果就绪 = Volatile.Read(色彩变换结果就绪)
+            Dim 已停泵 = 停止色彩变换处理器()
+            Try
+                检查结果(播放器原生接口.FFF3FP_SelectVideoStream(取得句柄(), 索引))
+            Catch
+                If 已停泵 Then
+                    启动色彩变换处理器()
+                    Volatile.Write(色彩变换结果就绪, 原结果就绪)
+                End If
+                Throw
+            End Try
+        End SyncLock
     End Sub
     Public Sub 选择音频流(索引 As Integer)
         检查结果(播放器原生接口.FFF3FP_SelectAudioStream(取得句柄(), 索引))
@@ -567,16 +607,16 @@ Public NotInheritable Class 播放器会话
             ' 内核的 原因 初值就是 NotRequested，不等于用户没勾：请求已下发但本帧还没走到
             ' 超分那条路（自动 HDR 占用处理通道、compare 模式互斥）时它仍是这个值。
             Case 1UI : Return If(状态.请求模式 = 0UI, "未请求",
-                               "已请求，内核尚未逐帧判定（自动 HDR 可能占用了处理通道）")
+                               "已请求，内核正在初始化/尚未完成本帧判定")
             Case 2UI : Return "渲染适配器不是 NVIDIA"
             Case 3UI : Return "当前不是放大（窗口不大于画面）；把播放窗口拉大或全屏才会生效"
             Case 4UI : Return $"源高度 {状态.源高} 不在 360..1440 区间（4K/8K 源本功能不适用）"
-            Case 5UI : Return "源格式不支持送入视频处理器（如软解上传路径）；换硬件解码可播的片源才会生效"
-            Case 6UI : Return "驱动拒绝过，已闩住；关掉再打开可重新探测"
+            Case 5UI : Return "源格式/画面模式不支持送入视频处理器（需 4:2:0 NV12/P010、位深≤10、非隔行、非全景/封面）"
+            Case 6UI : Return "驱动拒绝、桥接初始化失败或已闩住；关掉再打开可重新探测"
             ' 内核明确报了这一值（FFF.Player.Api.h:753 YieldedToAutoHdr），漏了它就会落到
             ' Case Else 报"内核未报告原因"——把一条有名字的读数说成没有。
             Case 7UI : Return "自动 HDR 占用同一条视频处理器通道，本次超分未单独生效（两者互斥）"
-            Case 8UI : Return "RTX 视频超分辨率仅在 DX11 视频后端可用；DX12 使用自己的着色器缩放"
+            Case 8UI : Return "视频处理通道未接入（DX11 与 DX12 均有各自的 RTX 超分实现）"
             Case 9UI : Return "高帧率下超分跟不上片源，已自动关闭超分以保住满帧"
             Case 10UI : Return "当前帧率明显低于片源，建议关闭超分以保住帧率"
             Case Else : Return If(状态.驱动拒绝闩 <> 0UI, "驱动拒绝过", "内核未报告原因")
@@ -615,14 +655,14 @@ Public NotInheritable Class 播放器会话
         Select Case 状态.原因
             ' 与超分同理：NotRequested 是内核初值，请求已下发但本帧还没走到这条通道时
             ' 它仍是这个值，不能翻成"未请求"。
-            Case 1UI : Return If(状态.请求模式 = 0UI, "未请求", "已请求，内核尚未逐帧判定")
+            Case 1UI : Return If(状态.请求模式 = 0UI, "未请求", "已请求，内核正在初始化/尚未完成本帧判定")
             Case 2UI : Return "渲染适配器不是 NVIDIA"
             Case 3UI : Return "驱动不支持该私有流扩展（探测未读到 1）"
             Case 4UI : Return "当前源不是 SDR（HDR 源不予转换）"
             Case 5UI : Return "当前输出路径不是 HDR（需 10 位 HDR 输出契约）"
-            Case 6UI : Return "源格式不支持送入视频处理器"
-            Case 7UI : Return "驱动拒绝或 Blt 失败，已闩住；关掉再打开可重新探测"
-            Case 8UI : Return "RTX 自动 HDR 仅在 DX11 视频后端可用；不影响 DX12 对 HDR 片源的输出"
+            Case 6UI : Return "源格式/画面模式不支持送入视频处理器（需 4:2:0、非隔行等）"
+            Case 7UI : Return "驱动拒绝、Blt 失败或桥接初始化失败，已闩住；关掉再打开可重新探测"
+            Case 8UI : Return "视频处理通道未接入（DX11 与 DX12 均有各自的自动 HDR 实现）"
             Case 9UI : Return "高帧率下 TrueHDR 跟不上，已自动回退到 SDR 渲染"
             Case 10UI : Return "当前帧率明显低于片源，建议关闭自动 HDR 以保住帧率"
             Case Else : Return If(状态.驱动拒绝闩 <> 0UI, "驱动拒绝过", "内核未报告原因")
@@ -751,6 +791,10 @@ Public NotInheritable Class 播放器会话
     ' 色彩模块实例与床渲染插槽共用同一份映射。
     Private ReadOnly 色彩模块锁 As New Object()
     Private 色彩模块实例 As 外部模块实例
+    ' 1 = 当前媒体的注入泵已在新流绑定后重新启动，模块状态属于当前媒体。
+    ' 0 = 打开中/早期泵（可能读到上一部片尚未拆除的状态）或已停泵；
+    ' 此时内容描述、峰值和合成文本一律不向 HUD 提供，避免旧片标签跨文件残留。
+    Private 色彩变换结果就绪 As Integer
     Private 音频插槽已装 As Boolean
     Private ReadOnly 音频插槽锁 As New Object()
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
@@ -1200,6 +1244,10 @@ Public NotInheritable Class 播放器会话
                 当前视频.外部色彩变换可用 = 色彩模块实例 IsNot Nothing OrElse 外部模块接口.模块在盘上()
                 当前视频.动态HDR元数据 = 快照.动态HDR元数据有效
                 当前视频.HDR回退 = 快照.HDR回退有效
+                If 当前视频.HDR10Plus应用版本 < 0 AndAlso
+                   快照.动态HDR元数据应用版本 >= 0 AndAlso 快照.动态HDR元数据应用版本 < 255 Then
+                    当前视频.HDR10Plus应用版本 = 快照.动态HDR元数据应用版本
+                End If
             End If
             Return 信息
         End Get
@@ -1208,6 +1256,14 @@ Public NotInheritable Class 播放器会话
     Public ReadOnly Property 最后错误消息 As String
         Get
             Return 读取原生文本(AddressOf 播放器原生接口.FFF3FP_GetLastError)
+        End Get
+    End Property
+
+    ''' <summary>本次播放期间内核记录的就地诊断（换行分隔 UTF-8）。
+    ''' 只驻内存、不落盘；每次打开新媒体时由内核清空。</summary>
+    Public ReadOnly Property 诊断记录 As String
+        Get
+            Return 读取原生文本(AddressOf 播放器原生接口.FFF3FP_GetDiagnosticNotices)
         End Get
     End Property
 
@@ -1253,6 +1309,55 @@ Public NotInheritable Class 播放器会话
         End Try
     End Function
 
+    ''' <summary>把当前帧存为 JPEG XL 10 位 HDR 文件（Rec.2100 PQ、BT.2020、4:4:4，
+    ''' 绝对 PQ 码——真实 HDR，不做色调映射）。HDR / 宽色域 scRGB 输出链可用；
+    ''' 仅 HDR 输出链可用；SDR 链、内核缺 JXL 编码器或旧内核不支持时返回 False。</summary>
+    Public Function 保存原始帧为Jxl(路径 As String) As Boolean
+        If String.IsNullOrWhiteSpace(路径) Then Return False
+        If Not 播放器原生接口.支持帧回读 Then Return False
+        Return 播放器原生接口.保存截图Jxl(取得句柄(), 路径)
+    End Function
+
+    ''' <summary>在同一锁定缓存帧上保存 JPEG XL，并经既有 SDR 回读路径返回配对 PNG。</summary>
+    Public Function 保存原始帧为Jxl并读取同帧Png(路径 As String) As Bitmap
+        If String.IsNullOrWhiteSpace(路径) Then Return Nothing
+        Dim 宽 As UInteger = 0UI, 高 As UInteger = 0UI
+        Dim 结果 = 播放器原生接口.保存截图Jxl并复制Png(
+            取得句柄(), 路径, IntPtr.Zero, 0UI, 宽, 高)
+        If 结果 <> 原生播放器结果.缓冲区不足 Then Return Nothing
+
+        Dim 字节数 As UInteger
+        If Not 尝试计算同帧截图缓冲区大小(宽, 高, 字节数) Then Return Nothing
+        Dim 缓冲(CInt(字节数) - 1) As Byte
+        Dim 固定 = GCHandle.Alloc(缓冲, GCHandleType.Pinned)
+        Try
+            Dim 实际宽 = 宽, 实际高 = 高
+            结果 = 播放器原生接口.保存截图Jxl并复制Png(
+                取得句柄(), 路径, 固定.AddrOfPinnedObject(), 字节数, 实际宽, 实际高)
+            If 结果 <> 原生播放器结果.成功 OrElse 实际宽 <> 宽 OrElse 实际高 <> 高 Then Return Nothing
+            Using 临时 As New Bitmap(CInt(宽), CInt(高), CInt(CULng(宽) * 4UL),
+                                     Imaging.PixelFormat.Format32bppArgb, 固定.AddrOfPinnedObject())
+                Return 临时.Clone(New Rectangle(0, 0, CInt(宽), CInt(高)),
+                    Imaging.PixelFormat.Format32bppArgb)
+            End Using
+        Finally
+            固定.Free()
+        End Try
+    End Function
+
+    ''' <summary>验证源分辨率 BGRA 缓冲尺寸，限制到 256 MiB 并避免托管数组长度溢出。</summary>
+    Friend Shared Function 尝试计算同帧截图缓冲区大小(宽 As UInteger, 高 As UInteger,
+                                                ByRef 字节数 As UInteger) As Boolean
+        字节数 = 0UI
+        If 宽 = 0UI OrElse 高 = 0UI OrElse 宽 > Integer.MaxValue OrElse 高 > Integer.MaxValue Then
+            Return False
+        End If
+        Dim 像素数 = CULng(宽) * 高
+        If 像素数 > 67108864UL Then Return False
+        字节数 = CUInt(像素数 * 4UL)
+        Return 字节数 > 0UI
+    End Function
+
     Public Function 读取SDR合成帧(Optional 仅光盘层 As Boolean = False) As Bitmap
         Dim 宽, 高 As UInteger
         Dim 模式 = If(仅光盘层, 1UI, 0UI)
@@ -1287,6 +1392,9 @@ Public NotInheritable Class 播放器会话
     ''' <summary>色彩变换通路已读到的内容分类文本（模块泵产出；通路未跑 / 无分类时答空串）。</summary>
     Friend ReadOnly Property 色彩变换内容描述 As String
         Get
+            ' 打开中/早期泵可能在旧媒体尚未拆除时读到旧片的流侧 DOVI 配置和帧环，
+            ' 把 P5 等内容标签写进模块状态；新流绑定并重起泵之前不向显示层暴露。
+            If Volatile.Read(色彩变换结果就绪) = 0 Then Return String.Empty
             Dim 实例 = 色彩模块实例
             If 实例 Is Nothing OrElse Not 实例.处理器可用 Then Return String.Empty
             Dim 状态 As 注入状态 = Nothing
@@ -1303,6 +1411,8 @@ Public NotInheritable Class 播放器会话
     ''' <summary>色彩变换通路最近一帧的逐帧峰值（尼特；通路未跑答 -1，无模块峰值块答 0）。</summary>
     Friend ReadOnly Property 色彩变换外部峰值尼特 As Single
         Get
+            ' 未就绪（打开中/早期泵）按"通路没在跑"处理，显示层粘滞位据此作废旧片峰值。
+            If Volatile.Read(色彩变换结果就绪) = 0 Then Return -1F
             Dim 实例 = 色彩模块实例
             If 实例 Is Nothing OrElse Not 实例.处理器可用 Then Return 0F
             Dim 状态 As 注入状态 = Nothing
@@ -1320,6 +1430,7 @@ Public NotInheritable Class 播放器会话
     ''' 旧位是宿主对模块意图的转述，快照文本才是泵线程自己的连贯口径。</summary>
     Friend ReadOnly Property 色彩变换合成文本 As String
         Get
+            If Volatile.Read(色彩变换结果就绪) = 0 Then Return String.Empty
             Dim 实例 = 色彩模块实例
             If 实例 Is Nothing OrElse Not 实例.处理器可用 Then Return String.Empty
             Dim 状态 As 注入状态 = Nothing
@@ -1499,7 +1610,13 @@ Public NotInheritable Class 播放器会话
     Private Sub 引发事件(参数 As 播放器事件参数)
         If 参数.类型 = 播放器事件类型.打开完成 Then
             SyncLock 色彩模块锁
-                启动色彩变换处理器()
+                媒体绑定后重启色彩变换处理器()
+            End SyncLock
+        ElseIf 参数.类型 = 播放器事件类型.操作完成 AndAlso
+               参数.详情JSON IsNot Nothing AndAlso
+               参数.详情JSON.Contains("""operation"":""select-video""", StringComparison.Ordinal) Then
+            SyncLock 色彩模块锁
+                媒体绑定后重启色彩变换处理器()
             End SyncLock
         End If
         RaiseEvent 播放器事件(Me, 参数)

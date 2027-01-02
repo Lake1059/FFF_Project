@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "Shared/Ffmpeg/FfmpegRuntimeConfig.h"
 
 #include <delayimp.h>
 
@@ -9,18 +10,24 @@ namespace {
 struct DelayLoadedModule {
     const char* importName;
     const wchar_t* filePrefix;
+    bool configurable;
 };
 
 constexpr DelayLoadedModule Modules[] = {
-    { "bluray-3.dll", L"bluray" },
-    { "ass-9.dll", L"ass" },
-    { "avcodec-63.dll", L"avcodec" },
-    { "avformat-63.dll", L"avformat" },
-    { "avutil-61.dll", L"avutil" },
-    { "swresample-7.dll", L"swresample" },
-    { "swscale-10.dll", L"swscale" },
-    { "avfilter-12.dll", L"avfilter" },
+    { "bluray-3.dll", L"bluray", false },
+    { "ass-9.dll", L"ass", false },
+    { "avcodec-63.dll", L"avcodec", true },
+    { "avformat-63.dll", L"avformat", true },
+    { "avutil-61.dll", L"avutil", true },
+    { "swresample-7.dll", L"swresample", true },
+    { "swscale-10.dll", L"swscale", true },
+    { "avfilter-12.dll", L"avfilter", true },
 };
+
+std::mutex RuntimeConfigMutex;
+std::wstring ConfiguredRuntimeDirectory;
+std::wstring EffectiveRuntimeDirectory;
+bool FfmpegRuntimeTouched = false;
 
 bool EqualsIgnoreCase(const wchar_t* left, const wchar_t* right) {
     return CompareStringOrdinal(left, -1, right, -1, TRUE) == CSTR_EQUAL;
@@ -62,7 +69,7 @@ std::wstring GetDirectory(HMODULE module) {
     }
 }
 
-HMODULE LoadMatchingModule(const wchar_t* directory, const wchar_t* prefix) {
+HMODULE LoadMatchingModule(const wchar_t* directory, const wchar_t* prefix, std::wstring* loadedPath = nullptr) {
     if (directory == nullptr || *directory == L'\0') return nullptr;
 
     const std::wstring searchPath = std::wstring(directory) + L"\\" + prefix + L"*.dll";
@@ -86,8 +93,11 @@ HMODULE LoadMatchingModule(const wchar_t* directory, const wchar_t* prefix) {
     } while (FindNextFileW(search, &findData));
     FindClose(search);
 
-    return selected.empty() ? nullptr : LoadLibraryExW(selected.c_str(), nullptr,
+    if (selected.empty()) return nullptr;
+    const auto loaded = LoadLibraryExW(selected.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (loaded != nullptr && loadedPath != nullptr) *loadedPath = selected;
+    return loaded;
 }
 
 FARPROC WINAPI DelayLoadHook(const unsigned notification, PDelayLoadInfo delayLoadInfo) {
@@ -98,12 +108,38 @@ FARPROC WINAPI DelayLoadHook(const unsigned notification, PDelayLoadInfo delayLo
     for (const auto& module : Modules) {
         if (_stricmp(delayLoadInfo->szDll, module.importName) != 0) continue;
 
+        std::wstring configuredDirectory;
+        if (module.configurable) {
+            std::lock_guard lock(RuntimeConfigMutex);
+            FfmpegRuntimeTouched = true;
+            configuredDirectory = ConfiguredRuntimeDirectory;
+        }
+        if (module.configurable && !configuredDirectory.empty()) {
+            // 手动/自动解析出的核心目录是唯一来源：找不到直接失败，不跨目录混拼。
+            std::wstring selectedPath;
+            if (const auto loaded = LoadMatchingModule(configuredDirectory.c_str(), module.filePrefix, &selectedPath)) {
+                std::lock_guard lock(RuntimeConfigMutex);
+                if (EffectiveRuntimeDirectory.empty()) EffectiveRuntimeDirectory = configuredDirectory;
+                return reinterpret_cast<FARPROC>(loaded);
+            }
+            return nullptr;
+        }
+
         const auto nativeDirectory = GetDirectory(g_fffNativeModule);
-        if (const auto loaded = LoadMatchingModule(nativeDirectory.c_str(), module.filePrefix)) {
+        std::wstring selectedPath;
+        if (const auto loaded = LoadMatchingModule(nativeDirectory.c_str(), module.filePrefix, &selectedPath)) {
+            if (module.configurable) {
+                std::lock_guard lock(RuntimeConfigMutex);
+                if (EffectiveRuntimeDirectory.empty()) EffectiveRuntimeDirectory = nativeDirectory;
+            }
             return reinterpret_cast<FARPROC>(loaded);
         }
         const auto applicationDirectory = GetDirectory(nullptr);
-        if (const auto loaded = LoadMatchingModule(applicationDirectory.c_str(), module.filePrefix)) {
+        if (const auto loaded = LoadMatchingModule(applicationDirectory.c_str(), module.filePrefix, &selectedPath)) {
+            if (module.configurable) {
+                std::lock_guard lock(RuntimeConfigMutex);
+                if (EffectiveRuntimeDirectory.empty()) EffectiveRuntimeDirectory = applicationDirectory;
+            }
             return reinterpret_cast<FARPROC>(loaded);
         }
         return nullptr;
@@ -112,5 +148,23 @@ FARPROC WINAPI DelayLoadHook(const unsigned notification, PDelayLoadInfo delayLo
 }
 
 } // namespace
+
+bool SetConfiguredFfmpegRuntimeDirectory(const std::wstring& directory) {
+    std::lock_guard lock(RuntimeConfigMutex);
+    if (FfmpegRuntimeTouched) return false;
+    ConfiguredRuntimeDirectory = directory;
+    EffectiveRuntimeDirectory.clear();
+    return true;
+}
+
+std::wstring GetConfiguredFfmpegRuntimeDirectory() {
+    std::lock_guard lock(RuntimeConfigMutex);
+    return ConfiguredRuntimeDirectory;
+}
+
+std::wstring GetEffectiveFfmpegRuntimeDirectory() {
+    std::lock_guard lock(RuntimeConfigMutex);
+    return EffectiveRuntimeDirectory.empty() ? ConfiguredRuntimeDirectory : EffectiveRuntimeDirectory;
+}
 
 extern "C" const PfnDliHook __pfnDliNotifyHook2 = DelayLoadHook;

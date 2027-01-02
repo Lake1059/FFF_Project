@@ -46,11 +46,17 @@ Friend NotInheritable Class 播放器界面呈现器
     Private ReadOnly 正在切换提供器 As Func(Of Boolean)
     Private ReadOnly 解码器提供器 As Func(Of 解码模式)
     Private ReadOnly GainMap启用提供器 As Func(Of Boolean)
+    Private ReadOnly 内容描述提供器 As Func(Of String)
     Private ReadOnly 刷新计时器 As LakeUI.PrecisionTimer
 
     Private 正在更新进度条 As Boolean
     Private 正在拖动进度条 As Boolean
+    ' 已发出的异步跳转在快照收敛前保持目标位置，避免 100ms 刷新把滑条拉回旧播放点。
+    Private 等待同步跳转毫秒 As Double = -1
+    Private 等待同步跳转容差毫秒 As Double = 800
+    Private 等待同步跳转截止Utc As DateTime = DateTime.MinValue
     Private 有媒体快照 As Boolean
+    Private 已显示播放状态 As 播放状态 = 播放状态.空闲
     Private 当前媒体信息 As 媒体信息
     ' 音频输出徽章的文本要写"输出侧"，需要当前音频流的输出采样格式（WASAPI mix）。
         Private 当前音频流信息 As 媒体流信息
@@ -92,7 +98,8 @@ Friend NotInheritable Class 播放器界面呈现器
                    双耳状态提供器 As Func(Of 双耳状态),
                    正在切换提供器 As Func(Of Boolean),
                    解码器提供器 As Func(Of 解码模式),
-                   GainMap启用提供器 As Func(Of Boolean))
+                   GainMap启用提供器 As Func(Of Boolean),
+                   Optional 内容描述提供器 As Func(Of String) = Nothing)
         Me.进度条 = 进度条
         Me.音量条 = 音量条
         Me.播放暂停按钮 = 播放暂停按钮
@@ -119,6 +126,7 @@ Friend NotInheritable Class 播放器界面呈现器
         Me.正在切换提供器 = 正在切换提供器
         Me.解码器提供器 = 解码器提供器
         Me.GainMap启用提供器 = GainMap启用提供器
+        Me.内容描述提供器 = 内容描述提供器
         刷新计时器 = New LakeUI.PrecisionTimer With {
             .Interval = 100,
             .DispatchMode = LakeUI.PrecisionTimer.DispatchModeEnum.NonBlocking,
@@ -149,12 +157,20 @@ Friend NotInheritable Class 播放器界面呈现器
     End Sub
 
     Friend Event 请求跳转到关键帧 As EventHandler(Of 播放器跳转请求事件参数)
+    Friend Event 请求跳转到位置 As EventHandler(Of 播放器跳转请求事件参数)
     Friend Event 音量已变更 As EventHandler(Of 播放器音量事件参数)
     Friend Event 播放状态已刷新 As EventHandler
 
     Friend ReadOnly Property 音量百分比 As Integer
         Get
             Return CInt(音量条.Value)
+        End Get
+    End Property
+
+    ''' <summary>与播放/暂停按钮图标同步的当前状态，供任务栏缩略图按钮复用。</summary>
+    Friend ReadOnly Property 当前播放状态 As 播放状态
+        Get
+            Return 已显示播放状态
         End Get
     End Property
 
@@ -195,33 +211,57 @@ Friend NotInheritable Class 播放器界面呈现器
             Return
         End If
         If Not 正在拖动进度条 Then
-            正在更新进度条 = True
-            Try
-                If 快照.已知总时长 AndAlso 快照.总时长 > TimeSpan.Zero Then
-                    未知时长已知上限毫秒 = 0
-                    Dim 最大值 = 快照.总时长.TotalMilliseconds
-                    If 进度条.Minimum <> 0 Then 进度条.Minimum = 0
-                    If 进度条.Maximum <> 最大值 Then 进度条.Maximum = 最大值
-                    Dim 新值 = Math.Clamp(快照.播放位置.TotalMilliseconds, 0, 最大值)
-                    If 进度条.Value <> 新值 Then 进度条.Value = 新值
+            Dim 允许同步快照位置 As Boolean = True
+            If 等待同步跳转毫秒 >= 0 Then
+                Dim 时间轴活跃 As Boolean = (快照.状态 = 播放状态.就绪 OrElse
+                    快照.状态 = 播放状态.正在播放 OrElse 快照.状态 = 播放状态.已暂停)
+                If 时间轴活跃 AndAlso DateTime.UtcNow < 等待同步跳转截止Utc AndAlso
+                    Math.Abs(快照.播放位置.TotalMilliseconds - 等待同步跳转毫秒) > 等待同步跳转容差毫秒 Then
+                    ' 异步跳转尚未被快照采纳：继续显示目标点，不回弹到跳转前的旧播放位置。
+                    Dim 保持值 As Double = 等待同步跳转毫秒
+                    If 进度条.Maximum > 0 Then 保持值 = Math.Clamp(保持值, 进度条.Minimum, 进度条.Maximum)
+                    正在更新进度条 = True
+                    Try
+                        If 进度条.Value <> 保持值 Then 进度条.Value = 保持值
+                    Finally
+                        正在更新进度条 = False
+                    End Try
+                    设置时间戳文本(TimeSpan.FromMilliseconds(等待同步跳转毫秒),
+                        If(快照.已知总时长, 快照.总时长, TimeSpan.Zero))
+                    允许同步快照位置 = False
                 Else
-                    Dim 当前位置 = Math.Max(0, 快照.播放位置.TotalMilliseconds)
-                    未知时长已知上限毫秒 = Math.Max(未知时长已知上限毫秒, Math.Max(当前位置, 快照.已读取范围.TotalMilliseconds))
-                    If 进度条.Minimum <> 0 Then 进度条.Minimum = 0
-                    ' 未知时长模式以虚拟上限维持非退化量程（见 未知时长虚拟上限毫秒 注释），
-                    ' 保证起步阶段点击不落 0；已探明范围超过虚拟上限后量程跟随增长。
-                    Dim 量程上限 = Math.Max(未知时长已知上限毫秒, 未知时长虚拟上限毫秒)
-                    If 进度条.Maximum <> 量程上限 Then
-                        进度条.Maximum = 量程上限
-                    End If
-                    ' 显示值仍 clamp 在已见位置（未知时长已知上限毫秒）之内，不超前于实际播放范围。
-                    Dim 新值 = Math.Min(当前位置, 未知时长已知上限毫秒)
-                    If 进度条.Value <> 新值 Then 进度条.Value = 新值
+                    等待同步跳转毫秒 = -1
                 End If
-            Finally
-                正在更新进度条 = False
-            End Try
-            设置时间戳文本(快照.播放位置, If(快照.已知总时长, 快照.总时长, TimeSpan.Zero))
+            End If
+            If 允许同步快照位置 Then
+                正在更新进度条 = True
+                Try
+                    If 快照.已知总时长 AndAlso 快照.总时长 > TimeSpan.Zero Then
+                        未知时长已知上限毫秒 = 0
+                        Dim 最大值 = 快照.总时长.TotalMilliseconds
+                        If 进度条.Minimum <> 0 Then 进度条.Minimum = 0
+                        If 进度条.Maximum <> 最大值 Then 进度条.Maximum = 最大值
+                        Dim 新值 = Math.Clamp(快照.播放位置.TotalMilliseconds, 0, 最大值)
+                        If 进度条.Value <> 新值 Then 进度条.Value = 新值
+                    Else
+                        Dim 当前位置 = Math.Max(0, 快照.播放位置.TotalMilliseconds)
+                        未知时长已知上限毫秒 = Math.Max(未知时长已知上限毫秒, Math.Max(当前位置, 快照.已读取范围.TotalMilliseconds))
+                        If 进度条.Minimum <> 0 Then 进度条.Minimum = 0
+                        ' 未知时长模式以虚拟上限维持非退化量程（见 未知时长虚拟上限毫秒 注释），
+                        ' 保证起步阶段点击不落 0；已探明范围超过虚拟上限后量程跟随增长。
+                        Dim 量程上限 = Math.Max(未知时长已知上限毫秒, 未知时长虚拟上限毫秒)
+                        If 进度条.Maximum <> 量程上限 Then
+                            进度条.Maximum = 量程上限
+                        End If
+                        ' 显示值仍 clamp 在已见位置（未知时长已知上限毫秒）之内，不超前于实际播放范围。
+                        Dim 新值 = Math.Min(当前位置, 未知时长已知上限毫秒)
+                        If 进度条.Value <> 新值 Then 进度条.Value = 新值
+                    End If
+                Finally
+                    正在更新进度条 = False
+                End Try
+                设置时间戳文本(快照.播放位置, If(快照.已知总时长, 快照.总时长, TimeSpan.Zero))
+            End If
         End If
         刷新HDR按钮(快照)
         刷新GainMap按钮(快照)
@@ -274,6 +314,7 @@ Friend NotInheritable Class 播放器界面呈现器
     End Sub
 
     Friend Sub 清除媒体()
+        等待同步跳转毫秒 = -1
         有媒体快照 = False
         图片模式已启用 = False
         进度条.Visible = True
@@ -345,10 +386,12 @@ Friend NotInheritable Class 播放器界面呈现器
             Finally
                 正在更新进度条 = False
             End Try
+            标记等待同步跳转(进度条.Value, 2000)
             RaiseEvent 请求跳转到关键帧(Me,
                 New 播放器跳转请求事件参数(TimeSpan.FromMilliseconds(进度条.Value)))
             Return
         Next
+        等待同步跳转毫秒 = -1
         正在拖动进度条 = True
     End Sub
     Private Sub 进度条_MouseUp(sender As Object, e As MouseEventArgs)
@@ -412,10 +455,26 @@ Friend NotInheritable Class 播放器界面呈现器
         调整音量(刻度 * 5)
     End Sub
 
+    Private Sub 标记等待同步跳转(目标毫秒 As Double, 容差毫秒 As Double)
+        等待同步跳转毫秒 = 目标毫秒
+        等待同步跳转容差毫秒 = 容差毫秒
+        等待同步跳转截止Utc = DateTime.UtcNow.AddSeconds(3)
+    End Sub
+
+    Friend Sub 确认跳转落点(实际毫秒 As Double)
+        ' 原生已完成并把落点写进快照：立即解除临时保持值，下一次刷新按
+        ' 实际落点（精确目标或降级后的关键帧）收敛，不再等 3 秒超时回弹。
+        等待同步跳转毫秒 = -1
+    End Sub
+
     Private Sub 请求跳转()
         If Not 进度条可调整() Then Return
-        RaiseEvent 请求跳转到关键帧(Me,
-            New 播放器跳转请求事件参数(TimeSpan.FromMilliseconds(进度条.Value)))
+        Dim 目标毫秒 = 进度条.Value
+        标记等待同步跳转(目标毫秒, 800)
+        ' 核心按统一落点策略处理：多数播放态跳转直接落到前序关键帧，
+        ' 许可条件下（缓存命中/参考帧解码路线/暂停态）精确落到目标帧。
+        RaiseEvent 请求跳转到位置(Me,
+            New 播放器跳转请求事件参数(TimeSpan.FromMilliseconds(目标毫秒)))
     End Sub
 
     Private Function 进度条可调整() As Boolean
@@ -434,6 +493,7 @@ Friend NotInheritable Class 播放器界面呈现器
     End Function
 
     Private Sub 更新播放按钮(状态 As 播放状态)
+        已显示播放状态 = 状态
         Dim 图标 = If(状态 = 播放状态.正在播放, 暂停图标, 播放图标)
         If Not ReferenceEquals(播放暂停按钮.BackImage, 图标) Then 播放暂停按钮.BackImage = 图标
         If 播放暂停按钮.Text.Length > 0 Then 播放暂停按钮.Text = String.Empty
@@ -467,11 +527,11 @@ Friend NotInheritable Class 播放器界面呈现器
         设置自适应文本(解码按钮, If(解码器提供器() = 解码模式.GPU, "GPU", "CPU"))
     End Sub
 
-    ''' <summary>音频输出徽章：把原来并排的"双耳"与"声道数"合成一个输出侧状态。
-    ''' 只写**真实情况**：直通/IAMF/HRTF 三个状态都以内核回读的"实际接管"为准
+    ''' <summary>音频输出徽章：把原来并排的"双耳"与"声道数"合成一个按钮。
+    ''' 按钮文字显示**源内容规格**（当前音轨的源声道布局）；点击循环输出模式。
+    ''' 直通/IAMF/HRTF 三个输出状态都以内核回读的"实际接管"为准
     ''' （音频直通已接管 / IAMF已接管 / 音频双耳渲染生效——床真的被外部渲染器拥有），
-    ''' 不用"策略×形态"的路由意图；传统态布局用内核回报的输出声道数（WASAPI mix），
-    ''' 设备热切换后由 Form1 经 更新音频流信息 重探。点击循环由 Form1 负责。</summary>
+    ''' 输出侧状态与提示放在 ToolTip；设备热切换后由 Form1 经 更新音频流信息 重探。</summary>
     Private Sub 刷新音频输出按钮()
         Dim 状态 = 双耳状态提供器()
         Dim 快照 = 快照提供器()
@@ -481,30 +541,47 @@ Friend NotInheritable Class 播放器界面呈现器
         设置配对可见(双耳按钮, 双耳占位, 可见)
         If Not 可见 Then Return
 
-        Dim 文本 As String
+        ' 按钮正文固定显示源内容规格，不跟随目标输出模式变化。
+        Dim 源文本 = 格式化源布局(当前音频流信息, 快照)
+        Dim 输出文本 As String
         Dim 颜色 As Color
         If 直通中 Then
-            文本 = "直通"
+            输出文本 = "直通"
             颜色 = 直通高亮色
         ElseIf 快照 IsNot Nothing AndAlso 快照.IAMF已接管 Then
             ' IAMF 由外部渲染器接管声场，布局就是它渲染的目标（7.1.4 等）。
-            文本 = 格式化IAMF布局(快照)
+            输出文本 = 格式化IAMF布局(快照)
             颜色 = Color.Silver
         ElseIf 双耳生效 Then
-            文本 = "HRTF"
+            输出文本 = "HRTF"
             颜色 = 双耳高亮色
         Else
-            文本 = 格式化输出布局(当前音频流信息)
+            输出文本 = 格式化输出布局(当前音频流信息)
             颜色 = Color.Silver
         End If
-        设置自适应文本(双耳按钮, 文本)
+        设置自适应文本(双耳按钮, 源文本)
         If 双耳按钮.ForeColor <> 颜色 Then 双耳按钮.ForeColor = 颜色
 
-        Dim 提示 = 输出徽章提示(文本, 状态, 快照, 直通中, 双耳生效)
+        Dim 提示 = 输出徽章提示(输出文本, 状态, 快照, 直通中, 双耳生效)
         If Not String.Equals(双耳按钮.ToolTipText, 提示, StringComparison.Ordinal) Then
             双耳按钮.ToolTipText = 提示
         End If
     End Sub
+
+    ''' <summary>源内容布局名：取当前音轨的源声道数，优先于任何输出侧 mix 声道数。</summary>
+    Private Shared Function 格式化源布局(流 As 媒体流信息, 快照 As 播放器快照) As String
+        If 快照 IsNot Nothing AndAlso 快照.IAMF已接管 Then
+            Dim 内容声道 = 快照.IAMF内容声道数
+            If 内容声道 > 0 Then Return 格式化声道数(内容声道)
+            Dim 布局 = 快照.IAMF布局名
+            If Not String.IsNullOrWhiteSpace(布局) Then Return 布局
+            If 快照.IAMF声道数 > 0 Then Return 格式化声道数(快照.IAMF声道数)
+        End If
+        If 流 Is Nothing Then Return "音频"
+        If 流.声道数 > 0 Then Return 格式化声道数(流.声道数)
+        If Not String.IsNullOrWhiteSpace(流.声道布局) Then Return 流.声道布局.Trim()
+        Return "音频"
+    End Function
 
     ''' <summary>输出侧布局名：内核回报的输出声道数优先（WASAPI mix），缺席时退回源流。</summary>
     Private Shared Function 格式化输出布局(流 As 媒体流信息) As String
@@ -574,7 +651,10 @@ Friend NotInheritable Class 播放器界面呈现器
     End Property
 
     Private Sub 刷新HDR按钮(快照 As 播放器快照)
-        Dim 可见 = 快照 IsNot Nothing AndAlso 快照.是HDR源
+        ' P5 没有标准 HDR VUI，内核快照的 是HDR源=0；模块已识别为 P5 时仍须提供 HDR 档位按钮。
+        Dim 内容 = If(内容描述提供器 Is Nothing, String.Empty, 内容描述提供器())
+        Dim 可见 = 快照 IsNot Nothing AndAlso
+            播放器信息图层呈现器.视为HDR源(快照.是HDR源, 内容)
         设置配对可见(HDR按钮, HDR占位, 可见)
         If Not 可见 Then Return
 
@@ -647,7 +727,9 @@ Friend NotInheritable Class 播放器界面呈现器
         ' 字体、DPI 或定时刷新也必须按当前模式测量，不能沿用时间字符占位。
         If 图片模式已启用 Then 测量文本 = 图片时间戳文本
         If Not 强制 AndAlso String.Equals(上次时间戳测量文本, 测量文本, StringComparison.Ordinal) Then Return
-        时间标签.Width = Math.Max(1, 时间标签.GetPreferredSizeForText(测量文本, Size.Empty).Width)
+        ' GetPreferredSizeForText 返回设备像素；LakeUI 控件的 Width 是逻辑像素，
+        ' 直接写入会在高 DPI/缩放环境下再乘一次倍率，导致时间戳两侧多出大片空白。
+        时间标签.DeviceLayout.Width = Math.Max(1, 时间标签.GetPreferredSizeForText(测量文本, Size.Empty).Width)
         上次时间戳测量文本 = 测量文本
     End Sub
 

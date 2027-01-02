@@ -12,6 +12,9 @@ Public Class 设置
     ' 打开媒体时按内容原始像素 1:1 设置窗口；内容达到显示器工作区时最大化。
     ' 默认 False：不改变既有“初始画面尺寸”行为，旧设置文件缺键也落到 False。
     Public Property 内容原始尺寸模式 As Boolean = False
+    ' "最大化窗口"模式（下拉框索引 11）：每次启动直接把主窗体创建为最大化。
+    ' 同样默认 False，旧设置文件缺键落 False，不影响既有行为。
+    Public Property 启动窗口最大化 As Boolean = False
     Public Property 单独打开视频尺寸 As 视频打开尺寸策略
     Public Property 播放列表打开视频尺寸 As 视频打开尺寸策略
     ' 解码方式默认 GPU（2026-10-21 起，此前为 CPU）。理由：硬解不通时内核自己会回退 CPU
@@ -60,7 +63,7 @@ Public Class 设置
     ' 也是 libplacebo / mpv 的 PL_COLOR_SDR_WHITE 取值。不是面板峰值。
     Public Property HDR映射SDR参考亮度 As Integer = 203
 
-    Public Property 视频渲染引擎 As 播放器渲染引擎 = 播放器渲染引擎.Direct3D11
+    Public Property 视频渲染引擎 As 播放器渲染引擎 = 播放器渲染引擎.Direct3D12
     Public Property LakeUI渲染引擎 As LakeUI.RenderBackend = LakeUI.RenderBackend.Direct3D11
 
     Public Property 音量百分比 As Integer = 100
@@ -212,6 +215,14 @@ Public Class 设置
     
     Public Property 关联扩展名 As String() = Array.Empty(Of String)()
 
+    ' FFmpeg 核心管理：FFmpeg核心来源 为空=默认自动（同目录 → 系统变量 PATH 首个可用）；
+    ' 也可显式选择 软件同目录 / 系统变量 / 手动目录；未记录的旧配置按手动目录是否为空兼容解释。
+    Public Property FFmpeg核心来源 As String = ""
+    Public Property FFmpeg手动目录 As String = ""
+    Public Property FFmpeg系统变量目录 As String = ""
+    Public Property FFmpeg自定义目录 As New List(Of String)()
+    Public Property FFmpeg手动核心检测记录 As FFmpeg能力检测结果 = Nothing
+
     Public Property SP_窗口边框颜色_A As Integer = 255
     Public Property SP_窗口边框颜色_R As Integer = Color.Gray.R
     Public Property SP_窗口边框颜色_G As Integer = Color.Gray.G
@@ -303,7 +314,7 @@ Public Class 设置
         HDR峰值亮度选项 = Math.Clamp(HDR峰值亮度选项, 0, 9)
         If HDR峰值亮度 < 0 OrElse HDR峰值亮度 > 10000 Then HDR峰值亮度 = 0
         HDR映射SDR参考亮度 = Math.Clamp(HDR映射SDR参考亮度, 1, 500)
-        If Not [Enum].IsDefined(视频渲染引擎) Then 视频渲染引擎 = 播放器渲染引擎.Direct3D11
+        If Not [Enum].IsDefined(视频渲染引擎) Then 视频渲染引擎 = 播放器渲染引擎.Direct3D12
         If Not [Enum].IsDefined(LakeUI渲染引擎) Then LakeUI渲染引擎 = LakeUI.RenderBackend.Direct3D11
         音量百分比 = Math.Clamp(音量百分比, 0, 100)
         If Not Single.IsFinite(视角360视场角) Then 视角360视场角 = 90.0F
@@ -357,6 +368,28 @@ Public Class 设置
         ' AI 字幕：字幕时间偏移钳在 [-3, +3] 秒；NaN / 越界 / 老设置里的脏值归 0（不偏移）。
         If Not Double.IsFinite(Ai字幕字幕偏移秒) OrElse Ai字幕字幕偏移秒 < -3.0 OrElse Ai字幕字幕偏移秒 > 3.0 Then
             Ai字幕字幕偏移秒 = 0
+        End If
+
+        ' FFmpeg 核心目录：清除空项/重复项并规范化路径；手动目录与检测记录原样保留给启动校验。
+        If FFmpeg自定义目录 Is Nothing Then FFmpeg自定义目录 = New List(Of String)()
+        Dim 规范目录列表 As New List(Of String)()
+        Dim 已见目录 As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        For Each 目录 In FFmpeg自定义目录
+            Dim 规范 = FFmpeg核心管理.规范目录(目录)
+            If 规范 <> "" AndAlso 已见目录.Add(规范) Then 规范目录列表.Add(规范)
+        Next
+        FFmpeg自定义目录 = 规范目录列表
+        FFmpeg手动目录 = FFmpeg核心管理.规范目录(FFmpeg手动目录)
+        FFmpeg系统变量目录 = FFmpeg核心管理.规范目录(FFmpeg系统变量目录)
+        FFmpeg核心来源 = FFmpeg核心管理.规范核心来源(FFmpeg核心来源)
+        If FFmpeg核心来源 = FFmpeg核心管理.核心来源默认 AndAlso FFmpeg手动目录 <> "" Then
+            FFmpeg核心来源 = FFmpeg核心管理.核心来源手动目录
+        End If
+        If FFmpeg核心来源 = FFmpeg核心管理.核心来源手动目录 AndAlso FFmpeg手动目录 = "" Then
+            FFmpeg核心来源 = FFmpeg核心管理.核心来源默认
+        End If
+        If FFmpeg手动核心检测记录 IsNot Nothing AndAlso FFmpeg手动核心检测记录.项目 Is Nothing Then
+            FFmpeg手动核心检测记录.项目 = New List(Of FFmpeg能力项结果)()
         End If
     End Sub
 

@@ -63,7 +63,7 @@ bool AvifTileGridComposer::Describe(AVFormatContext* format, std::int32_t& width
         const auto* grid = entry->params.tile_grid;
         if (grid == nullptr || grid->nb_tiles == 0 || grid->coded_width <= 0 || grid->coded_height <= 0)
             return false;
-        if (grid->nb_tiles > entry->nb_streams) return false;
+        if (grid->nb_tiles > entry->nb_entries) return false;
         // grid->coded_width/height describe the coded canvas; width/height are
         // the final presentation size after the group's right/bottom crop. The
         // old code used coded_width/height, so a cropped grid showed the cropped
@@ -78,9 +78,14 @@ bool AvifTileGridComposer::Describe(AVFormatContext* format, std::int32_t& width
         tiles.clear();
         tiles.reserve(grid->nb_tiles);
         for (unsigned tile = 0; tile < grid->nb_tiles; ++tile) {
-            if (grid->offsets[tile].idx >= entry->nb_streams) return false;
+            const auto tileIndex = grid->offsets[tile].idx;
+            if (tileIndex >= entry->nb_entries) return false;
+            const auto* tileEntry = entry->entries[tileIndex];
+            if (tileEntry == nullptr || tileEntry->type != AV_STREAM_GROUP_ENTRY_STREAM ||
+                tileEntry->stream == nullptr)
+                return false;
             Tile placement;
-            placement.streamIndex = StreamIndex(format, entry->streams[grid->offsets[tile].idx]);
+            placement.streamIndex = StreamIndex(format, tileEntry->stream);
             placement.left = grid->offsets[tile].horizontal - cropX;
             placement.top = grid->offsets[tile].vertical - cropY;
             if (placement.streamIndex < 0) return false;

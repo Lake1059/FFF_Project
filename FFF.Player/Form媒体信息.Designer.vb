@@ -85,6 +85,7 @@ Partial Class Form媒体信息
         ' 
         ModernPanel1.BackColor = Color.Transparent
         ModernPanel1.BackColor1 = Color.Transparent
+        ModernPanel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel1.BorderSize = 0
         ModernPanel1.Controls.Add(Panel2)
         ModernPanel1.Controls.Add(Panel1)
@@ -98,6 +99,7 @@ Partial Class Form媒体信息
         ' 
         Panel2.BackColor = Color.Transparent
         Panel2.BackColor1 = Color.Transparent
+        Panel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel2.BorderSize = 0
         Panel2.Controls.Add(UltraDetailListView1)
         Panel2.Dock = DockStyle.Fill
@@ -142,6 +144,7 @@ Partial Class Form媒体信息
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(ModernPanel3)
         Panel1.Controls.Add(JustEmptyControl1)
@@ -175,6 +178,7 @@ Partial Class Form媒体信息
         ' 
         输出音频响度计.BackColor = Color.Transparent
         输出音频响度计.BackColor1 = Color.Transparent
+        输出音频响度计.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         输出音频响度计.BorderSize = 0
         输出音频响度计.Controls.Add(输出EPB_BR)
         输出音频响度计.Controls.Add(JustEmptyControl10)
@@ -654,6 +658,7 @@ Partial Class Form媒体信息
         ' 
         输入音频响度计.BackColor = Color.Transparent
         输入音频响度计.BackColor1 = Color.Transparent
+        输入音频响度计.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         输入音频响度计.BorderSize = 0
         输入音频响度计.Controls.Add(输入EPB_BR)
         输入音频响度计.Controls.Add(JustEmptyControl2)

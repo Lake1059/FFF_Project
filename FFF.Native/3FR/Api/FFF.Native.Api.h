@@ -147,6 +147,11 @@ FFF_API std::uint32_t FFF_GetApiVersion() noexcept;
 FFF_API FFFResult FFF_RunSelfTest(char* outputUtf8, std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 // 返回实际加载的 FFmpeg 版本与 ABI 信息；outputUtf8 由调用方分配和释放。
 FFF_API FFFResult FFF_GetRuntimeInfo(char* outputUtf8, std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
+// 在首次加载 FFmpeg 模块前限定核心 DLL 的唯一目录；空串表示恢复旧搜索顺序。
+FFF_API FFFResult FFF_SetRuntimeDirectory(const char* directoryUtf8) noexcept;
+// 在已加载的 FFmpeg 核心上按请求文本逐项检查编码格式的解码器能力并输出 UTF-8 JSON。
+FFF_API FFFResult FFF_ProbeRuntimeCapabilities(const char* requestUtf8, char* outputUtf8,
+    std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 // 枚举活动播放和采集端点并返回 UTF-8 JSON 数组，不保留任何端点 COM 指针。
 FFF_API FFFResult FFF_EnumerateAudioEndpoints(char* outputUtf8, std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 // 对一个端点执行限定时长的事件驱动采集自检；loopback 非零时端点必须属于播放设备。

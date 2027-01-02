@@ -40,6 +40,7 @@ Partial Class Form设置_播放行为
         '
         ModernPanel1.BackColor = Color.Transparent
         ModernPanel1.BackColor1 = Color.Transparent
+        ModernPanel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel1.BorderSize = 0
         ModernPanel1.Controls.Add(MB_清除播放进度)
         ModernPanel1.Controls.Add(HCL_细节说明)
@@ -108,6 +109,7 @@ Partial Class Form设置_播放行为
         '
         ModernPanel2.BackColor = Color.Transparent
         ModernPanel2.BackColor1 = Color.Transparent
+        ModernPanel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel2.BorderSize = 0
         ModernPanel2.Controls.Add(MCB_播放列表打开视频时自动将渲染大小调整为)
         ModernPanel2.Dock = DockStyle.Top
@@ -157,6 +159,7 @@ Partial Class Form设置_播放行为
         '
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MCB_单独打开视频时自动将渲染大小调整为)
         Panel1.Dock = DockStyle.Top

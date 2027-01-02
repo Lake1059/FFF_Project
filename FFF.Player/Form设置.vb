@@ -24,6 +24,7 @@ Public Class Form设置
     Private ReadOnly 视频超分辨率页面 As New Form设置_视频超分辨率()
     Private ReadOnly AI字幕页面 As New Form设置_AI字幕()
     Private ReadOnly 播放行为页面 As New Form设置_播放行为()
+    Private ReadOnly FFmpeg核心页面 As New Form设置_FFmpeg管理()
     Private ReadOnly 页面注册 As New List(Of 页面注册项)()
 
     Public Sub New()
@@ -50,6 +51,7 @@ Public Class Form设置
         页面注册.Add(New 页面注册项(文件关联页面, AddressOf 文件关联页面.初始化页面))
         页面注册.Add(New 页面注册项(视频超分辨率页面, AddressOf 视频超分辨率页面.初始化页面))
         页面注册.Add(New 页面注册项(AI字幕页面, AddressOf AI字幕页面.初始化页面))
+        页面注册.Add(New 页面注册项(FFmpeg核心页面, AddressOf FFmpeg核心页面.初始化页面))
 
         刷新扩展设置页()
     End Sub
@@ -137,6 +139,7 @@ Public Class Form设置
 
     Private 首次显示完成 As Boolean
     Private 待选中页索引 As Integer = -1
+    Private 启动引导模式 As Boolean
 
     Friend Sub 显示窗口()
         待选中页索引 = -1
@@ -146,7 +149,19 @@ Public Class Form设置
     Private Sub 打开并定位()
         刷新扩展设置页()
         If 首次显示完成 Then 初始化所有页面()
-        If Not Visible Then Show()
+        Dim 主窗体 = Form1.当前主窗体
+        Dim 有主窗体 = (主窗体 IsNot Nothing AndAlso Not 主窗体.IsDisposed)
+        ' 必须绑定主窗体为稳定 Owner：无参 Show() 会让 Win32 随机指派其它顶层窗口当 Owner，
+        ' 造成 Z 序错乱、主窗体最小化时不跟随最小化、关闭后重开绑定漂移。
+        If 有主窗体 AndAlso Not ReferenceEquals(Owner, 主窗体) Then Owner = 主窗体
+        If Not Visible Then
+            ' 首次 Load 已居中；从 Hide 恢复时仅在位置出屏时重新居中，保留用户手动摆放的位置。
+            If 有主窗体 AndAlso
+               Not 窗口绑定定位.中心点在工作区内(Bounds, Screen.AllScreens.Select(Function(s) s.WorkingArea).ToArray()) Then
+                Location = Me.居中于(主窗体.Bounds)
+            End If
+            If 有主窗体 Then Show(主窗体) Else Show()
+        End If
         ' 首次打开由 Shown 消费目标页面，后续从隐藏状态恢复时在这里定位。
         If 首次显示完成 Then 应用待选中页()
         Activate()
@@ -158,6 +173,44 @@ Public Class Form设置
         刷新扩展设置页()
         待选中页索引 = ModernTabListControl1.Items.ToList().FindIndex(Function(项) 项.BoundControl Is AI字幕页面)
         打开并定位()
+    End Sub
+
+    ''' <summary>启动时缺少 FFmpeg 核心：以模态方式弹出设置窗口并直接定位到 FFmpeg 核心页做启动引导。
+    ''' 用户成功绑定（或恢复自动）后返回 OK，关闭窗口/取消返回 Cancel。</summary>
+    Friend Function 显示FFmpeg核心启动引导(错误说明 As String) As DialogResult
+        启动引导模式 = True
+        FFmpeg核心页面.开始启动引导(错误说明)
+        Dim 原标题 = Text
+        Text = "FFmpeg 核心 - 启动引导"
+        AddHandler FFmpeg核心页面.启动引导完成, AddressOf FFmpeg核心页面_启动引导完成
+        Try
+            ' 启动引导没有用户上一次拉大的设置窗口尺寸可用；按内核页的最小可用宽度放宽，
+            ' 避免 800×500 默认尺寸下目录行、提示文案与列表被右侧/底部裁掉。
+            ' ClientSize 是设备像素，先把逻辑目标尺寸按当前窗口 DPI 换算，否则 150% 缩放下
+            ' 默认 784×600 逻辑窗口会被误认为已大于 980×640 而跳过放大。
+            Dim 缩放 = Math.Max(1.0, DeviceDpi / 96.0)
+            Dim 目标宽 = CInt(Math.Ceiling(980 * 缩放))
+            Dim 目标高 = CInt(Math.Ceiling(640 * 缩放))
+            If ClientSize.Width < 目标宽 OrElse ClientSize.Height < 目标高 Then
+                ClientSize = New Size(Math.Max(ClientSize.Width, 目标宽), Math.Max(ClientSize.Height, 目标高))
+            End If
+            刷新扩展设置页()
+            待选中页索引 = ModernTabListControl1.Items.ToList().FindIndex(Function(项) 项.BoundControl Is FFmpeg核心页面)
+            Dim 主窗体 = Form1.当前主窗体
+            If 主窗体 IsNot Nothing AndAlso Not 主窗体.IsDisposed Then
+                If Not ReferenceEquals(Owner, 主窗体) Then Owner = 主窗体
+                Return ShowDialog(主窗体)
+            End If
+            Return ShowDialog()
+        Finally
+            Text = 原标题
+            RemoveHandler FFmpeg核心页面.启动引导完成, AddressOf FFmpeg核心页面_启动引导完成
+        End Try
+    End Function
+
+    Private Sub FFmpeg核心页面_启动引导完成(sender As Object, e As EventArgs)
+        If Not 启动引导模式 OrElse Not Visible Then Return
+        DialogResult = DialogResult.OK
     End Sub
 
     Private Sub 应用待选中页()
@@ -220,6 +273,11 @@ Public Class Form设置
     End Sub
 
     Private Sub Form设置_FormClosing(sender As Object, e As FormClosingEventArgs) Handles Me.FormClosing
+        If 启动引导模式 Then
+            ' 启动引导是一次性模态对话框，关闭即取消并退出本次启动，不沿用常驻设置窗口的隐藏逻辑。
+            If DialogResult = DialogResult.None Then DialogResult = DialogResult.Cancel
+            Return
+        End If
         If e.CloseReason = CloseReason.UserClosing Then
             e.Cancel = True
             Hide()

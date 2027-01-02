@@ -24,6 +24,10 @@
           Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="'$(SkipNativeRuntime)' != 'true'" />
     <None Include="..\FFF.Native\x64\$(Configuration)\FFF.Native.dll" Link="FFF.Native.dll"
           CopyToOutputDirectory="PreserveNewest" Condition="'$(SkipNativeRuntime)' != 'true'" />
+    <!-- FFmpeg 核心管理回归通过独立探针执行全格式能力检测。 -->
+    <None Include="..\build\$(Configuration)\FFF.RuntimeProbe.exe" Link="FFF.RuntimeProbe.exe"
+          CopyToOutputDirectory="PreserveNewest"
+          Condition="'$(SkipNativeRuntime)' != 'true' and Exists('..\build\$(Configuration)\FFF.RuntimeProbe.exe')" />
     <!-- 关联回归用 Raw格式.X3F可用 判断随包 LibRaw 的能力位；测试进程必须能加载同一份 DLL。 -->
     <None Include="..\third_party\libraw\bin\x64\libraw.dll" Link="libraw.dll"
           Condition="'$(SkipNativeRuntime)' != 'true' and Exists('..\third_party\libraw\bin\x64\libraw.dll')"

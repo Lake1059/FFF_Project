@@ -3,15 +3,12 @@ Imports System.Threading.Tasks
 
 Public Class Form播放列表
 
-    <Runtime.InteropServices.DllImport("user32.dll")>
-    Private Shared Function GetDpiForWindow(hwnd As IntPtr) As UInteger
-    End Function
-
     Private 列表数据 As 播放列表
     Private 播放请求 As Action(Of Integer)
     Private 当前媒体路径提供器 As Func(Of String)
     Private 显示项目 As New List(Of 播放列表项)()
     Private 正在刷新 As Boolean
+    Private 列宽校准已排队 As Boolean
 
     Friend Sub 连接(数据 As 播放列表, 请求播放 As Action(Of Integer), 当前媒体路径 As Func(Of String))
         ArgumentNullException.ThrowIfNull(数据)
@@ -25,15 +22,36 @@ Public Class Form播放列表
         刷新列表()
     End Sub
 
+    Private Const 跟随贴靠容差像素 As Integer = 8
+    Private 已绑定移动宿主 As Form
+    Private 正在同步贴靠位置 As Boolean
+    Private 跟随宿主贴靠 As Boolean = True
+
     Friend Sub 显示窗口(宿主 As Form)
-        更新出现位置(宿主)
-        If Not Visible Then
-            If 宿主 Is Nothing Then Show() Else Show(宿主)
-            更新出现位置(宿主)
-        Else
-            Activate()
-            BringToFront()
+        If 宿主 Is Nothing OrElse 宿主.IsDisposed Then
+            If Not Visible Then Show() Else Activate() : BringToFront()
+            Return
         End If
+
+        绑定移动宿主(宿主)
+        If Not Visible Then
+            ' 从隐藏状态重新打开：按当前主窗体位置计算初始贴靠/居中位置，并以 Show(宿主) 固定 Owner。
+            跟随宿主贴靠 = True
+            应用程序化位置(Sub() 更新出现位置(宿主))
+            Show(宿主)
+        Else
+            ' 窗口已经显示时点击按钮只把它带到前面，不再强行拉回贴靠位。
+            If Not ReferenceEquals(Owner, 宿主) Then Owner = 宿主
+            If 跟随宿主贴靠 Then
+                应用跟随位置(宿主)
+            ElseIf Not 窗口绑定定位.中心点在工作区内(Bounds, Screen.AllScreens.Select(Function(s) s.WorkingArea).ToArray()) Then
+                ' 用户摆过的位置若已完全移出工作区，回收到贴靠位并恢复跟随。
+                跟随宿主贴靠 = True
+                应用程序化位置(Sub() 更新出现位置(宿主))
+            End If
+        End If
+        Activate()
+        BringToFront()
     End Sub
 
     Friend Sub 应用字体(fontName As String)
@@ -41,7 +59,11 @@ Public Class Form播放列表
     End Sub
 
     Private Sub Form播放列表_Load(sender As Object, e As EventArgs) Handles Me.Load
-        Form1.ThisIsYourWindow1.Attach(Me)
+        Dim 主窗体 = Form1.当前主窗体
+        If 主窗体 IsNot Nothing AndAlso Not 主窗体.IsDisposed Then
+            主窗体.ThisIsYourWindow1.Attach(Me)
+            Icon = 主窗体.Icon
+        End If
         AllowDrop = True
         ModernPanel1.AllowDrop = True
         Panel1.AllowDrop = True
@@ -51,6 +73,7 @@ Public Class Form播放列表
         更新列表列宽()
         MCB_播放模式.SelectedIndex = 播放模式到选项(If(列表数据?.播放模式, 列表播放模式.顺序播放))
         应用字体(设置.实例对象.字体)
+        AddHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
     End Sub
 
     Private Sub UltraDetailListView1_SizeChanged(sender As Object, e As EventArgs) Handles UltraDetailListView1.SizeChanged
@@ -58,27 +81,62 @@ Public Class Form播放列表
     End Sub
 
     Private Sub Form播放列表_DpiChanged(sender As Object, e As DpiChangedEventArgs) Handles Me.DpiChanged
-        If IsHandleCreated Then BeginInvoke(AddressOf 更新列表列宽)
+        请求列宽校准()
+    End Sub
+
+    Private Sub UI倍率变化(sender As Object, e As EventArgs)
+        请求列宽校准()
+    End Sub
+
+    Private Sub 请求列宽校准()
+        If IsDisposed OrElse Not IsHandleCreated OrElse 列宽校准已排队 Then Return
+        列宽校准已排队 = True
+        Try
+            BeginInvoke(Sub()
+                            列宽校准已排队 = False
+                            If IsDisposed Then Return
+                            更新列表列宽()
+                        End Sub)
+        Catch ex As InvalidOperationException
+            列宽校准已排队 = False
+        End Try
     End Sub
 
     Private Sub 更新列表列宽()
-        If UltraDetailListView1.Columns.Count = 0 OrElse UltraDetailListView1.ClientSize.Width <= 0 Then Return
-        Dim DPI = Math.Max(1, UltraDetailListView1.DeviceDpi)
-        If UltraDetailListView1.IsHandleCreated Then
-            Dim 窗口DPI = CInt(GetDpiForWindow(UltraDetailListView1.Handle))
-            If 窗口DPI > 0 Then DPI = 窗口DPI
-        End If
+        If UltraDetailListView1.Columns.Count = 0 OrElse UltraDetailListView1.DeviceLayout.Width <= 0 Then Return
+        Dim dpi = Math.Max(1, LakeUI.D3D_D2DInterop.GetCurrentDpi(UltraDetailListView1))
+        Dim scale = CSng(dpi) / 96.0F * LakeUI.GlobalOptions.UIScale
         UltraDetailListView1.Columns(0).Width = 计算列表列宽(
-            UltraDetailListView1.ClientSize.Width, UltraDetailListView1.Padding.Horizontal,
-            UltraDetailListView1.BorderSize, UltraDetailListView1.BorderRadius, DPI)
+            UltraDetailListView1.DeviceLayout.Width, UltraDetailListView1.DeviceLayout.Padding.Horizontal,
+            UltraDetailListView1.BorderSize, UltraDetailListView1.BorderRadius,
+            UltraDetailListView1.ScrollBarWidth, scale)
     End Sub
 
+    ''' <summary>
+    ''' 按 LakeUI UltraDetailListView 的设备像素口径计算唯一列表列的宽度：
+    ''' 从内容区（客户区宽度 - 两侧 Dpi(边框宽度) - 水平内边距）中扣除竖向滚动条占位
+    ''' （滚动条宽度 + max(边框内缩, Dpi(圆角半径)\2) + TrackRect 命中边距 - 边框内缩），
+    ''' 使选中/悬停高亮恰好铺满滚动条左侧的可视区域且不触发横向滚动条。
+    ''' </summary>
     Friend Shared Function 计算列表列宽(客户区宽度 As Integer, 水平内边距 As Integer,
-                                  边框宽度 As Integer, 圆角半径 As Integer, DPI As Integer) As Integer
-        If DPI <= 0 Then Throw New ArgumentOutOfRangeException(NameOf(DPI))
-        Dim DPI比例 = CSng(DPI) / 96.0F
-        Dim 边界内缩 = CInt(Math.Max(边框宽度 * DPI比例, 圆角半径 * DPI比例 / 2.0F))
-        Return Math.Max(1, 客户区宽度 - 水平内边距 - 边界内缩 * 2)
+                                  边框宽度 As Integer, 圆角半径 As Integer,
+                                  滚动条宽度 As Integer, 有效缩放比例 As Single) As Integer
+        If Not Single.IsFinite(有效缩放比例) OrElse 有效缩放比例 <= 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(有效缩放比例))
+        End If
+        If 客户区宽度 < 0 OrElse 水平内边距 < 0 OrElse 边框宽度 < 0 OrElse
+           圆角半径 < 0 OrElse 滚动条宽度 < 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(客户区宽度), "布局尺寸不能为负数。")
+        End If
+        Dim 边框内缩 = CInt(边框宽度 * 有效缩放比例)
+        Dim 内容宽度 = 客户区宽度 - 边框内缩 * 2 - 水平内边距
+        Dim 滚动条像素宽度 = CInt(滚动条宽度 * 有效缩放比例)
+        Dim 滚动条内缩 = Math.Max(边框内缩, CInt(圆角半径 * 有效缩放比例) \ 2)
+        ' D3D_ScrollBarRenderer.ComputeLayout 把 VisualLeft 放在 containerW - 滚动条宽度 - 滚动条内缩 - Margin，
+        ' UltraDetailListView.获取垂直滚动条占位宽度 = DeviceLayout.Width - 边框内缩 - VisualLeft。
+        Dim 滚动条占位 = If(滚动条像素宽度 > 0,
+                           滚动条像素宽度 + 滚动条内缩 + LakeUI.D3D_ScrollBarRenderer.Margin - 边框内缩, 0)
+        Return Math.Max(1, 内容宽度 - 滚动条占位)
     End Function
 
     Private Sub 列表数据_列表变化(sender As Object, e As EventArgs)
@@ -271,12 +329,71 @@ Public Class Form播放列表
     Private Sub 更新出现位置(宿主 As Form)
         If 宿主 Is Nothing OrElse 宿主.IsDisposed Then Return
         StartPosition = FormStartPosition.Manual
-        If 宿主.WindowState = FormWindowState.Maximized OrElse Form1.ThisIsYourWindow1.IsFullScreen(宿主) Then
-            Bounds = 计算居中显示边界(宿主.Bounds, Width, MinimumSize.Height)
-        Else
-            Bounds = 计算普通窗口边界(宿主.Bounds, Width, MinimumSize.Height,
-                                     Screen.FromControl(宿主).WorkingArea)
-        End If
+        Dim 最大化或全屏 = 宿主最大化或全屏(宿主)
+        Bounds = 计算贴靠目标边界(宿主.Bounds, Width, MinimumSize.Height, 最大化或全屏,
+                                  Screen.FromControl(宿主).WorkingArea)
+    End Sub
+
+    Private Function 宿主最大化或全屏(宿主 As Form) As Boolean
+        Dim 主窗体界面 = TryCast(宿主, Form1)
+        Return 宿主.WindowState = FormWindowState.Maximized OrElse
+               (主窗体界面 IsNot Nothing AndAlso 主窗体界面.ThisIsYourWindow1.IsFullScreen(宿主))
+    End Function
+
+    Private Function 计算当前贴靠目标位置(宿主 As Form) As Point
+        Dim 最大化或全屏 = 宿主最大化或全屏(宿主)
+        Return 计算贴靠目标边界(宿主.Bounds, Width, MinimumSize.Height, 最大化或全屏,
+                                Screen.FromControl(宿主).WorkingArea).Location
+    End Function
+
+    Friend Shared Function 计算贴靠目标边界(宿主边界 As Rectangle, 窗口宽度 As Integer, 最小窗口高度 As Integer,
+                                      最大化或全屏 As Boolean, 屏幕工作区 As Rectangle) As Rectangle
+        If 最大化或全屏 Then Return 计算居中显示边界(宿主边界, 窗口宽度, 最小窗口高度)
+        Return 计算普通窗口边界(宿主边界, 窗口宽度, 最小窗口高度, 屏幕工作区)
+    End Function
+
+    Private Sub 应用程序化位置(应用动作 As Action)
+        正在同步贴靠位置 = True
+        Try
+            应用动作()
+        Finally
+            正在同步贴靠位置 = False
+        End Try
+    End Sub
+
+    Private Sub 应用跟随位置(宿主 As Form)
+        If 宿主 Is Nothing OrElse 宿主.IsDisposed OrElse 宿主.WindowState = FormWindowState.Minimized Then Return
+        Dim 目标 = 计算当前贴靠目标位置(宿主)
+        If Location = 目标 Then Return
+        应用程序化位置(Sub() Location = 目标)
+    End Sub
+
+    Private Sub 绑定移动宿主(宿主 As Form)
+        If ReferenceEquals(已绑定移动宿主, 宿主) Then Return
+        解绑移动宿主()
+        已绑定移动宿主 = 宿主
+        AddHandler 已绑定移动宿主.LocationChanged, AddressOf 宿主位置变化
+    End Sub
+
+    Private Sub 解绑移动宿主()
+        If 已绑定移动宿主 Is Nothing Then Return
+        RemoveHandler 已绑定移动宿主.LocationChanged, AddressOf 宿主位置变化
+        已绑定移动宿主 = Nothing
+    End Sub
+
+    Private Sub 宿主位置变化(sender As Object, e As EventArgs)
+        If Not Visible OrElse Not 跟随宿主贴靠 OrElse 正在同步贴靠位置 Then Return
+        If 已绑定移动宿主 Is Nothing OrElse 已绑定移动宿主.IsDisposed OrElse
+           已绑定移动宿主.WindowState = FormWindowState.Minimized Then Return
+        ' 主窗体移动时贴靠中的播放列表平移跟随（只改位置不改用户已调好的尺寸）。
+        应用跟随位置(已绑定移动宿主)
+    End Sub
+
+    Private Sub Form播放列表_LocationChanged(sender As Object, e As EventArgs) Handles Me.LocationChanged
+        If 正在同步贴靠位置 OrElse Not Visible OrElse 已绑定移动宿主 Is Nothing OrElse
+           已绑定移动宿主.IsDisposed OrElse 已绑定移动宿主.WindowState = FormWindowState.Minimized Then Return
+        ' 用户把播放列表拖离贴靠位后解除自动跟随；拖回贴靠位附近（容差内）则恢复跟随。
+        跟随宿主贴靠 = 窗口绑定定位.处于贴靠容差内(Location, 计算当前贴靠目标位置(已绑定移动宿主), 跟随贴靠容差像素)
     End Sub
 
     Friend Shared Function 计算普通窗口边界(宿主边界 As Rectangle, 窗口宽度 As Integer, 最小窗口高度 As Integer,
@@ -341,6 +458,8 @@ Public Class Form播放列表
     End Sub
 
     Private Sub Form播放列表_FormClosed(sender As Object, e As FormClosedEventArgs) Handles Me.FormClosed
+        解绑移动宿主()
+        RemoveHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
         If 列表数据 IsNot Nothing Then RemoveHandler 列表数据.列表变化, AddressOf 列表数据_列表变化
     End Sub
 End Class

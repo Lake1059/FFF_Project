@@ -55,6 +55,7 @@ Partial Class Form设置_音乐与歌词
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MB_重置歌词字体样式)
         Panel1.Controls.Add(JustEmptyControl2)

@@ -23,6 +23,7 @@ Namespace My
         Friend Shared 启动CPU放置已启用 As Boolean = False
 
         Private Sub MyApplication_Startup(sender As Object, e As StartupEventArgs) Handles Me.Startup
+            原生运行库自解包.确保原生运行库已就绪()
             启动期CPU放置开始()
             启动期拉高优先级()
             启动期预取大件()

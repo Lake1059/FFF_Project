@@ -42,6 +42,7 @@ enum class FFF3FPHdrFormat : std::uint32_t {
     // Reserved legacy ABI slot. Never produced; do not assign a format meaning.
     ReservedHdrFormat4 = 4,
     HdrVivid = 5,
+    Smpte2094App5 = 6,  // ST 2094-50 Application #5 (Eclipsa Video / AGTM)
 };
 
 enum class FFF3FPHdrCompatibility : std::uint32_t {
@@ -63,6 +64,7 @@ enum class FFF3FPHdrProcessingPath : std::uint32_t {
     ReservedHdrPath5 = 5,
     HdrVividDynamic = 6,
     ExternalDynamic = 7,
+    Smpte2094App5Dynamic = 8,
 };
 
 // Reserved legacy ABI (values retained, never produced): the player does not
@@ -489,24 +491,48 @@ struct FFF3FPSnapshot {
     // discarded by skip_frame never reach QueueVideoFrame and therefore never enter
     // decodedVideoFrames.
     //   decodeSkipRung   - 0 = decode all (AVDISCARD_DEFAULT)
-    //                      1 = decode non-reference frames only (AVDISCARD_NONREF)
-    //                      2 = decode keyframes only (AVDISCARD_NONKEY)
+    //                      1 = drop non-reference frames, keep keyframes + reference
+    //                          frames (AVDISCARD_NONREF)
+    //                      2 = keyframes only (AVDISCARD_NONKEY), allowed at 4x-5x
     //   decodeSkipReason - bit 0 = confirmed decode bottleneck,
     //                      bit 1 = confirmed presentation bottleneck,
-    //                      0 while no skip is active. A pause/seek temporarily applies
-    //                      DEFAULT, so the rung reads 0 even though the remembered
-    //                      policy survives for the resume tick.
+    //                      0 while no skip is active. Software decoding only activates
+    //                      this ladder after the look-ahead pool, placement, worker
+    //                      ladder and priority overlay are exhausted; hardware decoding
+    //                      has no such software extension path. A pause/seek temporarily
+    //                      applies DEFAULT, so the rung reads 0 even though the remembered
+    //                      policy survives for the resume tick. Three healthy windows
+    //                      step one rung back so a transient pressure can recover.
     // Appended at the end for the offset reason above.
     std::uint32_t decodeSkipRung;
     std::uint32_t decodeSkipReason;
+    // ST 2094-40 application_version of the HDR10+ payload in force (0 = early
+    // edition, 1 = deployed HDR10+ payload; CTA-861-H sets 1). 0xFF when the
+    // frame has no HDR10+ metadata (SDR/HLG/Vivid/injected tables).
+    std::uint32_t dynamicMetadataApplicationVersion;
+    // Snapshot version 26 tail: actual ST 2094-40 tone-mapping state uploaded
+    // to the pixel shader on the latest rendered frame (0 when static fallback
+    // is in force, regardless of whether HDR10+ metadata was parsed).
+    std::uint32_t dynamicToneMappingFlags;
+    std::uint32_t dynamicWindowTargetPeakNits;  // window 0 curve peak TP_w, cd/m^2
 };
+
+// Bit values of FFF3FPSnapshot::dynamicToneMappingFlags.
+#define FFF3FP_DYNAMIC_TONE_CURVE_APPLIED          0x1u  // Annex B curve drove the shader
+#define FFF3FP_DYNAMIC_TONE_LOCAL_WINDOWS          0x2u  // local windows 1/2 combined per pixel
+#define FFF3FP_DYNAMIC_TONE_TARGETED_ACTUAL_PEAK   0x4u  // targeted actual-peak table shaped TP_w
+#define FFF3FP_DYNAMIC_TONE_MASTERING_ACTUAL_PEAK  0x8u  // mastering actual-peak table used (B.3/B.5)
+#define FFF3FP_DYNAMIC_TONE_SATURATION             0x10u // B.5 colour saturation mapping active
+#define FFF3FP_DYNAMIC_TONE_ELLIPSE                0x20u // elliptical pixel selector active
+#define FFF3FP_DYNAMIC_TONE_HDR_OUTPUT             0x40u // mapping applied on scRGB/HDR10 output
+#define FFF3FP_DYNAMIC_TONE_2094_50                0x80u // ST 2094-50 App #5 headroom-adaptive mapping
 // Layout teeth. FFF3FPSnapshot is read by fixed offset from the VB/C# hosts and from
 // the probes, which is why it is append-only; that rule is unenforceable until the
 // offsets are pinned, so an insertion in the middle breaks the build here instead of
 // shifting a host's view of the struct at runtime.
 // Values below were measured by compiling a probe against this header (cl /std:c++20,
 // offsetof/sizeof printed) -- not derived from a field table.
-static_assert(sizeof(FFF3FPSnapshot) == 616,
+static_assert(sizeof(FFF3FPSnapshot) == 624,
     "FFF3FPSnapshot size changed: hosts and probes read it by fixed offset");
 static_assert(offsetof(FFF3FPSnapshot, externalAudioOffset100ns) == 88, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, iamfActive) == 364, "offset pin");
@@ -544,6 +570,9 @@ static_assert(offsetof(FFF3FPSnapshot, audioPassthroughCodec) == 600, "offset pi
 // left after audioPassthroughCodec, so 608 -> 616 rather than 608 -> 620.
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipRung) == 604, "offset pin");
 static_assert(offsetof(FFF3FPSnapshot, decodeSkipReason) == 608, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, dynamicMetadataApplicationVersion) == 612, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, dynamicToneMappingFlags) == 616, "offset pin");
+static_assert(offsetof(FFF3FPSnapshot, dynamicWindowTargetPeakNits) == 620, "offset pin");
 
 
 struct FFF3FPAudioPeakLevels {
@@ -562,10 +591,9 @@ struct FFF3FPAudioPeakLevels {
 // It exists because two claims about the ST 2094 paths were previously only checkable by
 // reading the shader gate:
 //   * whether the per-window curve actually shaped the frame just drawn
-//     (dynamicCurveFrames* -- under MapToHdr the renderer deliberately does not
-//     map the injected curve (see the useDynamicCurve gate in DrawCachedVideo),
-//     so "hdrProcessingPath = ...Dynamic" alone cannot tell a host which of the
-//     two mechanisms ran);
+//     (dynamicCurveFrames* and FFF3FPSnapshot::dynamicToneMappingFlags -- the
+//     ST 2094-40 Annex B curve now runs on SDR, MapToHdr scRGB and HDR10 PQ
+//     outputs whenever PQ input and a usable curve are present);
 //   * whether the per-frame display signaling actually reached DXGI, and how often the
 //     change gate suppressed it (setHdrMetaData* / lastSignaled*).
 struct FFF3FPHdrSignalDiagnostics {
@@ -1149,6 +1177,17 @@ FFF3FP_API FFFResult FFF3FP_SetVrrConfig(FFF3FPHandle player,
 // the eye when it works and invisible when it does not; the two numbers that decide its
 // behaviour (the panel refresh rate, and whether the grid has been calibrated yet) were
 // previously only assertable from inside the renderer.
+// Read-only VRR state classification, reported on FFF3FPPresentPacingStatus::vrrState.
+// The capability gate rejects only an explicit possible=0; an unknown capability stays
+// fail-open and is reported as FFF3FP_VRR_STATE_UNKNOWN so the missing evidence stays
+// visible instead of being mistaken for a supported panel.
+enum FFF3FPVrrState {
+    FFF3FP_VRR_STATE_UNSUPPORTED = 0, // panel reports possible=0: explicitly not VRR-capable
+    FFF3FP_VRR_STATE_OS_OFF = 1,      // panel supports it, but the Windows variable-refresh toggle is off
+    FFF3FP_VRR_STATE_DRIVER_OFF = 2,  // OS on/unknown, but the driver has not requested/enabled VRR
+    FFF3FP_VRR_STATE_ACTIVE = 3,      // driver enabled and the panel reports in VRR mode
+    FFF3FP_VRR_STATE_UNKNOWN = 4      // no capability source readable; fail-open, evidence missing
+};
 struct FFF3FPPresentPacingStatus {
     std::uint32_t size;
     std::uint32_t version; // == PlayerApiVersion
@@ -1214,7 +1253,12 @@ struct FFF3FPPresentPacingStatus {
     // It is what makes the two hold readings above interpretable: a hold spanning k flips is
     // legitimate when k-1 of them are in here, and a hitch when this counter says otherwise.
     std::uint64_t neverCompositedPresents;
+    // FFF3FPVrrState classification of the current VRR capability/driver/OS state.
+    // Read-only diagnostic; does not by itself switch the present path.
+    std::uint32_t vrrState;
 };
+static_assert(sizeof(FFF3FPPresentPacingStatus) == 88,
+    "FFF3FPPresentPacingStatus layout changed: mirror it in 原生呈现节律状态");
 FFF3FP_API FFFResult FFF3FP_GetPresentPacingStatus(FFF3FPHandle player,
     FFF3FPPresentPacingStatus* status) noexcept;
 FFF3FP_API FFFResult FFF3FP_SetOutputWindow(FFF3FPHandle player, void* outputWindow) noexcept;
@@ -1497,6 +1541,13 @@ FFF3FP_API FFFResult FFF3FP_ProbeSubtitleStreams(const char* localPathUtf8,
     char* outputUtf8, std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 FFF3FP_API FFFResult FFF3FP_GetLastError(FFF3FPHandle player, char* outputUtf8,
     std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
+// In-memory diagnostics recorded during the current playback (newline-separated
+// UTF-8, e.g. one-shot notices when frames leave the D3D12 decoder-surface
+// direct path). Never written to disk; cleared whenever a new media starts
+// opening. Same two-call buffer contract as FFF3FP_GetLastError; an empty
+// string with Success means nothing was recorded.
+FFF3FP_API FFFResult FFF3FP_GetDiagnosticNotices(FFF3FPHandle player, char* outputUtf8,
+    std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept;
 // Render-target diagnostics. RenderTargetInfo reports the
 // current swapchain/client/destination sizes (for App-side overlay positioning
 // and pixel-probe coordinate mapping).
@@ -1526,10 +1577,16 @@ FFF3FP_API FFFResult FFF3FP_GetVideoRenderBackend(FFF3FPHandle player, std::uint
 // includes backend-owned resources, not the decoder pool or Direct2D internals.
 struct FFF3FPVideoRenderDiagnostics {
     std::uint32_t size;
-    std::uint32_t version; // == 21
+    std::uint32_t version; // in: 20 or 21; out: 21
     std::uint32_t requestedBackend;
     std::uint32_t activeBackend;
     std::int32_t backendFallbackHresult;
+    // Out on D3D12 (0 on other backends): direct-sampling telemetry.
+    // bit 0 = picture uploaded for direct decoder-surface sampling;
+    // bit 1 = last draw sampled the direct surface;
+    // bits 8..15 = skip reason when bit 0 is 0 (1=env disabled, 2=geometry,
+    // 3=bridge needs internal copy, 4=CPU planes, 5=aux layer, 6=draw fallback,
+    // 7=CPU / non-D3D12VA frame).
     std::uint32_t reserved;
     std::uint64_t nativeVideoDraws;
     std::uint64_t nativeScalePasses;
@@ -1585,7 +1642,8 @@ FFF3FP_API FFFResult FFF3FP_Redraw(FFF3FPHandle player) noexcept;
 //   maxScl           linearized RGB maximum, 0..1 (nits = value * 10000)
 //   averageMaxRgb    linearized RGB average, 0..1
 //   kneePointX/Y     0..1; kneePointX may be 0 for "no linear segment"
-//   curveAnchors     numAnchors intermediate anchor values, ascending, 0..1
+//   curveAnchors     numAnchors Bezier control-point values (0..15), non-decreasing
+//                    in 0..1 from P0=0 (0 anchors = straight line knee -> (1,1))
 //   targetedDisplayNits  the content's targeted display peak, in cd/m^2
 //
 // Each entry carries up to three processing windows (ST 2094-40's range), so a
@@ -1809,7 +1867,7 @@ enum class FFF3FPDynamicMetadataKind : std::uint32_t {
     None = 0,        // only meaningful to FFF3FP_ClearDynamicMetadata: every kind
     Hdr10Plus = 1,   // payload: FFF3FPHdrDynamicMetadataEntry, version 1
     HdrVivid = 2,    // payload: FFF3FPHdrVividMetadataPayload, version 1
-    // Payload: FFF3FPColorTransformPayload, version 1. A caller-supplied
+    // Payload: FFF3FPColorTransformPayload, kindVersion 1 or 2. A caller-supplied
     // colour transform: one sampled 3-D lookup table plus one linear-light
     // matrix. Every field is generic colour-pipeline vocabulary; the kernel
     // never learns what produced the table.
@@ -1845,7 +1903,7 @@ struct FFF3FPDynamicMetadataPacket {
                              //     forward-compatible
     std::uint32_t version;     // must be 1
     std::uint32_t kind;        // FFF3FPDynamicMetadataKind
-    std::uint32_t kindVersion; // per-kind payload version, currently 1
+    std::uint32_t kindVersion; // per-kind payload version; kind 3 supports 1 and 2
     // First frame (inclusive) this packet applies to; same matching rule and
     // same key (snapshot.frameIndex) as the HDR10+ injection.
     std::int64_t frameIndex;
@@ -1896,14 +1954,20 @@ inline constexpr std::uint32_t kColorTransformLutResolution = 33;
 
 struct FFF3FPColorTransformPayload {
     std::uint32_t size;         // sizeof(FFF3FPColorTransformPayload)
-    std::uint32_t version;      // must be 1 (== packet kindVersion)
+    std::uint32_t version;      // 1 or 2 (== packet kindVersion)
     // Grid resolution of curveLut; must equal kColorTransformLutResolution.
     std::uint32_t lutResolution;
     // 0: the table replaces the source's component->RGB conversion -- its
     //    input axes are the three coded source components (Y/Cb/Cr for YUV
-    //    sources, R/G/B for RGB ones), its output is coded RGB.
+    //    sources, R/G/B for RGB ones), its output is coded RGB interpreted
+    //    using the source transfer and gamut.
     // 1: the table applies after the kernel's own conversion -- its input and
     //    output are both coded RGB.
+    // 2 (kindVersion 2 only): the input axes are the three coded source
+    //    components, and the output is already display-referred BT.709-coded
+    //    SDR RGB at a 100-nit reference. The kernel must not apply the source
+    //    transfer or gamut to these values. outputMatrix must be identity (or
+    //    all zero, which also means identity).
     std::uint32_t lutDomain;
     // Applied to the linear-light signal after transfer decoding, before gamut
     // conversion. All-zero = identity. Row-major (out = M * rgb).
@@ -2019,6 +2083,24 @@ FFF3FP_API FFFResult FFF3FP_CopyFrame(FFF3FPHandle player, void* pixels,
 // Rgba16Float. Lets a host label the file it just wrote without re-deriving it.
 FFF3FP_API FFFResult FFF3FP_GetLastCopyFrameBitDepth(FFF3FPHandle player,
     std::uint32_t* bitDepth) noexcept;
+
+// JPEG XL 10-bit HDR screenshot (Rec.2100 PQ over BT.2020, 4:4:4, lossless,
+// absolute PQ codes -- real HDR, no tone mapping). Appended after the readback
+// exports, so PlayerApiVersion is unchanged and hosts resolve this dynamically. Requires
+// an HDR-capable output chain (scRGB / HDR10) and a build with the static libjxl encoder;
+// returns NotSupported when either is absent. An SDR display of the same
+// content keeps using FFF3FP_CopyFrame(Bgra8).
+FFF3FP_API FFFResult FFF3FP_SaveScreenshotJxl(FFF3FPHandle player,
+    const char* pathUtf8) noexcept;
+// Additive two-call paired export. JXL uses the FP16 capture; PNG uses the
+// established CopyFrame(Bgra8) SDR compositor path (including scoped SDR
+// re-render for overlays/dynamic transforms). Both render the same cached video
+// frame while one device/present lock is held. Pass pngPixels=null to get
+// width/height and BufferTooSmall; a short capacity also returns BufferTooSmall
+// without writing pixels or creating the JXL file. Capacity is in bytes.
+FFF3FP_API FFFResult FFF3FP_SaveScreenshotJxlWithPng(FFF3FPHandle player,
+    const char* pathUtf8, void* pngPixels, std::uint32_t pngCapacity,
+    std::uint32_t* width, std::uint32_t* height) noexcept;
 
 // --- View rotation (quarter turns clockwise, 0..3) ---
 //
@@ -2160,21 +2242,27 @@ FFF3FP_API FFFResult FFF3FP_CopyStreamSideData(FFF3FPHandle player,
 // PlayerApiVersion is unchanged, hosts resolve this dynamically and degrade to
 // exactly today's behaviour when it is absent.
 //
-// What it is. Some sources carry a second video stream meant to be combined
-// with the base layer sample-by-sample before colour processing. This entry
-// point lets the host (which owns the out-of-tree module that understands the
-// format) ask for that combination without teaching the kernel anything about
-// the format: the request carries plain integers -- a residual centre, a right
-// shift and a maximum code value -- and the kernel applies
-//   combined = clamp(base + roundHalfAwayFromZero((aux - centre) / 2^shift),
-//                    0, max)
-// to the coded samples before the kind-3 table is sampled. The module derives
-// those numbers; the kernel only does generic integer arithmetic.
+// What it is. Some sources carry a second video stream whose samples refine
+// the base layer AFTER the format's own mapping. This entry point lets the
+// host (which owns the out-of-tree module that understands the format) ask for
+// that combination without teaching the kernel anything about the format:
+// the request carries plain numbers, and the kernel applies, per coded
+// component c of the upsampled auxiliary plane,
+//   r = code - nlqOffset[c]
+//   r == 0  -> residual 0
+//   else    -> sign(r) * ((|r| - 0.5) * nlqSlope[c] + nlqThreshold[c]),
+//              clamped in magnitude to nlqInMax[c]
+// then transforms the three residuals by yccToRgb and adds the result AFTER
+// the kind-3 table is sampled (the table already maps the base layer alone)
+// and BEFORE any transfer decode. Version 1 added a coded-domain residual
+// before the mapping; that order cannot represent a signal-domain residual
+// applied after the mapping and is no longer part of this ABI.
 //
-// Component order. v1 composes (luma, chroma U, chroma V) into the source's
-// three coded lanes in that order -- the planar and semi-planar layouts, where
-// that is the only sensible pairing. An RGB source has no such lanes, so a
-// request against one is treated as unpaired (see below) rather than guessed.
+// Component order. The auxiliary planes are sampled (luma, chroma U,
+// chroma V) against the source's three coded lanes in that order -- the planar
+// and semi-planar layouts, where that is the only sensible pairing. An RGB
+// source has no such lanes, so a request against one is treated as unpaired
+// (see below) rather than guessed.
 //
 // When it is off. No request has ever carried enabled != 0 => the second
 // stream is never opened, no packet is routed to it, and every existing path
@@ -2198,15 +2286,19 @@ struct FFF3FPAuxiliaryComposition {
     std::uint32_t version;          // FFF3FP_AUXILIARY_COMPOSITION_VERSION
     std::int64_t frameIndex;        // presentation index the request belongs to
     std::uint32_t enabled;          // 0 = skip this frame, nonzero = compose
-    std::uint32_t residualCenter;   // sample value that means "no residual"
-    std::int32_t residualShift;     // >0 shifts right (with rounding), <0 scales up
-    std::uint32_t maxValue;         // clamp ceiling in base-layer code units
+    std::uint32_t reserved;         // must be 0
+    std::uint32_t nlqValid[3];      // per component: 1 = apply the NLQ fields below
+    std::uint32_t nlqOffset[3];     // auxiliary code that means "no residual"
+    float nlqSlope[3];              // deadzone slope, already Q-normalized
+    float nlqThreshold[3];          // deadzone threshold, already Q-normalized
+    float nlqInMax[3];              // residual magnitude clamp, already Q-normalized
+    float yccToRgb[9];              // row-major matrix applied to the residuals
 };
-#define FFF3FP_AUXILIARY_COMPOSITION_VERSION 1u
+#define FFF3FP_AUXILIARY_COMPOSITION_VERSION 2u
 // The host mirrors this struct in managed code; a silent size drift is the one
 // failure both sides would otherwise accept.
-static_assert(sizeof(FFF3FPAuxiliaryComposition) == 32,
-    "FFF3FPAuxiliaryComposition is mirrored by the managed host and must stay 32 bytes");
+static_assert(sizeof(FFF3FPAuxiliaryComposition) == 120,
+    "FFF3FPAuxiliaryComposition is mirrored by the managed host and must stay 120 bytes");
 
 FFF3FP_API FFFResult FFF3FP_SetAuxiliaryComposition(FFF3FPHandle player,
     const FFF3FPAuxiliaryComposition* composition) noexcept;

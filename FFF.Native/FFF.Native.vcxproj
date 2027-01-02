@@ -71,7 +71,25 @@
     <!-- 未准备 libiamf 时禁用 IAMF；设置 FFF_FORCE_LIBIAMF=true 可要求构建时必须具备此功能。 -->
     <HaveLibiamf Condition="'$(HaveLibiamf)'=='' And Exists('$(LibiamfRoot)\include\IAMF_decoder.h') And Exists('$(LibiamfLibraryDirectory)\iamf.lib')">true</HaveLibiamf>
     <HaveLibiamf Condition="'$(HaveLibiamf)'==''">false</HaveLibiamf>
+    <!-- JPEG XL 10-bit HDR 截图产品（FFF3FP_SaveScreenshotJxl）。编码器静态链接自
+         third_party\libjxl（只含编码所需的 jxl/skcms/highway；盒压缩 brotli 路径已剔除，
+         见 tools\准备Libjxl.ps1）；缺失时该导出退化为 NotSupported，不阻塞其余功能。 -->
+    <LibjxlRoot>$(ProjectDir)..\third_party\libjxl</LibjxlRoot>
+    <LibjxlLibraryDirectory>$(LibjxlRoot)\lib\x64</LibjxlLibraryDirectory>
+    <LibjxlLibraryDirectory Condition="'$(Configuration)'=='Debug'">$(LibjxlRoot)\lib\x64\debug</LibjxlLibraryDirectory>
+    <HaveLibjxl Condition="'$(HaveLibjxl)'=='' And Exists('$(LibjxlRoot)\include\jxl\encode.h') And Exists('$(LibjxlLibraryDirectory)\jxl.lib')">true</HaveLibjxl>
+    <HaveLibjxl Condition="'$(HaveLibjxl)'==''">false</HaveLibjxl>
   </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Platform)'=='x64' And '$(HaveLibjxl)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>FFF_WITH_LIBJXL=1;JXL_STATIC_DEFINE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(LibjxlRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(LibjxlLibraryDirectory);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>jxl.lib;jxl_cms.lib;hwy.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -88,7 +106,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalLibraryDirectories>$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\debug\lib;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(LibjxlLibraryDirectory);$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\debug\lib;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>ass.lib;avcodec-63.lib;avformat-63.lib;avutil-61.lib;swresample-7.lib;swscale-10.lib;avfilter-12.lib;delayimp.lib;libraw.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;dxguid.lib;d2d1.lib;dwrite.lib;ole32.lib;runtimeobject.lib;propsys.lib;avrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>ass-9.dll;avcodec-63.dll;avformat-63.dll;avutil-61.dll;swresample-7.dll;swscale-10.dll;avfilter-12.dll;libraw.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
@@ -114,7 +132,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
-      <AdditionalLibraryDirectories>$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(LibjxlLibraryDirectory);$(ProjectDir)..\third_party\ffmpeg\lib\x64;$(LibRawRoot)\lib\x64;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>ass.lib;avcodec-63.lib;avformat-63.lib;avutil-61.lib;swresample-7.lib;swscale-10.lib;avfilter-12.lib;delayimp.lib;libraw.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;dxguid.lib;d2d1.lib;dwrite.lib;ole32.lib;runtimeobject.lib;propsys.lib;avrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>ass-9.dll;avcodec-63.dll;avformat-63.dll;avutil-61.dll;swresample-7.dll;swscale-10.dll;avfilter-12.dll;libraw.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
@@ -201,15 +219,19 @@
     <ClInclude Include="3FP\Hdr\HdrDynamicMetadata.h" />
     <ClInclude Include="3FP\Hdr\HdrMetadataParse.h" />
     <ClInclude Include="3FP\Hdr\HdrToneCurve.h" />
+    <ClInclude Include="3FP\Hdr\HdrApp5ToneMap.h" />
+    <ClInclude Include="3FP\Hdr\HdrVividToneMap.h" />
     <ClInclude Include="3FP\Render\ShaderBytecode.h" />
     <ClInclude Include="3FP\Render\CicpSupport.h" />
     <ClInclude Include="3FP\Render\SdrShaderBytecode.h" />
     <ClInclude Include="3FP\Render\SmtcController.h" />
     <ClInclude Include="3FP\Render\VideoRenderer.h" />
+    <ClInclude Include="3FP\Render\ColorMathCpu.h" />
+    <ClInclude Include="3FP\Render\ScreenshotToneMap.h" />
+    <ClInclude Include="3FP\Render\ScreenshotJxlEncoder.h" />
     <ClInclude Include="3FP\Render\VideoShaderSettings.h" />
     <ClInclude Include="3FP\Render\TimedTextStrokeStyle.h" />
     <ClInclude Include="3FP\Render\D3D12\D3D12VideoRenderer.h" />
-    <ClInclude Include="3FP\Render\D3D12\D3D12VideoProcessor.h" />
     <ClInclude Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.h" />
     <ClInclude Include="3FP\Render\D3D12\BackdropBlurBytecode.h" />
     <None Include="3FP\Render\D3D12\BackdropBlur.hlsl" />
@@ -221,6 +243,7 @@
     <ClInclude Include="3FR\Core\Session.h" />
     <ClInclude Include="3FR\Ffmpeg\VideoMuxer.h" />
     <ClInclude Include="Shared\Ffmpeg\SharedFileInput.h" />
+    <ClInclude Include="Shared\Ffmpeg\FfmpegRuntimeConfig.h" />
     <ClInclude Include="Shared\Ffmpeg\HttpMediaReader.h" />
     <ClInclude Include="Shared\Ffmpeg\IocpMediaReader.h" />
     <ClInclude Include="framework.h" />
@@ -268,11 +291,11 @@
     <ClCompile Include="3FP\Hdr\HdrProcessor.cpp" />
     <ClCompile Include="3FP\Hdr\HdrMetadataParse.cpp" />
     <ClCompile Include="3FP\Hdr\HdrToneCurve.cpp" />
+    <ClCompile Include="3FP\Hdr\HdrApp5ToneMap.cpp" />
+    <ClCompile Include="3FP\Hdr\HdrVividToneMap.cpp" />
     <ClCompile Include="3FP\Render\VideoRenderer.cpp" />
+    <ClCompile Include="3FP\Render\ScreenshotJxlEncoder.cpp" />
     <ClCompile Include="3FP\Render\D3D12\D3D12VideoRenderer.cpp" />
-    <ClCompile Include="3FP\Render\D3D12\D3D12VideoProcessor.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
     <ClCompile Include="3FP\Render\D3D12\NvidiaD3D12VideoBridge.cpp" />
     <ClCompile Include="3FP\Render\SmtcController.cpp" />
     <ClCompile Include="3FP\Render\NvidiaVideoExtensions.cpp" />

@@ -102,6 +102,13 @@ public:
         { return videoRenderer_.CopyFrame(pixels, capacity, width, height, layout, format); }
     std::uint32_t LastCopyFrameBitDepth() const noexcept
         { return videoRenderer_.FinalReadbackBitDepth(); }
+    /// JPEG XL 10-bit HDR screenshot (see FFF3FP_SaveScreenshotJxl).
+    FFFResult SaveScreenshotJxl(const char* pathUtf8) noexcept
+        { return videoRenderer_.SaveScreenshotJxl(pathUtf8); }
+    FFFResult SaveScreenshotJxlWithPng(const char* pathUtf8, void* pngPixels,
+        std::uint32_t pngCapacity, std::uint32_t& width, std::uint32_t& height) noexcept
+        { return videoRenderer_.SaveScreenshotJxlWithPng(pathUtf8, pngPixels,
+            pngCapacity, width, height); }
     FFFResult Play() noexcept;
     FFFResult Pause() noexcept;
     FFFResult DiscardAudioOutput() noexcept;
@@ -307,6 +314,10 @@ public:
     FFFResult RequestAuxiliaryMetadata(std::uint32_t enabled) noexcept;
     std::string MediaInfo() const;
     std::string LastError() const;
+    // In-memory diagnostics recorded during the current playback (newline
+    // separated UTF-8; e.g. direct decoder-surface fallback notices). Never
+    // written to disk; cleared whenever a new media starts opening.
+    std::string DiagnosticNotices() const;
     // Structural ICC profile report built at open from the decoded frame's side
     // data. Always returns a valid JSON document ({"status":"absent"} when the
     // media carries no usable side-data profile); mirrors MediaInfo()'s lock
@@ -318,6 +329,11 @@ private:
     enum class StepOperation {
         Frame,
         Keyframe
+    };
+    enum class KeyframeStepPlan {
+        Target,
+        Boundary,
+        Unavailable
     };
     bool Enqueue(Command command) noexcept;
     // Stamps the current timeline generation into the ASR tap and drops
@@ -377,6 +393,19 @@ private:
     FFFResult DoSeek(std::int64_t position100ns, std::int64_t targetFrame = -1,
         bool exact = true, bool restartNetworkInput = false,
         bool preferKeyframeByteSeek = false) noexcept;
+    // Unified two-tier landing policy for ordinary time seeks:
+    // keyframe is the default while playing; exact/reference-chain landing is
+    // allowed only when the target is covered by the retained GOP cache, or on a
+    // progressive H.264/HEVC decoder route that supports reference-only decode.
+    // Paused/ready/ended seeks and explicit frame/step APIs always stay exact.
+    bool TimeSeekAllowsReferenceLanding(std::int64_t position100ns) noexcept;
+    bool PacketCacheCoversSeekTarget(std::int64_t position100ns) noexcept;
+    // Single keyframe planner shared by StepKeyframe: fMP4 fragment table ->
+    // AV1 verified RAP table -> container keyframe index. A partial index is
+    // never treated as a conclusive boundary; DoStepKeyframe consumes the plan
+    // and owns the single DoSeek/decode/complete tail.
+    KeyframeStepPlan PlanKeyframeStep(std::int32_t direction,
+        std::int64_t currentTimestamp, std::int64_t& targetPosition100ns) noexcept;
     // Keyframe preview fast path: use the demuxer's keyframe entry byte offset
     // instead of asking av_seek_frame to find it again. This avoids re-reading
     // container cues/index on every preview. Returns false when the stream has
@@ -430,7 +459,10 @@ private:
     FFFResult RecreateAudioRenderer(const std::wstring& endpointId, bool exclusive,
         bool paused, std::string& error) noexcept;
     void SuspendAudioRenderer(bool releaseExclusive) noexcept;
-    FFFResult ResumeAudioRenderer() noexcept;
+    // announceFailure=false is the silent pure-audio endpoint retry: the first
+    // failure was already reported from Play(), repeated retries must not spam
+    // DeviceChanged / diagnostics every second while the endpoint stays busy.
+    FFFResult ResumeAudioRenderer(bool announceFailure = true) noexcept;
     bool RecoverAudioDevice() noexcept;
     bool RecoverVideoDevice() noexcept;
     FFFResult OpenFormat(const std::string& pathUtf8, AVFormatContext** format,
@@ -499,13 +531,28 @@ private:
     // Evaluates measured decode load and, when the decoder is the constraint, reopens
     // it at the next rung. Never descends.
     void EvaluateDecoderLoad() noexcept;
-    // Decode-skip ladder: 0 = AVDISCARD_DEFAULT, 1 = AVDISCARD_NONREF, 2 = AVDISCARD_NONKEY.
-    // A second consumer of the same per-tick load evidence, with its own 2 s window:
-    // when the decoder cannot keep the queue fed, or more than half of what it decodes
-    // is discarded at presentation, one rung is spent instead of a worker reopen. Strictly
-    // up-only: the rung survives rate changes, pauses and seeks; only a new media re-arms
-    // it. Runs for every decode mode, including hardware, where it saves
-    // presentation-pipeline work even if the GPU still decodes.
+    // Live worker ceiling for the adaptive thread ladder (shared by EvaluateDecoderLoad
+    // and the skip-ladder extension gate so both agree when thread growth is exhausted).
+    std::uint32_t SoftwareDecoderThreadCeiling() const noexcept;
+    // True only when the latest completed load windows proved the pressure could not be
+    // solved by the cheaper path, AND on software decode no software response (pool
+    // climb, placement spill, worker ladder, priority overlay) can still act or is
+    // still settling. Hardware decode has no software extension ladder, so its gate is
+    // the completed-window proof latch itself.
+    bool VideoSkipExtensionsExhausted() const noexcept;
+    // The structural half of the gate above (no proof yet): used by EvaluateDecoderLoad
+    // to decide when a completed window can count toward the extension proof.
+    bool SoftwareExtensionsMechanicallyExhausted() const noexcept;
+    // Starts the post-extension settling interval: the skip ladder restarts its window
+    // and keeps its rung until this deadline expires.
+    void HoldVideoSkipForExtension(std::int64_t now) noexcept;
+    // Decode-skip ladder: 0 = AVDISCARD_DEFAULT, 1 = AVDISCARD_NONREF (drop non-reference
+    // frames, keep keyframes + reference frames), 2 = AVDISCARD_NONKEY (keyframes only).
+    // Software decode escalates only after the pool/placement/thread/priority extensions
+    // are exhausted; hardware decode (no software extension ladder) must also pass the
+    // same multi-window proof before either route escalates on measured sync loss. Escalation
+    // needs two consecutive windows with decoded timeline behind the clock and presented
+    // frames actually late; three healthy windows give one rung back as a retry.
     void EvaluateVideoSkipRung() noexcept;
     // Writes videoSkipRung_ into the video decoder context. Worker-thread-only; takes
     // softwareVideoCodecMutex_ because the software-decode offload thread submits
@@ -605,9 +652,13 @@ private:
     struct AuxCompositionRequest {
         std::int64_t frameIndex;
         std::uint32_t enabled;
-        std::uint32_t residualCenter;
-        std::int32_t residualShift;
-        std::uint32_t maxValue;
+        std::uint32_t reserved;
+        std::uint32_t nlqValid[3];
+        std::uint32_t nlqOffset[3];
+        float nlqSlope[3];
+        float nlqThreshold[3];
+        float nlqInMax[3];
+        float yccToRgb[9];
     };
     // Opens the second video stream (software decode; the base layer keeps
     // whatever route it chose) when the host first asks for a composition.
@@ -682,6 +733,10 @@ private:
         bool terminal = false) noexcept;
     void Fail(FFFResult result, std::string message, const char* operation = nullptr) noexcept;
     void Emit(FFF3FPEvent eventType, const std::string& detailJson) const noexcept;
+    // One-shot per-playback diagnostic notice for session-level fallbacks
+    // (GPU->CPU decode, audio route fallback, memory degrade, auxiliary layer).
+    // Appends to the renderer's in-memory notice list; `bit` dedupes per playback.
+    void NoteSessionDiagnostic(std::uint32_t bit, const std::string& message) noexcept;
     void RebuildMediaInfo() noexcept;
     // Per-media frame-rate ceiling (Hz) for the renderer's flip-rate bound, computed
     // from the stream's container frame-rate fields at every open / media switch /
@@ -941,6 +996,10 @@ private:
     std::uint64_t ladderWindowUpload100ns_ = 0;
     std::uint64_t ladderWindowConvert100ns_ = 0;
     std::uint64_t ladderWindowDropped_ = 0;
+    // Late-presented frames at the start of the current load window. A window that
+    // still renders its frames late is not "solved" for extension proof/recovery even
+    // if decoded frame rate briefly touches the supply threshold.
+    std::uint64_t ladderWindowSyncLate_ = 0;
     // Current rung of the software look-ahead pool ladder: indexes SoftwarePoolBudgets
     // (128 MB / 4 frames at the floor, 2048 MB / 24 at the top). It climbs one rung per
     // pool-starved window and descends one rung after a run of healthy windows; the
@@ -963,10 +1022,6 @@ private:
     // the pump loop calls the evaluator thousands of times per second, so an
     // iteration-count guard (the earlier design) expired in milliseconds.
     std::int64_t ladderSettlingUntil100ns_ = 0;
-    // A software-pool rung move is being measured. While this deadline is in the
-    // future, EvaluateVideoSkipRung keeps its current rung and restarts its window;
-    // the pool is the first response to load and the skip ladder must not race it.
-    std::int64_t poolSettlingUntil100ns_ = 0;
     std::int32_t audioStream_;
     std::int32_t coverArtStream_;
     AVFrame* coverArtFrame_;
@@ -1119,7 +1174,18 @@ private:
     std::int64_t qpcFrequency_;
     std::int64_t seekTarget100ns_;
     std::int64_t seekTargetFrame_;
+    // Audio-only sessions have no video seek pass to consume seekTarget100ns_.
+    // The demuxer seek installs both fields; the pump clears the regular target
+    // immediately (keeping the input pump running), while this audio-only copy
+    // keeps dropping pre-roll frames until the first audio frame at/after the
+    // target arrives, then clears itself. Keeps PCM preroll trimming and the
+    // bitstream burst filter anchored on the requested position.
+    std::int64_t audioOnlySeekFilter100ns_ = -1;
     bool keyframeSeekPending_;
+    // Monotonic request sequence for SeekKeyframe: queued-but-not-yet-run calls
+    // carrying an older sequence are skipped instead of flushing and re-seeking
+    // in FIFO order (which steps position backwards through stale targets).
+    std::atomic<std::uint64_t> keyframeSeekRequestSeq_{0};
     // Coalesced seek pump: for repeated fast-forward/rewind, only the newest
     // absolute target is worth executing. Older queued targets and the
     // decode-to-target pass for them are abandoned instead of being replayed.
@@ -1220,16 +1286,41 @@ private:
     // the snapshot so the information layer can name the active skip.
     std::uint32_t videoSkipReason_ = 0;
     AVCodecContext* appliedSkipDecoder_ = nullptr;
-    std::uint32_t skipWindowIterations_ = 0;
-    std::uint32_t skipWindowStarvedIterations_ = 0;
     std::uint64_t skipWindowDecoded_ = 0;
     std::uint64_t skipWindowPresented_ = 0;
     std::uint64_t skipWindowDropped_ = 0;
     std::uint64_t skipWindowPipelineLate_ = 0;
+    std::uint64_t skipWindowSyncLate_ = 0;
     std::uint64_t skipWindowDecode100ns_ = 0;
     std::int64_t skipWindowStart100ns_ = 0;
-    std::int64_t skipWindowMaxEmpty100ns_ = 0;
-    std::int64_t skipEmptySince100ns_ = 0;
+    // Clock and decoded-frame PTS at the start of the skip window. PTS progress
+    // (not frame count) is what stays comparable across rungs: NONREF/NONKEY make
+    // consecutive decoded pictures farther apart in media time, so a correct
+    // skip still covers the same timeline with fewer queued frames.
+    std::int64_t skipWindowClock100ns_ = 0;
+    std::int64_t skipWindowVideoPosition100ns_ = 0;
+    bool skipWindowVideoPositionValid_ = false;
+    std::int64_t lastQueuedVideoPosition100ns_ = 0;
+    bool lastQueuedVideoPositionValid_ = false;
+    // Rendered pictures whose PTS was already past the late tolerance when they
+    // finally reached the screen. This covers the queue-empty failure mode where
+    // no newer picture exists to replace the late one, so the classic discard
+    // path never sees it.
+    std::uint64_t syncLatePresentedFrames_ = 0;
+    std::int64_t skipExtensionHoldUntil100ns_ = 0;
+    bool skipThreadClimbFailed_ = false;
+    // Last EvaluateDecoderLoad window judged the look-ahead pool verdict as "climb"
+    // and the pool still has a rung that can deepen the queue: the cheaper pool
+    // response is pending/available, so the skip ladder must wait for its result.
+    bool softwarePoolClimbPending_ = false;
+    // Consecutive completed load windows that found the decoder still missing demand
+    // with the load path unable to solve it: software extensions at their end state, or
+    // hardware decode with no extension ladder left.
+    std::uint32_t extensionProofWindows_ = 0;
+    // Latched when that proof completes (both software and hardware decode); any
+    // extension action, healthy window, pause, seek, rate change or media change
+    // clears it so the skip gate has to be re-earned.
+    bool extensionsConfirmed_ = false;
     std::uint32_t skipDeficitWindows_ = 0;
     std::uint32_t skipHealthyWindows_ = 0;
     // --- Adaptive presentation pacing (see the late branch of PresentVideoFrame) ---
@@ -1335,6 +1426,9 @@ private:
     // of the session so playback returns to the plain base-layer path.
     std::int32_t auxPairTimeouts_ = 0;
     bool auxPairWaitAbandoned_ = false;
+    // Per-playback bitmask for NoteSessionDiagnostic; cleared when a new media
+    // starts opening together with the renderer's diagnostic notice list.
+    std::atomic<std::uint32_t> noticedSessionBits_{0};
     // Frames this auxiliary track has produced since the stream was opened. The
     // presentation hold only engages after the first one: before that the queue
     // is empty because decoding has not started, not because a pair is late, and
@@ -1394,6 +1488,17 @@ private:
     // change. Everything that touches it runs on the session worker thread.
     static constexpr std::int64_t kAudioTargetBufferStep100ns = 300'000;
     std::int64_t audioTargetBuffer100ns_ = performance_.AudioInitial100ns();
+    // Any playback without a renderer (endpoint held by another process, or a
+    // device switch whose new endpoint is not ready yet) retries the renderer
+    // from PumpPlayback. Pure audio uses the same tick while keeping its wall
+    // clock, video keeps playing on the QPC clock and audio joins back when the
+    // endpoint becomes available. 0 = not armed yet; otherwise GetTickCount64()
+    // of the next attempt.
+    std::uint64_t audioRetryRendererTickMs_ = 0;
+    // True between announcing "audio unavailable" and the first successful
+    // rebuild, so repeated retries do not emit the same DeviceChanged notice.
+    bool audioUnavailableNoticeActive_ = false;
+    static constexpr std::uint64_t kAudioRecoveryRetryIntervalMs = 500;
 
     // ── Unified memory budget ledger (docs/108, contract v1) ──────────────────
     // Every value below is bytes unless the name says 100ns. All of it is inert

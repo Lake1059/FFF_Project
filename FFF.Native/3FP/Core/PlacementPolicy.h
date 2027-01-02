@@ -135,6 +135,18 @@ public:
     bool Available() const noexcept { return kind_ != Domain::None; }
     bool Spilled() const noexcept { return tier_ == Tier::Spilled || tier_ == Tier::Boosted; }
     bool Boosted() const noexcept { return tier_ == Tier::Boosted; }
+    // Pure availability reads used by the decode-skip gate: the skip ladder must
+    // not take over while placement or priority still has an unused escalation step.
+    bool SpillAvailable() const noexcept {
+        return !disabled_ && tier_ != Tier::None && tier_ < ceiling_ && Available();
+    }
+    bool BoostAvailable() const noexcept {
+        return !disabled_ && tier_ != Tier::None && tier_ < ceiling_;
+    }
+    bool PriorityOverlayAvailable() const noexcept {
+        return !disabled_ && tier_ != Tier::None && ceiling_ == Tier::Boosted && !overlayPriority_;
+    }
+    bool PriorityOverlayActive() const noexcept { return overlayPriority_; }
     Domain Kind() const noexcept { return kind_; }
 
     /// One line describing the decision, including why it is Unavailable. Never empty.

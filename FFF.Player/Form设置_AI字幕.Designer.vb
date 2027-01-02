@@ -102,6 +102,7 @@ Partial Class Form设置_AI字幕
         ' 
         ModernPanel1.BackColor = Color.Transparent
         ModernPanel1.BackColor1 = Color.Transparent
+        ModernPanel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel1.BorderSize = 0
         ModernPanel1.Controls.Add(MP_高级时间)
         ModernPanel1.Controls.Add(MP_高级下拉)
@@ -124,6 +125,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_高级时间.BackColor = Color.Transparent
         MP_高级时间.BackColor1 = Color.Transparent
+        MP_高级时间.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_高级时间.BorderSize = 0
         MP_高级时间.Controls.Add(ModernPanel2)
         MP_高级时间.Controls.Add(JEC_模型档位间距)
@@ -142,6 +144,7 @@ Partial Class Form设置_AI字幕
         ' 
         ModernPanel2.BackColor = Color.Transparent
         ModernPanel2.BackColor1 = Color.Transparent
+        ModernPanel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel2.BorderSize = 0
         ModernPanel2.Controls.Add(MCB_模型档)
         ModernPanel2.Controls.Add(HtmlColorLabel1)
@@ -203,6 +206,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_偏移列.BackColor = Color.Transparent
         MP_偏移列.BackColor1 = Color.Transparent
+        MP_偏移列.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_偏移列.BorderSize = 0
         MP_偏移列.Controls.Add(MTB_偏移)
         MP_偏移列.Controls.Add(HCL_偏移)
@@ -259,6 +263,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_步长列.BackColor = Color.Transparent
         MP_步长列.BackColor1 = Color.Transparent
+        MP_步长列.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_步长列.BorderSize = 0
         MP_步长列.Controls.Add(MTB_步长秒)
         MP_步长列.Controls.Add(HCL_步长)
@@ -314,6 +319,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_窗口列.BackColor = Color.Transparent
         MP_窗口列.BackColor1 = Color.Transparent
+        MP_窗口列.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_窗口列.BorderSize = 0
         MP_窗口列.Controls.Add(MTB_窗口秒)
         MP_窗口列.Controls.Add(HCL_窗口)
@@ -359,6 +365,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_高级下拉.BackColor = Color.Transparent
         MP_高级下拉.BackColor1 = Color.Transparent
+        MP_高级下拉.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_高级下拉.BorderSize = 0
         MP_高级下拉.Controls.Add(MCB_推理线程)
         MP_高级下拉.Controls.Add(JEC_高级下拉间距)
@@ -485,6 +492,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_语言.BackColor = Color.Transparent
         MP_语言.BackColor1 = Color.Transparent
+        MP_语言.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_语言.BorderSize = 0
         MP_语言.Controls.Add(MCB_自动翻译为中文)
         MP_语言.Controls.Add(JEC_语言间距)
@@ -568,6 +576,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_推理.BackColor = Color.Transparent
         MP_推理.BackColor1 = Color.Transparent
+        MP_推理.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_推理.BorderSize = 0
         MP_推理.Controls.Add(MCB_推理后端)
         MP_推理.Controls.Add(JEC_推理间距)
@@ -664,6 +673,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_下载进度条的容器.BackColor = Color.Transparent
         MP_下载进度条的容器.BackColor1 = Color.Transparent
+        MP_下载进度条的容器.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_下载进度条的容器.BorderSize = 0
         MP_下载进度条的容器.Controls.Add(EPB_下载)
         MP_下载进度条的容器.Dock = DockStyle.Top
@@ -695,6 +705,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_扩展包.BackColor = Color.Transparent
         MP_扩展包.BackColor1 = Color.Transparent
+        MP_扩展包.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_扩展包.BorderSize = 0
         MP_扩展包.Controls.Add(MCB_选择推理包)
         MP_扩展包.Controls.Add(JEC_下载间距)
@@ -790,6 +801,7 @@ Partial Class Form设置_AI字幕
         ' 
         MP_目录.BackColor = Color.Transparent
         MP_目录.BackColor1 = Color.Transparent
+        MP_目录.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_目录.BorderSize = 0
         MP_目录.Controls.Add(MTB_包目录)
         MP_目录.Controls.Add(JEC_目录间距)

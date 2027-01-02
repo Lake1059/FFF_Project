@@ -28,7 +28,7 @@ Public Class Form设置_界面与尺寸
                 MCB_全局字体.Text = 设置.实例对象.字体
             End If
             MCB_初始画面尺寸选项.SelectedIndex = If(设置.实例对象.内容原始尺寸模式,
-                10, Math.Clamp(设置.实例对象.初始画面尺寸选项, 0, 9))
+                10, If(设置.实例对象.启动窗口最大化, 11, Math.Clamp(设置.实例对象.初始画面尺寸选项, 0, 9)))
             MTB_自定义初始画面尺寸宽度.Text = 设置.实例对象.自定义初始画面宽度.ToString()
             MTB_自定义初始画面尺寸高度.Text = 设置.实例对象.自定义初始画面高度.ToString()
             更新自定义尺寸控件状态()
@@ -45,10 +45,11 @@ Public Class Form设置_界面与尺寸
 
     Private Sub MCB_初始画面尺寸选项_SelectedIndexChanged(sender As Object, e As EventArgs) Handles MCB_初始画面尺寸选项.SelectedIndexChanged
         If 正在初始化 OrElse MCB_初始画面尺寸选项.SelectedIndex < 0 Then Return
-        Dim 使用内容原始尺寸 = MCB_初始画面尺寸选项.SelectedIndex = 10
-        设置.实例对象.内容原始尺寸模式 = 使用内容原始尺寸
-        If Not 使用内容原始尺寸 Then
-            设置.实例对象.初始画面尺寸选项 = MCB_初始画面尺寸选项.SelectedIndex
+        Dim 索引 = MCB_初始画面尺寸选项.SelectedIndex
+        设置.实例对象.内容原始尺寸模式 = 索引 = 10
+        设置.实例对象.启动窗口最大化 = 索引 = 11
+        If 索引 <= 9 Then
+            设置.实例对象.初始画面尺寸选项 = 索引
         End If
         更新自定义尺寸控件状态()
         Form1.当前主窗体?.应用内容尺寸模式设置()

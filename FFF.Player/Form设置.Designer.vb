@@ -37,6 +37,7 @@ Partial Class Form设置
         Dim ModernTabPage13 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
         Dim ModernTabPage14 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
         Dim ModernTabPage15 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
+        Dim ModernTabPage16 As LakeUI.ModernTabListControl.ModernTabPage = New LakeUI.ModernTabListControl.ModernTabPage()
         ModernTabListControl1 = New LakeUI.ModernTabListControl()
         SuspendLayout()
         ' 
@@ -59,6 +60,7 @@ Partial Class Form设置
         ModernTabPage13.Text = "RTX 视频增强"
         ModernTabPage14.Text = "AI 字幕"
         ModernTabPage15.Text = "特殊输出协议"
+        ModernTabPage16.Text = "FFmpeg 核心"
         ModernTabListControl1.Items.Add(ModernTabPage1)
         ModernTabListControl1.Items.Add(ModernTabPage2)
         ModernTabListControl1.Items.Add(ModernTabPage3)
@@ -73,6 +75,7 @@ Partial Class Form设置
         ModernTabListControl1.Items.Add(ModernTabPage12)
         ModernTabListControl1.Items.Add(ModernTabPage13)
         ModernTabListControl1.Items.Add(ModernTabPage14)
+        ModernTabListControl1.Items.Add(ModernTabPage16)
         ' 特殊输出协议固定放导航最末：它是模块注入页，不属于常规设备设置分组。
         ModernTabListControl1.Items.Add(ModernTabPage15)
         ModernTabListControl1.Location = New Point(0, 0)
@@ -81,7 +84,7 @@ Partial Class Form设置
         ModernTabListControl1.ScrollBarThumbHoverColor = Color.FromArgb(CByte(80), CByte(200), CByte(200), CByte(200))
         ModernTabListControl1.ScrollBarTrackColor = Color.FromArgb(CByte(20), CByte(200), CByte(200), CByte(200))
         ModernTabListControl1.SeparatorColor = Color.FromArgb(CByte(80), CByte(200), CByte(200), CByte(200))
-        ModernTabListControl1.Size = New Size(784, 461)
+        ModernTabListControl1.Size = New Size(784, 600)
         ModernTabListControl1.TabIndex = 1
         ModernTabListControl1.TabItemHeight = 30
         ModernTabListControl1.TabItemHoverBackColor = Color.FromArgb(CByte(40), CByte(200), CByte(200), CByte(200))
@@ -93,13 +96,13 @@ Partial Class Form设置
         AutoScaleDimensions = New SizeF(96F, 96F)
         AutoScaleMode = AutoScaleMode.Dpi
         BackColor = Color.FromArgb(CByte(24), CByte(24), CByte(24))
-        ClientSize = New Size(784, 461)
+        ClientSize = New Size(784, 600)
         Controls.Add(ModernTabListControl1)
         Font = New Font("Microsoft YaHei UI", 10F)
         ForeColor = Color.Silver
         MaximizeBox = False
         MinimizeBox = False
-        MinimumSize = New Size(800, 500)
+        MinimumSize = New Size(800, 640)
         Name = "Form设置"
         ShowInTaskbar = False
         Text = "设置"

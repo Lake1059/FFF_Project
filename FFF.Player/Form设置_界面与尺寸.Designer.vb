@@ -69,6 +69,7 @@ Partial Class Form设置_界面与尺寸
         ' 
         Panel2.BackColor = Color.Transparent
         Panel2.BackColor1 = Color.Transparent
+        Panel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel2.BorderSize = 0
         Panel2.Controls.Add(MTB_自定义初始画面尺寸高度)
         Panel2.Controls.Add(JustEmptyControl2)
@@ -158,6 +159,7 @@ Partial Class Form设置_界面与尺寸
         MCB_初始画面尺寸选项.Items.Add("2560x1440")
         MCB_初始画面尺寸选项.Items.Add("3840x2160")
         MCB_初始画面尺寸选项.Items.Add("内容原始尺寸 1:1")
+        MCB_初始画面尺寸选项.Items.Add("最大化窗口")
         MCB_初始画面尺寸选项.Location = New Point(0, 0)
         MCB_初始画面尺寸选项.Margin = New Padding(2, 2, 2, 2)
         MCB_初始画面尺寸选项.Name = "MCB_初始画面尺寸选项"
@@ -177,6 +179,7 @@ Partial Class Form设置_界面与尺寸
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MCB_全局字体)
         Panel1.Dock = DockStyle.Top

@@ -57,6 +57,7 @@ Partial Class Form设置_HDR
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(ETB_HDR映射SDR亮度)
         Panel1.Dock = DockStyle.Top
@@ -107,6 +108,7 @@ Partial Class Form设置_HDR
         ' 
         Panel2.BackColor = Color.Transparent
         Panel2.BackColor1 = Color.Transparent
+        Panel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel2.BorderSize = 0
         Panel2.Controls.Add(MTB_自定义真实HDR峰值亮度)
         Panel2.Controls.Add(JustEmptyControl1)

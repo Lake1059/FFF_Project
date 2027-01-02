@@ -98,6 +98,7 @@ Partial Class Form设置_字幕
         ' 
         Panel6.BackColor = Color.Transparent
         Panel6.BackColor1 = Color.Transparent
+        Panel6.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel6.BorderSize = 0
         Panel6.Controls.Add(MB_重置其他位置样式)
         Panel6.Controls.Add(JustEmptyControl3)
@@ -151,6 +152,7 @@ Partial Class Form设置_字幕
         ' 
         Panel5.BackColor = Color.Transparent
         Panel5.BackColor1 = Color.Transparent
+        Panel5.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel5.BorderSize = 0
         Panel5.Controls.Add(MCB_尺寸缩放方式)
         Panel5.Controls.Add(JustEmptyControl8)
@@ -198,6 +200,7 @@ Partial Class Form设置_字幕
         ' 
         Panel9.BackColor = Color.Transparent
         Panel9.BackColor1 = Color.Transparent
+        Panel9.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel9.BorderSize = 0
         Panel9.Controls.Add(HtmlColorLabel1)
         Panel9.Controls.Add(ETB_字幕不透明度)
@@ -248,6 +251,7 @@ Partial Class Form设置_字幕
         ' 
         Panel4.BackColor = Color.Transparent
         Panel4.BackColor1 = Color.Transparent
+        Panel4.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel4.BorderSize = 0
         Panel4.Controls.Add(HtmlColorLabel5)
         Panel4.Controls.Add(ETB_字幕底部间距)
@@ -297,6 +301,7 @@ Partial Class Form设置_字幕
         ' 
         Panel3.BackColor = Color.Transparent
         Panel3.BackColor1 = Color.Transparent
+        Panel3.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel3.BorderSize = 0
         Panel3.Controls.Add(HtmlColorLabel4)
         Panel3.Controls.Add(ETB_字幕行间距)
@@ -347,6 +352,7 @@ Partial Class Form设置_字幕
         ' 
         Panel8.BackColor = Color.Transparent
         Panel8.BackColor1 = Color.Transparent
+        Panel8.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel8.BorderSize = 0
         Panel8.Controls.Add(MCB_字幕阴影样式)
         Panel8.Controls.Add(JustEmptyControl6)
@@ -436,6 +442,7 @@ Partial Class Form设置_字幕
         ' 
         Panel2.BackColor = Color.Transparent
         Panel2.BackColor1 = Color.Transparent
+        Panel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel2.BorderSize = 0
         Panel2.Controls.Add(MB_重置第二行样式和颜色)
         Panel2.Controls.Add(JustEmptyControl5)
@@ -514,6 +521,7 @@ Partial Class Form设置_字幕
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MB_重置第一行样式和颜色)
         Panel1.Controls.Add(JustEmptyControl4)
@@ -605,6 +613,7 @@ Partial Class Form设置_字幕
         '
         ModernPanel2.BackColor = Color.Transparent
         ModernPanel2.BackColor1 = Color.Transparent
+        ModernPanel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel2.BorderSize = 0
         ModernPanel2.Controls.Add(MB_重置特效字幕无对应字体时的样式)
         ModernPanel2.Controls.Add(JustEmptyControl7)

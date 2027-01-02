@@ -6,7 +6,8 @@
 // Keep these arrays in the Native binary so playback never compiles HLSL at runtime.
 // Regenerate with tools/generate_shader_bytecode.py --d3d12-backdrop.
 
-const BYTE FFFBackdropBlurBytecode[] =
+// Source-SHA256: f2860af9257801461436b68d07bda5392e32932603e52fc6fc0b3f08485859f6
+inline const BYTE FFFBackdropBlurBytecode[] =
 {
      68,  88,  66,  67, 104, 172,
     134, 238, 226, 252, 216, 209,

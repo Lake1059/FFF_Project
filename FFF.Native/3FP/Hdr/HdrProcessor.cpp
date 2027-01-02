@@ -43,10 +43,24 @@ constexpr std::uint32_t kMaxExternalTransformEntries = 16;
 // cannot sample: a wrong grid resolution, an unknown domain, or a non-finite
 // matrix would produce garbage pixels rather than a clean rejection.
 bool ValidColorTransform(const FFF3FPColorTransformPayload& payload) noexcept {
-    if (payload.size != sizeof(FFF3FPColorTransformPayload) || payload.version != 1)
+    if (payload.size != sizeof(FFF3FPColorTransformPayload) ||
+        (payload.version != 1 && payload.version != 2))
         return false;
     if (payload.lutResolution != kColorTransformLutResolution) return false;
-    if (payload.lutDomain > 1u) return false;
+    if (payload.lutDomain > (payload.version == 1 ? 1u : 2u)) return false;
+    if (payload.lutDomain == 2u) {
+        bool allZero = true;
+        bool identity = true;
+        for (std::uint32_t row = 0; row < 3; ++row) {
+            for (std::uint32_t column = 0; column < 3; ++column) {
+                const float value = payload.outputMatrix[row * 3 + column];
+                const float expected = row == column ? 1.0f : 0.0f;
+                allZero = allZero && value == 0.0f;
+                identity = identity && value == expected;
+            }
+        }
+        if (!allZero && !identity) return false;
+    }
     for (const float value : payload.outputMatrix)
         if (!std::isfinite(value)) return false;
     for (std::uint32_t index = 0; index < kColorTransformLutResolution *
@@ -221,10 +235,12 @@ bool BuildInjectedWindow(const FFF3FPHdrMetadataWindow& source,
         return true;
     }
 
+    // ST 2094-40 8.7.4: knee in [0,1]^2; anchors are Bezier control-point
+    // ordinates forming the control polygon [0, P1..Pm, 1], so monotonicity is
+    // measured from P0 = 0 and m = 0 (straight knee -> (1,1)) is valid.
     if (!std::isfinite(source.kneePointX) || !std::isfinite(source.kneePointY) ||
-        source.kneePointX < 0.0f || source.kneePointX >= 1.0f ||
-        source.kneePointY < 0.0f || source.kneePointY > 1.0f ||
-        source.kneePointY > source.kneePointX + 1.0e-4f) {
+        source.kneePointX < 0.0f || source.kneePointX > 1.0f ||
+        source.kneePointY < 0.0f || source.kneePointY > 1.0f) {
         return false;
     }
     window.kneePointX = source.kneePointX;
@@ -232,40 +248,34 @@ bool BuildInjectedWindow(const FFF3FPHdrMetadataWindow& source,
     window.toneMappingPresent = true;
 
     if (source.numCurveAnchors > kHdrMaxBezierAnchors) return false;
-    float previous = source.kneePointY;
+    float previous = 0.0f;
     for (std::uint32_t index = 0; index < source.numCurveAnchors; ++index) {
         const auto value = source.curveAnchors[index];
-        // Ascending and in range: a non-monotone anchor list cannot describe a
-        // tone curve, and silently accepting it would produce banding.
         if (!std::isfinite(value) || value < 0.0f || value > 1.0f) return false;
-        if (value < previous) return false;
+        if (value + 1.0e-6f < previous) return false;
         previous = value;
         window.bezierAnchors[index] = value;
     }
     window.bezierAnchorCount = source.numCurveAnchors;
-    if (source.numCurveAnchors == 0) {
-        window.toneMappingPresent = false;
-        if (degrade == HdrMetadataDegrade::None)
-            degrade = HdrMetadataDegrade::TooFewAnchors;
-    } else if (previous <= source.kneePointY) {
-        // Anchors are validated non-decreasing from the knee, so this fires exactly
-        // when the declared curve never rises above it: a flat line. Every Bezier
-        // segment then has both endpoints and both slopes at zero, which maps the
-        // whole signal range to 0 -- with a typical 11 to 12 anchor preset that is
-        // about 91% of the 256-row curve texture. The bitstream parser keeps its own
-        // tolerance (shipped HDR10+ legitimately uses the no-curve shape above);
-        // this gate is on the host-supplied API, which already promises a malformed
-        // entry is rejected rather than applied.
-        return false;
-    }
     return true;
 }
 }
 
 void HdrProcessor::ConfigureStream(const AVCodecParameters* parameters) noexcept {
     HdrFrameState next{};
+    // 流绑定是 DOVI 判定的边界：粘滞只服务于同一条视频流（帧侧 DOVI 元数据
+    // 可能只在部分帧出现），不能把上一部片/上一条轨道的 P5/P8 证据带进新流。
+    // 原位重开会走 Reset()，但轨道切换只走 ConfigureStream，这里必须自己清。
+    dolbyVisionObserved_ = false;
     if (parameters != nullptr) {
         if (av_packet_side_data_get(parameters->coded_side_data,
+            parameters->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5) != nullptr) {
+            next.format = FFF3FPHdrFormat::Smpte2094App5;
+            next.compatibility = Compatibility(FFF3FPHdrCompatibility::Hdr10);
+            next.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+            next.sourcePeakNits = 1000.0f;
+            next.dynamicMetadata = true;
+        } else if (av_packet_side_data_get(parameters->coded_side_data,
             parameters->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR10_PLUS) != nullptr) {
             next.format = FFF3FPHdrFormat::Hdr10Plus;
             next.compatibility = Compatibility(FFF3FPHdrCompatibility::Hdr10);
@@ -283,6 +293,9 @@ void HdrProcessor::ConfigureStream(const AVCodecParameters* parameters) noexcept
             next.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
             next.sourcePeakNits = 1000.0f;
         }
+        if (av_packet_side_data_get(parameters->coded_side_data,
+            parameters->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF) != nullptr)
+            dolbyVisionObserved_ = true;
         ApplyStreamStaticMetadata(parameters, next.staticMetadata);
         if (next.format != FFF3FPHdrFormat::Sdr) {
             if (const auto staticPeak = StaticSourcePeak(next.staticMetadata);
@@ -291,12 +304,23 @@ void HdrProcessor::ConfigureStream(const AVCodecParameters* parameters) noexcept
             }
         }
     }
+    next.dolbyVision = dolbyVisionObserved_;
     std::lock_guard lock(mutex_);
     next.display = frameState_.display;
     next.targetPeakNits = ResolveTargetPeak(targetPeakOverrideNits_, next.display);
     streamState_ = next;
     frameState_ = next;
     lastBitstreamFrameIndex_ = kUnknownFrameIndex;
+    // Track switches keep the host-installed injection table (hosts may bind
+    // metadata before opening the stream), but no runtime state from the old
+    // track may leak into the new one: otherwise a paused reapply or a clear
+    // after select-stream restores the previous track's injected/uninjected
+    // picture state.
+    lastLookupIndex_ = kUnknownFrameIndex;
+    lastUninjectedState_ = {};
+    haveUninjectedState_ = false;
+    injectedActive_ = false;
+    activeTransform_ = nullptr;
     // A new stream must not inherit the previous stream's frame-declared colour
     // tags: media info is rebuilt immediately on select-stream, before the new
     // stream's first frame produces its own evidence.
@@ -316,6 +340,11 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
         frameState_ = next;
         return frameState_;
     }
+    if (av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA) != nullptr) {
+        dolbyVisionObserved_ = true;
+        streamState_.dolbyVision = true;
+    }
+    next.dolbyVision = next.dolbyVision || dolbyVisionObserved_;
 
     // Never carry a bitstream curve from a later frame across a backward seek
     // or a repeated frame. Injected scene tables are resolved separately below.
@@ -382,19 +411,91 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
     // stream-level classification that ConfigureStream() stored in streamState_
     // (for the FATE Vivid vector that is Hlg(3), which is correct).
     //
-    // Deliberately read a single scalar (`format`) rather than the accumulating
-    // `compatibility` bit set. `compatibility` is OR-ed in several places (e.g.
-    // the Vivid branch below ORs in the Hdr10 bit) and
-    // `next` inherits it from streamState_, so testing the Hlg *bit* here could
-    // pin a genuinely PQ-baseline stream to the HLG branch. `format` is assigned,
-    // never OR-ed, so it cannot go sticky.
+    // Deliberately read `format` (assigned, never OR-ed) rather than the
+    // accumulating `compatibility` bit set for the initial classification.
+    // Once Vivid has promoted the stream to HdrVivid, the baseline transfer is
+    // no longer in `format`; it survives in `compatibility` (only the Hlg bit
+    // is ever set by ConfigureStream / the reclassification block, never OR-ed
+    // into a PQ stream). Keep both readings so the second Vivid frame does not
+    // mistake an HLG baseline for PQ and overwrite its 1000-nit reference peak
+    // with the absolute-domain 10000-nit reading.
     //
     // Must be captured BEFORE the Vivid branch below re-labels next.format, and it must
     // read `next`: the per-frame B67 classification above writes `next.format` only, while
     // `streamState_` is refreshed on stream configure, so reading the stream-level copy here
     // left the gate false for any stream whose container omits color_trc.
-    const bool vividBaselineIsHlg = next.format == FFF3FPHdrFormat::Hlg;
+    const bool vividBaselineIsHlg =
+        next.format == FFF3FPHdrFormat::Hlg ||
+        (next.format == FFF3FPHdrFormat::HdrVivid &&
+            (next.compatibility & Compatibility(FFF3FPHdrCompatibility::Hlg)) != 0);
 
+    // ST 2094-50 (Application #5 / Eclipsa Video) is carried on an independent
+    // T.35 provider/oriented-code tuple and can coexist in a stream with
+    // other dynamic payloads; when its own syntax validates, it owns the frame.
+    // Build() also enforces minimum_application_version == 0 per C.2.1: an
+    // unrecognised minimum version is ignored and falls through to the other
+    // dynamic / static paths below.
+    bool app5Handled = false;
+    bool app5FrameParsed = false;
+    bool hdr10PlusFrameParsed = false;
+    if (const auto* app5Data = av_frame_get_side_data(frame,
+        AV_FRAME_DATA_DYNAMIC_HDR_SMPTE_2094_APP5);
+        app5Data != nullptr && app5Data->size >= sizeof(AVDynamicHDRSmpte2094App5)) {
+        const auto* app5 = reinterpret_cast<const AVDynamicHDRSmpte2094App5*>(app5Data->data);
+        HdrApp5ToneMap model{};
+        if (HdrApp5::Build(*app5, model)) {
+            next.format = FFF3FPHdrFormat::Smpte2094App5;
+            next.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+            next.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+            next.dynamicMetadata = true;
+            next.dynamic = HdrDynamicMetadata{};
+            next.dynamic.kind = HdrMetadataKind::Smpte2094App5;
+            next.dynamic.applicationVersion = app5->application_version;
+            next.dynamic.pictureWidth = frame->width > 0 ? static_cast<std::uint32_t>(frame->width) : 0u;
+            next.dynamic.pictureHeight = frame->height > 0 ? static_cast<std::uint32_t>(frame->height) : 0u;
+            next.dynamic.app5 = model;
+            next.dynamic.serial = frameState_.dynamic.kind == HdrMetadataKind::Smpte2094App5
+                ? frameState_.dynamic.serial + 1 : 1;
+            const double nominalPeak = static_cast<double>(model.referenceWhiteNits) *
+                std::exp2(static_cast<double>(model.baselineHeadroom));
+            if (nominalPeak >= 1.0 && nominalPeak <= 10000.0) {
+                next.sourcePeakNits = static_cast<float>(nominalPeak);
+                if (model.hasAdaptiveToneMap) dynamicSourcePeak = true;
+            }
+            if (streamState_.format != FFF3FPHdrFormat::Smpte2094App5) {
+                streamState_.format = FFF3FPHdrFormat::Smpte2094App5;
+                streamState_.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+                streamState_.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+            }
+            streamState_.dynamicMetadata = true;
+            streamState_.dynamic.kind = HdrMetadataKind::Smpte2094App5;
+            streamState_.dynamic.applicationVersion = next.dynamic.applicationVersion;
+            streamState_.dynamic.app5 = model;
+            app5Handled = true;
+            app5FrameParsed = true;
+        }
+    }
+
+    // next.dynamic inherited from streamState_ only carries a stale kind tag
+    // (its curve fields are empty). For App5, drop that inherited tag unless this
+    // frame's own SEI parsed above; the bounded hold below then restores the last
+    // valid full model cleanly (or falls back after the hold limit).
+    if (!app5Handled && next.dynamic.kind == HdrMetadataKind::Smpte2094App5) {
+        next.dynamic = {};
+        if (next.format == FFF3FPHdrFormat::Smpte2094App5) {
+            next.format = FFF3FPHdrFormat::Hdr10;
+            next.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
+            next.dynamicMetadata = false;
+        }
+    }
+    // Same inherited-summary trap for Vivid: streamState_ keeps only a summary
+    // (kind + target), while the full raw metadata lives in frameState_.
+    bool vividFrameParsed = false;
+    if (!app5Handled && next.dynamic.kind == HdrMetadataKind::HdrVivid) {
+        next.dynamic = {};
+    }
+
+    if (!app5Handled)
     if (const auto* vividData = av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_VIVID);
         vividData != nullptr && vividData->size >= sizeof(AVDynamicHDRVivid)) {
         const auto* vivid = reinterpret_cast<const AVDynamicHDRVivid*>(vividData->data);
@@ -403,31 +504,49 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
             Compatibility(FFF3FPHdrCompatibility::Hdr10);
         next.processingPath = FFF3FPHdrProcessingPath::HdrVividDynamic;
         next.dynamicMetadata = true;
-        if (vivid->num_windows > 0) {
-            // `maximum_maxrgb` is a maxRGB statistic normalised into [0,1] on a
-            // 1/4095 grid; the FFmpeg header documents no unit for it. The
-            // absolute-domain reading below (x10000) is only self-consistent for
-            // the PQ baseline, where PQ EOTF(1.0) == 10000 cd/m2 and the value sits
-            // near full code. It is NOT valid for an HLG baseline, which is
-            // relative/scene-referred: a full-code HLG signal means "1000 cd/m2 on
-            // the nominal BT.2100 reference display", not 10000. Applying the
-            // absolute reading there inflated sourcePeakNits by ~10x and, together
-            // with the transfer-function mix-up, drove highlight blow-out.
-            //
-            // HLG baseline therefore keeps the relative-domain reference peak. The
-            // pre-Vivid HLG path already set exactly this value (see the HLG branch
-            // above, sourcePeakNits = 1000.0f); we simply stop overwriting it.
-            if (!vividBaselineIsHlg) {
-                const auto peak = ValidPeak(av_q2d(vivid->params[0].maximum_maxrgb) * 10000.0);
-                if (peak > 0.0f) {
-                    next.sourcePeakNits = peak;
-                    dynamicSourcePeak = true;
-                }
+        next.dynamic = HdrMetadataParse::FromVivid(*vivid);
+        next.dynamic.serial = frameState_.dynamic.kind == HdrMetadataKind::HdrVivid
+            ? frameState_.dynamic.serial + 1 : 1;
+        next.dynamic.pictureWidth = frame->width > 0
+            ? static_cast<std::uint32_t>(frame->width) : 0u;
+        next.dynamic.pictureHeight = frame->height > 0
+            ? static_cast<std::uint32_t>(frame->height) : 0u;
+        vividFrameParsed = true;
+
+        // Promote the stream-level classification so HUD/media info can name
+        // the format after the first Vivid frame. Both Vivid baseline transfer
+        // functions share this format; compatibility retains Hlg so the HUD can
+        // label "HDR Vivid HLG" vs "HDR Vivid PQ".
+        if (streamState_.format != FFF3FPHdrFormat::HdrVivid) {
+            streamState_.format = FFF3FPHdrFormat::HdrVivid;
+            streamState_.compatibility |= Compatibility(FFF3FPHdrCompatibility::HdrVivid);
+            streamState_.processingPath = FFF3FPHdrProcessingPath::HdrVividDynamic;
+        }
+        streamState_.dynamicMetadata = true;
+        HdrDynamicMetadata summary{};
+        summary.kind = HdrMetadataKind::HdrVivid;
+        summary.windowCount = next.dynamic.windowCount;
+        summary.targetedDisplayNits = next.dynamic.targetedDisplayNits;
+        summary.hasTargetedDisplay = next.dynamic.hasTargetedDisplay;
+        summary.degrade = next.dynamic.degrade;
+        summary.masteringDisplayMaxNits = next.dynamic.masteringDisplayMaxNits;
+        streamState_.dynamic = summary;
+
+        // Vivid maximum_maxrgb is a PQ-domain statistic (0..1 normalized PQ
+        // code), so its physical peak comes from the PQ EOTF. HLG baseline
+        // keeps its relative-domain 1000-nit reference peak just like the
+        // pre-Vivid HLG path; do not overwrite it with the PQ peak.
+        if (!vividBaselineIsHlg && next.dynamic.windows[0].valid) {
+            const auto peak = ValidPeak(next.dynamic.windows[0].signalPeakNits);
+            if (peak > 0.0f) {
+                next.sourcePeakNits = peak;
+                dynamicSourcePeak = true;
             }
         }
     } else if (const auto* plusData = av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
         plusData != nullptr && plusData->size >= sizeof(AVDynamicHDRPlus)) {
         const auto* plus = reinterpret_cast<const AVDynamicHDRPlus*>(plusData->data);
+        hdr10PlusFrameParsed = true;
         next.format = FFF3FPHdrFormat::Hdr10Plus;
         next.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
         next.processingPath = FFF3FPHdrProcessingPath::Hdr10PlusDynamic;
@@ -435,7 +554,9 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
         // Full ST 2094-40 extraction: the window curve parameters (knee, bezier
         // anchors, distribution) drive the tone mapping; maxscl only bounds the
         // peak. maxscl is *linearized* RGB, so nits = value * 10000.
-        next.dynamic = HdrMetadataParse::FromHdr10Plus(*plus);
+        next.dynamic = HdrMetadataParse::FromHdr10Plus(*plus,
+            frame->width > 0 ? static_cast<std::uint32_t>(frame->width) : 0u,
+            frame->height > 0 ? static_cast<std::uint32_t>(frame->height) : 0u);
         next.dynamic.serial = frameState_.dynamic.kind == HdrMetadataKind::Hdr10Plus
             ? frameState_.dynamic.serial + 1 : 1;
         if (const auto peak = ValidPeak(next.dynamic.windows[0].signalPeakNits);
@@ -443,6 +564,27 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
             next.sourcePeakNits = peak;
             dynamicSourcePeak = true;
         }
+        // Frame-level SEI is evidence about the stream even when the container
+        // carries no AV_PKT_DATA_DYNAMIC_HDR10_PLUS entry (many HDR10+ files
+        // only signal on frames). Without promoting streamState_ the snapshot
+        // and media-info JSON kept calling the stream plain HDR10 / static
+        // while the per-frame curve was already driving the renderer.
+        if (streamState_.format != FFF3FPHdrFormat::Hdr10Plus) {
+            streamState_.format = FFF3FPHdrFormat::Hdr10Plus;
+            streamState_.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+            streamState_.processingPath = FFF3FPHdrProcessingPath::Hdr10PlusDynamic;
+        }
+        streamState_.dynamicMetadata = true;
+        streamState_.dynamic.kind = HdrMetadataKind::Hdr10Plus;
+        streamState_.dynamic.applicationVersion = next.dynamic.applicationVersion;
+    }
+
+    // streamState_.dynamic keeps only a kind summary for HDR10+, so an inherited
+    // kind looks like a freshly parsed payload when the next frame omits SEI.
+    // Drop it unless this frame parsed its own SEI; the bounded hold below then
+    // restores the last full curve from frameState_ (matching App5/Vivid).
+    if (!hdr10PlusFrameParsed && next.dynamic.kind == HdrMetadataKind::Hdr10Plus) {
+        next.dynamic = {};
     }
 
     ApplyInjectionLocked(frameIndex, next);
@@ -460,6 +602,63 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
         // bounded number of frames: past that the stream is treated as not
         // carrying dynamic metadata at all, which also stops a stale snapshot
         // surviving a seek.
+        // ST 2094-50 bounded hold across frames that omit SEI. Held App5 frames
+        // keep the previous full gain-curve model and previous source peak.
+        if (!app5FrameParsed && !injectedActive_ &&
+            streamState_.format == FFF3FPHdrFormat::Smpte2094App5 &&
+            frameState_.dynamic.kind == HdrMetadataKind::Smpte2094App5) {
+            if (frameState_.dynamic.heldFrames < kHdrMetadataHoldFrameLimit) {
+                next.dynamic = frameState_.dynamic;
+                next.dynamic.heldFrames += 1;
+                next.format = FFF3FPHdrFormat::Smpte2094App5;
+                next.compatibility |= Compatibility(FFF3FPHdrCompatibility::Hdr10);
+                next.processingPath = FFF3FPHdrProcessingPath::Smpte2094App5Dynamic;
+                next.dynamicMetadata = true;
+                next.sourcePeakNits = frameState_.sourcePeakNits;
+                if (next.sourcePeakNits > 0.0f) dynamicSourcePeak = true;
+            } else {
+                next.dynamic = HdrDynamicMetadata{};
+                next.dynamicMetadata = false;
+                next.format = FFF3FPHdrFormat::Hdr10;
+                next.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
+                streamState_.format = FFF3FPHdrFormat::Hdr10;
+                streamState_.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
+                streamState_.dynamicMetadata = false;
+                streamState_.dynamic = {};
+            }
+        }
+        // HDR Vivid bounded hold across frames that omit SEI. The raw CUVA
+        // parameters (including the selected tone-mapping set) live in
+        // frameState_, not in streamState_'s summary.
+        if (!app5Handled && !vividFrameParsed && !injectedActive_ &&
+            streamState_.format == FFF3FPHdrFormat::HdrVivid &&
+            frameState_.dynamic.kind == HdrMetadataKind::HdrVivid) {
+            if (frameState_.dynamic.heldFrames < kHdrMetadataHoldFrameLimit) {
+                next.dynamic = frameState_.dynamic;
+                next.dynamic.heldFrames += 1;
+                next.format = FFF3FPHdrFormat::HdrVivid;
+                next.compatibility |= Compatibility(FFF3FPHdrCompatibility::HdrVivid);
+                next.processingPath = FFF3FPHdrProcessingPath::HdrVividDynamic;
+                next.dynamicMetadata = true;
+                next.sourcePeakNits = frameState_.sourcePeakNits;
+                if (next.sourcePeakNits > 0.0f) dynamicSourcePeak = true;
+            } else {
+                const bool baselineHlg =
+                    (next.compatibility & Compatibility(FFF3FPHdrCompatibility::Hlg)) != 0;
+                next.dynamic = HdrDynamicMetadata{};
+                next.dynamicMetadata = false;
+                next.compatibility &= ~Compatibility(FFF3FPHdrCompatibility::HdrVivid);
+                next.format = baselineHlg ? FFF3FPHdrFormat::Hlg : FFF3FPHdrFormat::Hdr10;
+                next.processingPath = baselineHlg
+                    ? FFF3FPHdrProcessingPath::HlgDisplayMapped
+                    : FFF3FPHdrProcessingPath::StaticHdr10;
+                streamState_.format = next.format;
+                streamState_.processingPath = next.processingPath;
+                streamState_.compatibility &= ~Compatibility(FFF3FPHdrCompatibility::HdrVivid);
+                streamState_.dynamicMetadata = false;
+                streamState_.dynamic = {};
+            }
+        }
         // A stream declared as HDR10+ can omit this frame's SEI entirely.
         // Capture whether *this* frame carried its own dynamic payload before the kind
         // is retained: everything below is about frames that carry nothing, and must
@@ -491,6 +690,16 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
                 // usable peak.
                 next.dynamic = HdrDynamicMetadata{};
                 next.dynamicMetadata = false;
+                // Reset the stream-level classification too, not just this frame.
+                // streamState_ is copied into every following frame; leaving it as
+                // HDR10+ kept reporting dynamic metadata and the dynamic processing
+                // path long after the static HDR10 renderer took over.
+                next.format = FFF3FPHdrFormat::Hdr10;
+                next.processingPath = FFF3FPHdrProcessingPath::StaticHdr10;
+                streamState_.format = next.format;
+                streamState_.processingPath = next.processingPath;
+                streamState_.dynamicMetadata = false;
+                streamState_.dynamic = {};
             }
         }
         if (!dynamicSourcePeak && !injectedActive_) {
@@ -502,6 +711,12 @@ HdrFrameState HdrProcessor::ProcessFrame(const AVFrame* frame,
         next.sourcePeakNits = std::clamp(next.sourcePeakNits,
             std::max(1.0f, paperWhiteNits), 10000.0f);
     }
+    // ST 2086 mastering peak MML is needed by B.5 saturation mapping and the
+    // CUVA 005.1 HDR Vivid saturation range on fresh, held and injected frames.
+    if (next.dynamic.kind == HdrMetadataKind::Hdr10Plus ||
+        next.dynamic.kind == HdrMetadataKind::HdrVivid)
+        next.dynamic.masteringDisplayMaxNits =
+            next.staticMetadata.maximumMasteringLuminanceNits;
     if (!injectedActive_) lastUninjectedState_ = next;
     if (!injectedActive_) haveUninjectedState_ = true;
     frameState_ = next;
@@ -540,6 +755,7 @@ void HdrProcessor::Reset() noexcept {
     haveUninjectedState_ = false;
     lastLookupIndex_ = kUnknownFrameIndex;
     lastBitstreamFrameIndex_ = kUnknownFrameIndex;
+    dolbyVisionObserved_ = false;
     // Cleared here too: until the new stream's first frame is resolved, reporting
     // the previous stream's Injected source would be a claim with nothing behind it.
     injectedActive_ = false;
@@ -573,20 +789,12 @@ bool HdrProcessor::BuildInjectedStateVivid(const FFF3FPHdrVividMetadataPayload& 
     HdrDynamicMetadata& metadata) noexcept {
     metadata = HdrDynamicMetadata{};
     metadata.kind = HdrMetadataKind::HdrVivid;
-    // ST 2094-30 allows num_windows in [1,3] just like ST 2094-40; anything
-    // else is out of spec and rejected rather than guessed at.
     if (payload.numWindows < 1 || payload.numWindows > kHdrMaxProcessingWindows)
         return false;
     metadata.windowCount = payload.numWindows;
     for (std::uint32_t index = 0; index < payload.numWindows; ++index) {
         const auto& source = payload.windows[index];
         auto& window = metadata.windows[index];
-        // Mirror FromVivid exactly: full-frame windows, peak-only reading. The
-        // CUVA 005.1 curve is a parametric spline the kernel does not interpret
-        // (the specification is not publicly available), so the window is
-        // deliberately left without a tone-mapping function and the honest
-        // ToneMappingAbsent degrade rides along -- exactly what a bitstream
-        // Vivid frame produces.
         if (!std::isfinite(source.averageMaxRGB) || source.averageMaxRGB < 0.0f ||
             source.averageMaxRGB > 1.0f)
             return false;
@@ -604,12 +812,25 @@ bool HdrProcessor::BuildInjectedStateVivid(const FFF3FPHdrVividMetadataPayload& 
         window.lowerRightX = 1.0f;
         window.lowerRightY = 1.0f;
         window.averageMaxRgb = source.averageMaxRGB;
-        window.signalPeakNits = HdrMetadataParse::LinearizedToNits(maximumMaxRgb);
+        // Injected Vivid statistics follow the same PQ-domain normalisation
+        // as bitstream statistics; the CUVA statistics-only default curve is
+        // built from them when no base/spline parameters are supplied.
+        window.signalPeakNits = HdrVivid::PqToNits(maximumMaxRgb);
         window.toneMappingPresent = false;
-        metadata.degrade = HdrMetadataDegrade::ToneMappingAbsent;
+        if (index == 0) {
+            metadata.vivid.present = true;
+            metadata.vivid.systemStartCode = 1;
+            metadata.vivid.numWindows = payload.numWindows;
+            metadata.vivid.window.minimumMaxRgb = 0.0f;
+            metadata.vivid.window.averageMaxRgb = source.averageMaxRGB;
+            metadata.vivid.window.varianceMaxRgb = 0.0f;
+            metadata.vivid.window.maximumMaxRgb = maximumMaxRgb;
+            metadata.vivid.window.toneMappingModeFlag = false;
+            metadata.vivid.window.toneMappingParamNum = 0;
+            metadata.vivid.window.colorSaturationMapping = false;
+        }
     }
     if (std::isfinite(payload.targetedDisplayNits) && payload.targetedDisplayNits > 0.0f) {
-        // Same units and clamps as the bitstream Vivid path applies.
         metadata.targetedDisplayNits =
             std::clamp(payload.targetedDisplayNits, 1.0f, 10000.0f);
         metadata.hasTargetedDisplay = true;
@@ -726,14 +947,15 @@ FFFResult HdrProcessor::SetInjectedMetadataPackets(
             tagged.vivid = payload;
             validated.push_back(std::move(tagged));
         } else if (packet.kind == static_cast<std::uint32_t>(HdrMetadataKind::ExternalColorTransform)) {
-            if (packet.kindVersion != 1 || packet.payload == nullptr ||
+            if ((packet.kindVersion != 1 && packet.kindVersion != 2) || packet.payload == nullptr ||
                 packet.payloadSize != sizeof(FFF3FPColorTransformPayload))
                 return FFFResult::InvalidArgument;
             if (transformCount >= kMaxExternalTransformEntries)
                 return FFFResult::InvalidArgument;
             auto payload = std::make_shared<FFF3FPColorTransformPayload>();
             std::memcpy(payload.get(), packet.payload, sizeof(*payload));
-            if (!ValidColorTransform(*payload)) return FFFResult::InvalidArgument;
+            if (payload->version != packet.kindVersion ||
+                !ValidColorTransform(*payload)) return FFFResult::InvalidArgument;
             ++transformCount;
             InjectedEntry tagged;
             tagged.kind = HdrMetadataKind::ExternalColorTransform;
@@ -977,6 +1199,7 @@ const char* HdrProcessor::FormatName(const FFF3FPHdrFormat format) noexcept {
     case FFF3FPHdrFormat::Hdr10Plus: return "HDR10+";
     case FFF3FPHdrFormat::Hlg: return "HLG";
     case FFF3FPHdrFormat::HdrVivid: return "HDR Vivid";
+    case FFF3FPHdrFormat::Smpte2094App5: return "Eclipsa Video (2094-50)";
     default: return "SDR";
     }
 }
@@ -988,6 +1211,7 @@ const char* HdrProcessor::ProcessingPathName(const FFF3FPHdrProcessingPath path)
     case FFF3FPHdrProcessingPath::HlgDisplayMapped: return "HLG display mapping";
     case FFF3FPHdrProcessingPath::ExternalDynamic: return "Caller-supplied colour transform";
     case FFF3FPHdrProcessingPath::HdrVividDynamic: return "HDR Vivid dynamic peak mapping";
+    case FFF3FPHdrProcessingPath::Smpte2094App5Dynamic: return "SMPTE 2094-50 headroom-adaptive tone mapping";
     default: return "None";
     }
 }

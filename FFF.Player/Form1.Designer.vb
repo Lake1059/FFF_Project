@@ -293,6 +293,7 @@ Partial Class Form1
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MB_标题栏菜单按钮)
         Panel1.Location = New Point(42, 48)
@@ -336,6 +337,7 @@ Partial Class Form1
         ' 
         Panel3.BackColor = Color.Transparent
         Panel3.BackColor1 = Color.Transparent
+        Panel3.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel3.BorderSize = 0
         Panel3.Controls.Add(Panel4)
         Panel3.Controls.Add(JustEmptyControl19)
@@ -370,6 +372,7 @@ Partial Class Form1
         ' 
         Panel4.BackColor = Color.Transparent
         Panel4.BackColor1 = Color.Transparent
+        Panel4.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel4.BorderSize = 0
         Panel4.Controls.Add(MB_弹幕开关)
         Panel4.Controls.Add(JEC_弹幕开关前面的空白占位)
@@ -940,6 +943,7 @@ Partial Class Form1
         ' 
         Panel2.BackColor = Color.Transparent
         Panel2.BackColor1 = Color.Transparent
+        Panel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel2.BorderSize = 0
         Panel2.Controls.Add(JustEmptyControl4)
         Panel2.Controls.Add(ETB_媒体进度条)
@@ -1059,6 +1063,7 @@ Partial Class Form1
         ' 
         P_剪辑区间按钮容器.BackColor = Color.Transparent
         P_剪辑区间按钮容器.BackColor1 = Color.Transparent
+        P_剪辑区间按钮容器.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         P_剪辑区间按钮容器.BorderSize = 0
         P_剪辑区间按钮容器.Controls.Add(MB_传给3FUI)
         P_剪辑区间按钮容器.Controls.Add(JustEmptyControl24)
@@ -1316,6 +1321,7 @@ Partial Class Form1
         ' 
         MP_DX视频容器.BackColor = Color.Transparent
         MP_DX视频容器.BackColor1 = Color.Transparent
+        MP_DX视频容器.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         MP_DX视频容器.BorderSize = 0
         MP_DX视频容器.Controls.Add(Panel1)
         MP_DX视频容器.Dock = DockStyle.Fill
