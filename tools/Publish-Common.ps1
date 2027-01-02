@@ -1,4 +1,14 @@
-﻿function Get-PublishOutputDirectory {
+﻿# 发布规范：
+# - 3FP 发布为单文件：FFF.Player.exe 内嵌托管程序集与全部原生 DLL，输出目录只放这一个 exe。
+#   原生 DLL 经 Brotli 压缩后以 EmbeddedResource（NativeRuntime.*.br）编进 FFF.Player.dll，
+#   启动时由 原生运行库自解包 解压写到 exe 同目录（FFF.Native 现有搜索序直接加载）。不使用
+#   IncludeNativeLibrariesForSelfExtract / IncludeAllContentForSelfExtract，避免 .NET 宿主
+#   把文件解到 %TEMP%\.net；也不要设置 DOTNET_BUNDLE_EXTRACT_BASE_DIR 指向用户目录。
+# - 运行数据（设置、播放进度、AI 字幕、关键帧索引）写在 exe 同目录，
+#   不写 %LOCALAPPDATA% 等用户数据目录。
+# - 每次单文件发布都会现算最终 exe 的 SHA-256，写入同目录 <exe>.sha256
+#   （`<小写十六进制>  FFF.Player.exe`，sha256sum 格式），并在发布输出中打印。
+function Get-PublishOutputDirectory {
     param([string]$ProjectRoot, [string]$OutputDirectory, [string]$DefaultDirectory)
     if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = $DefaultDirectory }
     if (-not [IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory = Join-Path $ProjectRoot $OutputDirectory }
@@ -41,16 +51,33 @@ function Assert-NoFdkAacClosure {
 
 function Assert-NoDolbyHostBranding {
     param([string]$Directory)
+    # The legal NOTICE necessarily names third-party trademarks (Dolby, Dolby
+    # Vision, Dolby Atmos, ...). Single-file builds embed NOTICE for the in-app
+    # license viewer, so strip that exact notice text before rejecting branding
+    # words in host UI/code.
+    $noticePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'licenses\NOTICE'
+    $noticeLatin = if (Test-Path -LiteralPath $noticePath) {
+        [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($noticePath))
+    } else { '' }
     foreach ($name in @('FFF.Player.exe', 'FFF.Player.dll', 'FFF.Native.dll')) {
         $path = Join-Path $Directory $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         $bytes = [IO.File]::ReadAllBytes($path)
+        if ($noticeLatin) {
+            # Strip by raw bytes before decoding: the notice contains UTF-8
+            # Chinese, so a text-level replace misses in ASCII/Unicode views.
+            $raw = [Text.Encoding]::Latin1.GetString($bytes).Replace($noticeLatin, '')
+            $bytes = [Text.Encoding]::Latin1.GetBytes($raw)
+        }
         foreach ($encoding in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode, [Text.Encoding]::UTF8)) {
             $text = $encoding.GetString($bytes)
-            foreach ($needle in @('Dolby', '杜比')) {
-                if ($text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                    throw "Host body contains forbidden Dolby branding '$needle': $path"
-                }
+            # Match standalone branding words only. Single-file bundles contain
+            # third-party metadata identifiers such as Vortice's DolbyAc2 /
+            # WAVE_FORMAT_DOLBY_AC3_SPDIF, which are not host UI branding.
+            if ([regex]::IsMatch($text,
+                    '(?<![A-Za-z0-9_])(Dolby|杜比)(?![A-Za-z0-9_])',
+                    [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                throw "Host body contains forbidden Dolby branding: $path"
             }
         }
     }
@@ -83,6 +110,9 @@ function Publish-SingleExecutable {
     param([string]$StagingDirectory, [string]$OutputDirectory, [string]$Product,
         [string]$Framework, [switch]$AllowFrameworkMismatch)
 
+    Assert-NoExternalPublishModules -Directory $StagingDirectory
+    Assert-NoDolbyHostBranding -Directory $StagingDirectory
+    Assert-NoExternalPublishModules -Directory $OutputDirectory
     $entries = @(Get-ChildItem -LiteralPath $StagingDirectory -Force)
     $fileName = "$Product.exe"
     if ($entries.Count -ne 1 -or $entries[0].PSIsContainer -or $entries[0].Name -ne $fileName) {
@@ -92,6 +122,14 @@ function Publish-SingleExecutable {
     if (-not $AllowFrameworkMismatch) { Assert-ProductFrameworkPair @pair -CheckOnly }
 
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    # The output folder is owned by publish: drop stale product binaries from
+    # an older layout, but keep runtime data that lives beside the exe:
+    # settings, playback progress, logs, AI subtitle data, etc.
+    foreach ($existing in @(Get-ChildItem -LiteralPath $OutputDirectory -File -Force)) {
+        if ($existing.Name -ne $fileName -and $existing.Extension -match '^\.(dll|exe)$') {
+            Remove-Item -LiteralPath $existing.FullName -Force
+        }
+    }
     $executable = Join-Path $OutputDirectory $fileName
     $pending = Join-Path $OutputDirectory ("$fileName.new-" + [Guid]::NewGuid().ToString('N'))
     try {
@@ -106,7 +144,15 @@ function Publish-SingleExecutable {
         if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending -Force }
     }
     Assert-ProductFrameworkPair @pair
+    # 发布完成后对最终交付的 exe 现算哈希：用 SHA-256（.NET 走系统 CNG/SHA-NI 硬件加速，
+    # 与内部原生运行库 manifest 的校验算法一致，Windows certutil/sha256sum/Get-FileHash
+    # 都能直接复验），同时落一个 sha256sum 格式的旁路校验文件，发布日志也打印一份。
+    $hash = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sidecar = "$executable.sha256"
+    [IO.File]::WriteAllText($sidecar, "$hash  $fileName`n", [Text.Encoding]::ASCII)
     Write-Host "Single-file publish completed: $executable ($($entries[0].Length) bytes)"
+    Write-Host "SHA-256: $hash"
+    Write-Host "SHA-256 file: $sidecar"
 }
 
 function Assert-PlayerRawKernel {

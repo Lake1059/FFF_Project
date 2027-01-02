@@ -1,3 +1,5 @@
+Imports LakeUI
+
 ''' <summary>播放器的实时诊断与完整媒体元数据视图。</summary>
 Public Class Form媒体信息
     Private ReadOnly 获取媒体 As Func(Of 媒体信息)
@@ -6,6 +8,8 @@ Public Class Form媒体信息
     Private ReadOnly 获取输出尺寸 As Func(Of Size)
     Private ReadOnly 获取音频峰值 As Func(Of Single())
     Private ReadOnly 获取输入音频峰值 As Func(Of Single())
+    Private ReadOnly 获取诊断记录 As Func(Of String)
+    Private ReadOnly 获取媒体路径 As Func(Of String)
     Private ReadOnly 响度条 As LakeUI.ExcellentProgressBar()
     Private ReadOnly 输入响度条 As LakeUI.ExcellentProgressBar()
     Private ReadOnly 刷新定时器 As New LakeUI.PrecisionTimer With {.Interval = 200, .SynchronizingObject = Me}
@@ -15,6 +19,17 @@ Public Class Form媒体信息
     Private 上次采样时钟 As Long
     Private 最近实际帧率 As Double
     Private 元数据签名 As String = String.Empty
+    Private 布局校准已排队 As Boolean
+    ' 动态元数据在媒体信息页的“开流取一次”粘滞：逐帧值直接进签名会让 200ms
+    ' 刷新反复重建列表并清掉选中项。换片/换流/换档后重置，取到首个有效读数冻结。
+    Private 动态亮度键 As String = String.Empty
+    Private 动态亮度已取 As Boolean
+    Private 动态亮度版本 As Integer = -1
+    Private 动态亮度窗口数 As Integer
+    Private 动态亮度目标尼特 As Integer
+    Private 动态亮度峰值尼特 As Integer
+    Private 动态亮度特性 As UInteger
+    Private 动态亮度曲线峰值尼特 As Integer
 
     Public Sub New(Optional mediaProvider As Func(Of 媒体信息) = Nothing,
                    Optional snapshotProvider As Func(Of 播放器快照) = Nothing,
@@ -25,7 +40,9 @@ Public Class Form媒体信息
                    Optional wasapiProvider As Func(Of WASAPI共享模式) = Nothing,
                    Optional outputSizeProvider As Func(Of Size) = Nothing,
                    Optional audioPeakProvider As Func(Of Single()) = Nothing,
-                   Optional inputAudioPeakProvider As Func(Of Single()) = Nothing)
+                   Optional inputAudioPeakProvider As Func(Of Single()) = Nothing,
+                   Optional diagnosticNoticeProvider As Func(Of String) = Nothing,
+                   Optional mediaPathProvider As Func(Of String) = Nothing)
         InitializeComponent()
         响度条 = {输出EPB_L, 输出EPB_R, 输出EPB_C, 输出EPB_LFE, 输出EPB_SL, 输出EPB_SR, 输出EPB_BL, 输出EPB_BR}
         输入响度条 = {输入EPB_L, 输入EPB_R, 输入EPB_C, 输入EPB_LFE, 输入EPB_SL, EPB_SR输入, 输入EPB_BL, 输入EPB_BR}
@@ -33,18 +50,21 @@ Public Class Form媒体信息
         获取WASAPI模式 = wasapiProvider : 获取输出尺寸 = outputSizeProvider
         获取音频峰值 = audioPeakProvider
         获取输入音频峰值 = inputAudioPeakProvider
+        获取诊断记录 = diagnosticNoticeProvider
+        获取媒体路径 = mediaPathProvider
     End Sub
 
     Private Sub Form媒体信息_Load(sender As Object, e As EventArgs) Handles MyBase.Load
         Form1.ThisIsYourWindow1.Attach(Me)
         字体控制.设置控件字体(设置.实例对象.字体, Me, Nothing, True)
         If UltraDetailListView1.Columns.Count > 0 Then UltraDetailListView1.Columns(0).Text = "媒体参数"
-        调整左栏宽度() : 调整列表列宽() : 调整响度计布局() : 重置响度条() : 刷新()
+        校准宽度() : 调整响度计布局() : 重置响度条() : 刷新()
         ' 在启动一秒定时器前先建立基线，这样首个 Tick 就能给出完整的一秒统计值。
         更新实际帧率(安全获取(获取快照))
         AddHandler 刷新定时器.Tick, AddressOf 刷新定时器_Tick
         AddHandler 响度刷新定时器.Tick, AddressOf 响度刷新定时器_Tick
         AddHandler 帧率刷新定时器.Tick, AddressOf 帧率刷新定时器_Tick
+        AddHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
         刷新定时器.Start()
         响度刷新定时器.Start()
         帧率刷新定时器.Start()
@@ -54,11 +74,46 @@ Public Class Form媒体信息
         刷新定时器.Stop() : 刷新定时器.Dispose()
         响度刷新定时器.Stop() : 响度刷新定时器.Dispose()
         帧率刷新定时器.Stop() : 帧率刷新定时器.Dispose()
+        RemoveHandler LakeUI.GlobalOptions.UIScaleChanged, AddressOf UI倍率变化
     End Sub
 
     Private Sub Form媒体信息_SizeChanged(sender As Object, e As EventArgs) Handles MyBase.SizeChanged
-        调整列表列宽()
+        请求宽度校准()
         调整响度计布局()
+    End Sub
+
+    Private Sub Form媒体信息_DpiChanged(sender As Object, e As DpiChangedEventArgs) Handles MyBase.DpiChanged
+        ' WinForms applies the new DPI scale after this notification. Defer until
+        ' the child layout has settled so we measure the final device-pixel sizes.
+        请求宽度校准()
+    End Sub
+
+    Private Sub UI倍率变化(sender As Object, e As EventArgs)
+        请求宽度校准()
+    End Sub
+
+    Private Sub 宽度容器尺寸变化(sender As Object, e As EventArgs) Handles Panel1.SizeChanged,
+            Panel2.SizeChanged, UltraDetailListView1.SizeChanged
+        请求宽度校准()
+    End Sub
+
+    Private Sub 请求宽度校准()
+        If IsDisposed OrElse Not IsHandleCreated OrElse 布局校准已排队 Then Return
+        布局校准已排队 = True
+        Try
+            BeginInvoke(Sub()
+                            布局校准已排队 = False
+                            If IsDisposed Then Return
+                            校准宽度()
+                        End Sub)
+        Catch ex As InvalidOperationException
+            布局校准已排队 = False
+        End Try
+    End Sub
+
+    Private Sub 校准宽度()
+        调整左栏宽度()
+        调整列表列宽()
     End Sub
 
     Private Sub 刷新定时器_Tick(sender As Object, e As EventArgs)
@@ -131,6 +186,50 @@ Public Class Form媒体信息
     End Sub
 
     Private Sub 刷新列表(信息 As 媒体信息, 快照 As 播放器快照)
+        Dim 媒体路径 = If(获取媒体路径 Is Nothing, String.Empty, If(安全获取(获取媒体路径), String.Empty))
+        Dim 动态键 = If(信息 Is Nothing OrElse 快照 Is Nothing, String.Empty,
+            $"{媒体路径}|{信息.文件大小}|{信息.时长100纳秒}|{快照.当前视频流}|{快照.当前音频流}|{快照.实际色彩模式}")
+        If 动态键 <> 动态亮度键 Then
+            动态亮度键 = 动态键
+            动态亮度已取 = False
+            动态亮度版本 = -1
+            动态亮度窗口数 = 0
+            动态亮度目标尼特 = 0
+            动态亮度峰值尼特 = 0
+            动态亮度特性 = 0UI
+            动态亮度曲线峰值尼特 = 0
+        End If
+        If 快照 Is Nothing OrElse Not 快照.动态HDR元数据有效 Then
+            ' 动态 HDR 保持超时/回退静态后，流级快照会变回无效；此时必须清掉
+            ' 之前锁存的版本、范围和映射特性，不能继续显示“动态映射生效”。
+            If 动态亮度已取 OrElse 动态亮度特性 <> 0UI OrElse 动态亮度曲线峰值尼特 <> 0 Then
+                动态亮度已取 = False
+                动态亮度版本 = -1
+                动态亮度窗口数 = 0
+                动态亮度目标尼特 = 0
+                动态亮度峰值尼特 = 0
+                动态亮度特性 = 0UI
+                动态亮度曲线峰值尼特 = 0
+            End If
+        Else
+            If Not 动态亮度已取 Then
+                Dim 版本 = 快照.动态HDR元数据应用版本
+                If (版本 >= 0 AndAlso 版本 < 255) OrElse 快照.动态HDR元数据窗口数 > 0 OrElse
+                   快照.动态HDR元数据目标尼特 > 0 OrElse 快照.源峰值尼特 > 0 Then
+                    动态亮度已取 = True
+                    If 版本 >= 0 AndAlso 版本 < 255 Then 动态亮度版本 = 版本
+                    动态亮度窗口数 = 快照.动态HDR元数据窗口数
+                    动态亮度目标尼特 = 快照.动态HDR元数据目标尼特
+                    动态亮度峰值尼特 = CInt(快照.源峰值尼特)
+                End If
+            End If
+            ' 片内映射特性位在首帧着色器参数上传后才非零，可能晚于上面的首帧元数据锁存，
+            ' 因此单独按「非零即更新」锁存，避免被永久锁成 0；动态失效时由上方整块清除。
+            If 快照.动态色调映射特性 <> 0 Then
+                动态亮度特性 = 快照.动态色调映射特性
+                动态亮度曲线峰值尼特 = 快照.动态窗口目标曲线峰值尼特
+            End If
+        End If
         ' 签名只收“换片/换流/用户动作”才会变的东西。HDR规格、HDR处理路径、
         ' 动态HDR元数据有效是内核逐帧口径（无 SEI 的帧会被判回流级状态），
         ' 进签名会让列表每个 200ms 周期整体重建、选中项反复被清——正是那个
@@ -138,7 +237,8 @@ Public Class Form媒体信息
         ' x.HDR处理说明 / x.动态HDR元数据），它们的任何变化仍在签名里。
         Dim HDR签名 = If(快照 Is Nothing, String.Empty,
             $"{快照.当前视频流}:{快照.实际色彩模式}:{快照.HDR回退有效}:{快照.显示器峰值尼特}:{快照.HDR有效目标峰值尼特}")
-        Dim 签名 = If(信息 Is Nothing, "", $"{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}")
+        Dim 诊断文本 As String = If(获取诊断记录 Is Nothing, String.Empty, If(安全获取(获取诊断记录), String.Empty))
+        Dim 签名 = If(信息 Is Nothing, "", $"{媒体路径}|{信息.格式}|{信息.文件大小}|{信息.时长100纳秒}|{HDR签名}|{String.Join(";", 信息.流.Select(Function(x) $"{x.索引}:{x.流ID}:{x.编码}:{x.比特率}:{x.流大小}:{x.位深度}:{x.标称帧率分子}/{x.标称帧率分母}:{x.HDR格式}:{x.HDR兼容规格}:{x.HDR处理说明}:{x.HDR10Plus应用版本}:{x.增强层解码像素格式}:{x.增强层硬件加速}:{x.制片显示器色彩原色}:{x.最大内容亮度}:{x.色彩模型}:{x.色度抽样}:{x.色彩签名}:{x.场序}:{x.原始采样位数}:{x.未压缩内容MD5}"))}|dyn:{动态亮度已取}:{动态亮度版本}:{动态亮度窗口数}:{动态亮度目标尼特}:{动态亮度峰值尼特}:{动态亮度特性}:{动态亮度曲线峰值尼特}|diag:{诊断文本}")
         If 签名 = 元数据签名 Then Return
         元数据签名 = 签名
         ' 重建前捕获选中项的稳定标识（分组名 + 首子项文本），填充完成后恢复；
@@ -182,10 +282,29 @@ Public Class Form媒体信息
                     Dim 当前流 = 快照 IsNot Nothing AndAlso 快照.当前视频流 = 流.索引
                     添加条目如果有值(group, "HDR 处理路径", 流.HDR处理说明)
                     If 快照 IsNot Nothing AndAlso 快照.当前视频流 = 流.索引 Then
-                        ' 流级口径：这条只在流真的声明了动态元数据时出现。
-                        ' 内核媒体 JSON 的 dynamicHdrMetadata 已脱钩逐帧状态（流声明恒定），
-                        ' 不再有"当前帧已启用/未启用"的逐帧横跳。
-                        添加条目如果有值(group, "动态 HDR 映射", If(流.动态HDR元数据, "流声明动态元数据", String.Empty))
+                        ' 以当前流快照为准：HDR10+ 保持超时后内核会清掉流级动态状态，
+                        ' 这里不能继续沿用媒体信息 JSON 里的旧 `动态HDR元数据`。
+                        添加条目如果有值(group, "动态 HDR 映射", If(快照.动态HDR元数据有效, "动态元数据已启用", String.Empty))
+                        If 动态亮度已取 Then
+                            Dim 版本 = If(动态亮度版本 >= 0, 动态亮度版本, 流.HDR10Plus应用版本)
+                            Dim 是2094_50 = (快照.HDR规格 = HDR格式.SMPTE2094App5) OrElse
+                                (动态亮度特性 And 原生动态色调映射特性.SMPTE2094_50余量映射) <> 0 OrElse
+                                String.Equals(流.HDR格式, "Eclipsa Video (2094-50)", StringComparison.Ordinal)
+                            If 版本 >= 0 Then
+                                If 是2094_50 Then
+                                    添加条目如果有值(group, "2094-50 版本", $"application_version={版本}（ST 2094-50 Application #5 / Eclipsa Video）")
+                                Else
+                                    添加条目如果有值(group, "HDR10+ 版本", HDR10Plus版本说明(版本))
+                                End If
+                            End If
+                            Dim 范围 As New System.Collections.Generic.List(Of String)
+                            If 动态亮度峰值尼特 > 0 Then 范围.Add($"场景峰值 {动态亮度峰值尼特} cd/m²")
+                            If 动态亮度目标尼特 > 0 Then 范围.Add($"目标显示 {动态亮度目标尼特} cd/m²")
+                            If 动态亮度窗口数 > 0 Then 范围.Add($"{动态亮度窗口数} 个处理窗口")
+                            If 动态亮度曲线峰值尼特 > 0 Then 范围.Add($"曲线峰值 {动态亮度曲线峰值尼特} cd/m²")
+                            添加条目如果有值(group, "动态亮度范围", String.Join("，", 范围))
+                        End If
+                        If 动态亮度特性 <> 0 Then 添加条目如果有值(group, "动态映射生效", 动态映射特性说明(动态亮度特性))
                         If 快照.实际色彩模式 = 色彩输出模式.峰值映射HDR Then
                             If 快照.显示器峰值尼特 > 0 Then
                                 添加条目(group, "HDR 显示范围", $"峰值 {快照.显示器峰值尼特:0} cd/m²，全屏 {快照.显示器全屏峰值尼特:0} cd/m²")
@@ -245,6 +364,20 @@ Public Class Form媒体信息
                     添加条目如果有值(group, "未压缩内容 MD5", 流.未压缩内容MD5)
                 End If
             Next
+            ' 报错相关：本次播放内核记录的就地诊断（只驻内存、不落盘），固定放在列表最下方。
+            添加分组("diagnostics", "报错相关")
+            Dim 诊断行 = If(String.IsNullOrWhiteSpace(诊断文本),
+                Array.Empty(Of String)(),
+                诊断文本.Split(New Char() {ControlChars.Cr, ControlChars.Lf}, StringSplitOptions.RemoveEmptyEntries))
+            If 诊断行.Length = 0 Then
+                添加条目("diagnostics", "诊断", "无")
+            Else
+                For i = 0 To 诊断行.Length - 1
+                    Dim 内容 = 诊断行(i).Trim()
+                    If 内容.Length = 0 Then Continue For
+                    添加条目("diagnostics", If(诊断行.Length > 1, $"诊断 {i + 1}", "诊断"), 内容)
+                Next
+            End If
             ' 恢复重建前的选中（EndUpdate 统一重建选中索引，比逐条刷新便宜）。
             If 选中标识.Count > 0 Then
                 For Each 项 In UltraDetailListView1.Items
@@ -255,6 +388,28 @@ Public Class Form媒体信息
             UltraDetailListView1.EndUpdate() : UltraDetailListView1.RefreshItems()
         End Try
     End Sub
+
+    Friend Shared Function HDR10Plus版本说明(版本 As Integer) As String
+        Select Case 版本
+            Case 0 : Return "v0（ST 2094-40 早期版：支持多窗口、椭圆选择、实际峰值表与饱和度权重）"
+            Case 1 : Return "v1（application_version=1，现行 CTA-861-H 单窗口）"
+            Case Else : Return $"v{版本}"
+        End Select
+    End Function
+
+    ''' <summary>片内映射实际生效特性说明；曲线未应用时返回空串（纯函数供测试）。</summary>
+    Friend Shared Function 动态映射特性说明(特性 As UInteger) As String
+        If (特性 And 原生动态色调映射特性.曲线已应用) = 0 Then Return String.Empty
+        Dim 输出目标 = If((特性 And 原生动态色调映射特性.HDR输出映射) <> 0, "HDR 输出片内映射", "SDR 输出片内映射")
+        Dim 项目 As New System.Collections.Generic.List(Of String)
+        If (特性 And 原生动态色调映射特性.局部窗口) <> 0 Then 项目.Add("局部窗口")
+        If (特性 And 原生动态色调映射特性.椭圆选择器) <> 0 Then 项目.Add("椭圆选择")
+        If (特性 And 原生动态色调映射特性.目标实际峰值表) <> 0 Then 项目.Add("目标实际峰值表")
+        If (特性 And 原生动态色调映射特性.母版实际峰值表) <> 0 Then 项目.Add("母版实际峰值表")
+        If (特性 And 原生动态色调映射特性.饱和度映射) <> 0 Then 项目.Add("饱和度映射")
+        If (特性 And 原生动态色调映射特性.SMPTE2094_50余量映射) <> 0 Then 项目.Add("2094-50 余量自适应")
+        Return If(项目.Count = 0, 输出目标, $"{输出目标}（{String.Join("、", 项目)}）")
+    End Function
 
     Private Sub 添加分组(name As String, text As String)
         UltraDetailListView1.Groups.Add(New LakeUI.UltraDetailListView.ListGroup(name, text))
@@ -271,15 +426,61 @@ Public Class Form媒体信息
         添加分组(group, groupText) : 添加条目(group, name, value)
     End Sub
     Private Sub 调整左栏宽度()
-        If 输出音频响度计 Is Nothing OrElse 输出音频响度计.ClientSize.Width <= 0 Then Return
-        Dim contentWidth = 输出音频响度计.Controls.OfType(Of Control)().Where(Function(x) x.Dock = DockStyle.Left).Sum(Function(x) x.Width)
+        If 输出音频响度计 Is Nothing OrElse Panel1 Is Nothing Then Return
+        Dim 输出布局 = 输出音频响度计.DeviceLayout
+        If 输出布局 Is Nothing OrElse 输出布局.ClientSize.Width <= 0 Then Return
+        Dim contentWidth = 输出音频响度计.Controls.OfType(Of Control)().
+            Where(Function(x) x.Dock = DockStyle.Left).Sum(Function(x) x.Width)
         If contentWidth <= 0 Then Return
-        Panel1.Width = Math.Max(Panel1.Padding.Horizontal + contentWidth, Panel1.Width + contentWidth - 输出音频响度计.ClientSize.Width)
-        Panel1.MinimumSize = New Size(Panel1.Width, 0)
+        ' Control.Width / Padding / ClientSize 是设备像素，LakeUI 逻辑 Width 不是；
+        ' 混用会在高 DPI 下把左栏放大约一倍，在卡片右侧留下大量空白并挤占右栏。
+        Dim 左栏布局 = Panel1.DeviceLayout
+        Dim targetWidth = Math.Max(左栏布局.Padding.Horizontal + contentWidth,
+                                   左栏布局.Width + contentWidth - 输出布局.ClientSize.Width)
+        ' Keep the panel wide enough for its fixed-width meters, but don't pin
+        ' MinimumSize to a previous DPI's width: that prevented shrinking after
+        ' moving the window back to a lower-DPI monitor.
+        If 左栏布局.MinimumSize.Width <> targetWidth Then
+            左栏布局.MinimumSize = New Size(targetWidth, 左栏布局.MinimumSize.Height)
+        End If
+        If 左栏布局.Width <> targetWidth Then 左栏布局.Width = targetWidth
     End Sub
+
     Private Sub 调整列表列宽()
-        UltraDetailListView1.Columns(0).Width = UltraDetailListView1.Width - UltraDetailListView1.Padding.Left - UltraDetailListView1.Padding.Right - UltraDetailListView1.BorderRadius * 2 - UltraDetailListView1.ScrollBarWidth * 2
+        If UltraDetailListView1 Is Nothing OrElse UltraDetailListView1.Columns.Count = 0 OrElse
+           UltraDetailListView1.ClientSize.Width <= 0 Then Return
+        Dim dpi = Math.Max(1, LakeUI.D3D_D2DInterop.GetCurrentDpi(UltraDetailListView1))
+        Dim scale = CSng(dpi) / 96.0F * LakeUI.GlobalOptions.UIScale
+        UltraDetailListView1.Columns(0).Width = 计算媒体参数列宽(
+            UltraDetailListView1.DeviceLayout.ClientSize.Width, UltraDetailListView1.DeviceLayout.Padding.Horizontal,
+            UltraDetailListView1.BorderSize, UltraDetailListView1.BorderRadius,
+            UltraDetailListView1.ScrollBarWidth, scale)
     End Sub
+
+    ''' <summary>
+    ''' Keeps the single detail column inside the same device-pixel content area
+    ''' used by UltraDetailListView and its vertical scrollbar.
+    ''' </summary>
+    Friend Shared Function 计算媒体参数列宽(客户区宽度 As Integer, 水平内边距 As Integer,
+                                         边框宽度 As Integer, 圆角半径 As Integer,
+                                         滚动条宽度 As Integer, 有效缩放比例 As Single) As Integer
+        If Not Single.IsFinite(有效缩放比例) OrElse 有效缩放比例 <= 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(有效缩放比例))
+        End If
+        If 客户区宽度 < 0 OrElse 水平内边距 < 0 OrElse 边框宽度 < 0 OrElse
+           圆角半径 < 0 OrElse 滚动条宽度 < 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(客户区宽度), "布局尺寸不能为负数。")
+        End If
+        Dim borderInset = CInt(边框宽度 * 有效缩放比例)
+        Dim radiusInset = CInt(圆角半径 * 有效缩放比例) \ 2
+        Dim inset = Math.Max(borderInset, radiusInset)
+        Dim scrollWidth = CInt(滚动条宽度 * 有效缩放比例)
+        ' LakeUI expands TrackRect by Margin on both sides of the track.
+        ' Margin is a device-pixel constant in the renderer.
+        Dim scrollReserve = If(scrollWidth > 0,
+                               scrollWidth + D3D_ScrollBarRenderer.Margin * 2, 0)
+        Return Math.Max(1, 客户区宽度 - 水平内边距 - inset * 2 - scrollReserve)
+    End Function
 
     Private Sub 更新实际帧率(snapshot As 播放器快照)
         Dim now = Stopwatch.GetTimestamp()

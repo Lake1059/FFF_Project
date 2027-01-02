@@ -67,6 +67,7 @@ Partial Class Form设置_设备与性能
         ' 
         ModernPanel6.BackColor = Color.Transparent
         ModernPanel6.BackColor1 = Color.Transparent
+        ModernPanel6.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel6.BorderSize = 0
         ModernPanel6.Controls.Add(MCB_LakeUI渲染引擎API)
         ModernPanel6.Controls.Add(JustEmptyControl1)
@@ -178,6 +179,7 @@ Partial Class Form设置_设备与性能
         ' 
         ModernPanel7.BackColor = Color.Transparent
         ModernPanel7.BackColor1 = Color.Transparent
+        ModernPanel7.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel7.BorderSize = 0
         ModernPanel7.Controls.Add(MCB_动态范围)
         ModernPanel7.Controls.Add(JustEmptyControl5)
@@ -333,6 +335,7 @@ Partial Class Form设置_设备与性能
         ' 
         ModernPanel3.BackColor = Color.Transparent
         ModernPanel3.BackColor1 = Color.Transparent
+        ModernPanel3.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel3.BorderSize = 0
         ModernPanel3.Controls.Add(ETB_蓝牙额外延迟补偿)
         ModernPanel3.Controls.Add(JustEmptyControl4)
@@ -348,7 +351,7 @@ Partial Class Form设置_设备与性能
         ' 
         ' ETB_蓝牙额外延迟补偿
         ' 
-        ETB_蓝牙额外延迟补偿.BackColor = Color.Transparent
+        ETB_蓝牙额外延迟补偿.BackColor = Color.FromArgb(0, 0, 0, 0)
         ETB_蓝牙额外延迟补偿.Dock = DockStyle.Fill
         ETB_蓝牙额外延迟补偿.LabelColor = Color.FromArgb(CByte(120), CByte(255), CByte(255), CByte(255))
         ETB_蓝牙额外延迟补偿.LabelLineColor = Color.FromArgb(CByte(120), CByte(255), CByte(255), CByte(255))
@@ -448,6 +451,7 @@ Partial Class Form设置_设备与性能
         ' 
         ModernPanel5.BackColor = Color.Transparent
         ModernPanel5.BackColor1 = Color.Transparent
+        ModernPanel5.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel5.BorderSize = 0
         ModernPanel5.Controls.Add(MCB_音频直通)
         ModernPanel5.Controls.Add(JustEmptyControl6)
@@ -539,6 +543,7 @@ Partial Class Form设置_设备与性能
         ' 
         ModernPanel4.BackColor = Color.Transparent
         ModernPanel4.BackColor1 = Color.Transparent
+        ModernPanel4.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel4.BorderSize = 0
         ModernPanel4.Controls.Add(MCB_视频缩放质量)
         ModernPanel4.Dock = DockStyle.Top
@@ -585,6 +590,7 @@ Partial Class Form设置_设备与性能
         ' 
         ModernPanel2.BackColor = Color.Transparent
         ModernPanel2.BackColor1 = Color.Transparent
+        ModernPanel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel2.BorderSize = 0
         ModernPanel2.Controls.Add(MCB_音频缓冲区策略)
         ModernPanel2.Controls.Add(JustEmptyControl2)
@@ -690,6 +696,7 @@ Partial Class Form设置_设备与性能
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MCB_GPU视频解码设备)
         Panel1.Dock = DockStyle.Top

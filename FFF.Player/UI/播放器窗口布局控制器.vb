@@ -1,4 +1,4 @@
-''' <summary>
+﻿''' <summary>
 ''' 管理视频宿主窗口的重绑节流、首次 16:9 容器比例校正，以及“按内容原始尺寸”模式。
 ''' 内容原始尺寸只用于决定初始窗口几何；画面允许随窗口缩放，不锁定源像素 1:1。
 ''' </summary>
@@ -51,7 +51,9 @@ Friend NotInheritable Class 播放器窗口布局控制器
 
         AddHandler 画面控件.输出窗口创建, AddressOf 输出窗口已创建
         AddHandler 画面控件.SizeChanged, AddressOf 请求重绑
-        AddHandler 窗体.LocationChanged, AddressOf 请求重绑
+        ' 纯移动不重新绑定输出窗口：输出子窗口 HWND 不变，跨显示器由原生渲染器
+        ' 自行通过 MonitorFromWindow / RebindSwapChainToMonitor 处理，避免拖动结束
+        ' 后无意义 SetOutputWindow 打断呈现节奏。
         AddHandler 重绑计时器.Tick, AddressOf 重绑计时器_Tick
     End Sub
 
@@ -375,7 +377,6 @@ Friend NotInheritable Class 播放器窗口布局控制器
         重绑计时器.Stop()
         RemoveHandler 画面控件.输出窗口创建, AddressOf 输出窗口已创建
         RemoveHandler 画面控件.SizeChanged, AddressOf 请求重绑
-        RemoveHandler 窗体.LocationChanged, AddressOf 请求重绑
         RemoveHandler 重绑计时器.Tick, AddressOf 重绑计时器_Tick
         重绑计时器.Dispose()
     End Sub

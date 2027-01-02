@@ -68,6 +68,7 @@ Public Class Form1
     Private 视频自动HDR控制器 As 播放器视频自动HDR控制器
     Private 显示器唤醒 As 显示器唤醒请求
     Private 按钮图标 As 播放器按钮图标资源
+    Private 任务栏缩略图 As 播放器任务栏缩略图
     Private 设置窗口 As Form设置
     Private 媒体信息窗口 As Form媒体信息
     Private 当前视频打开尺寸策略 As 视频打开尺寸策略?
@@ -116,7 +117,7 @@ Public Class Form1
     Protected Overrides Sub OnLoad(e As EventArgs)
         MyBase.OnLoad(e)
         ' 图标加载（.NET 11 WFO3000：运行时逻辑不得留在 InitializeComponent，移到此处）。
-        ' 散装包从 ICO.ico 加载；单文件包不携带 sidecar，回退到 exe 内嵌图标的关联图标。
+        ' 非单文件构建从 ICO.ico 加载；单文件发布不携带 sidecar，回退到 exe 内嵌图标的关联图标。
         Dim 图标路径 As String = IO.Path.Combine(AppContext.BaseDirectory, "ICO.ico")
         If IO.File.Exists(图标路径) Then
             Icon = New Icon(图标路径)
@@ -180,6 +181,13 @@ Public Class Form1
                 Return
             End If
         End If
+        ' 模态移动循环期间切换到低延迟呈现：窗口被系统搬运时 DWM 合成按节拍放行交换链帧，
+        ' 拖动中的实时预览不保证每帧都被合成，Present(1,0) 会卡在等待帧同步/帧队列上，
+        ' 视频画面因此停顿、拖完再一次性跳到新位置（同步丢失导致的跳帧）。
+        ' SetInteractiveMove 让 Present 走 SyncInterval=0 的 tearing 路径并放宽帧率上限，
+        ' 不等垂直同步直接提交每一张新画面；之前误判的秒级假死来自嵌套模态循环和
+        ' LocationChanged 重绑（已分别由 PostMessage 与仅 SizeChanged 防抖解决），
+        ' 与这条呈现路径无关。
         If m.Msg = WM_ENTERSIZEMOVE Then 播放控制器?.设置窗口移动状态(True)
         MyBase.WndProc(m)
         If m.Msg = WM_EXITSIZEMOVE Then 播放控制器?.设置窗口移动状态(False)
@@ -221,6 +229,10 @@ Public Class Form1
         ' 句柄，一丁点都不依赖 chrome；Attach 实测 440.2 ms（其中 SetWindowPos
         ' (SWP_FRAMECHANGED) 258.5 ms 是固有成本），挡在开图前就是纯等待。
         ' 视频/音乐/无文件启动保持上游顺序：Load 内同步 Attach（30b2a7e DWM Cloak 方案）。
+        ' 视频画面与底部工具栏必须随窗口边框实时布局。LakeUI 的尺寸移动优化会在模态
+        ' 移动/缩放循环内冻结客户区坐标，拖边框缩放或从最大化拖回时视频与工具栏仍按
+        ' 旧窗口尺寸绘制并被新窗口裁切，画面看起来像损坏/错位。
+        ThisIsYourWindow1.SizeMoveRefreshOptimization = False
         本次启动图片优先 = 判定本次启动图片优先()
         If Not 本次启动图片优先 Then
             ThisIsYourWindow1.Attach(Me)
@@ -236,19 +248,28 @@ Public Class Form1
         设置.加载SP自定义图标()
         AddHandler 播放列表数据.列表变化, AddressOf 播放列表数据_列表变化
 
+        Dim 核心解析错误 = 尝试初始化核心和播放器()
+        If Not String.IsNullOrEmpty(核心解析错误) Then 核心文件错误说明 = 核心解析错误
+    End Sub
+
+    ''' <summary>解析并注入 FFmpeg 核心目录；成功时继续完成播放器主体初始化并返回空串。</summary>
+    Private Function 尝试初始化核心和播放器() As String
+        核心文件检查通过 = False
+        ' FFmpeg 核心解析必须在任何 FFF.Native 调用之前完成：手动目录经独立探针做全格式能力检测，
+        ' 未手动指定时按 同目录 → 系统环境变量 PATH 自动解析，之后把唯一目录注入原生 delay-load。
+        Dim 核心解析错误 = 准备FFmpeg核心目录()
+        If Not String.IsNullOrEmpty(核心解析错误) Then Return 核心解析错误
+
         Dim 缺失文件 = 核心文件名称.Where(Function(文件名) Not 可以加载核心文件(文件名)).
             Concat(FFmpeg核心文件前缀.
                 Where(Function(前缀) Not 可以加载核心文件(前缀)).
                 Select(Function(前缀) $"{前缀}.dll 或 {前缀}-数字.dll")).
             ToArray()
         If 缺失文件.Length > 0 Then
-            核心文件错误说明 = String.Join(vbCrLf, {
+            Return String.Join(vbCrLf, {
                 "以下播放器核心文件缺失或无法加载：",
-                String.Empty,
-                String.Join(vbCrLf, 缺失文件.Select(Function(文件名) $"  {文件名}")),
-                String.Empty,
-                "请将完整且同一份的 Shared FFmpeg 的 DLL 放到原程序目录（或 FFF3FP_HOST_DIR 指向的目录），或加入 PATH 后重新启动。"})
-            Return
+                String.Join("、", 缺失文件),
+                "请在弹出的 FFmpeg 核心页中选择包含完整核心文件的目录，或恢复自动后重新启动。"})
         End If
 
         按钮图标 = 播放器按钮图标资源.加载()
@@ -307,6 +328,7 @@ Public Class Form1
             Function() 播放控制器.当前媒体路径,
             Sub(文本) 信息图层呈现器?.显示操作信息(文本, &HFF69DF8BUI),
             Function() 播放控制器.读取原始帧(),
+            AddressOf 播放控制器.保存原始帧为Jxl并读取同帧Png,
             AddressOf 播放控制器.设置播放速度,
             Function() 播放控制器.当前视图旋转,
             AddressOf 播放控制器.安全读取媒体信息)
@@ -378,18 +400,21 @@ Public Class Form1
         AddHandler 播放控制器.媒体已打开, AddressOf 剪辑区间控制器.媒体已打开
         AddHandler 播放控制器.播放错误, AddressOf 播放控制器_播放错误
         AddHandler 播放控制器.操作提示, AddressOf 播放控制器_操作提示
+        AddHandler 播放控制器.跳转落点已确认, AddressOf 播放控制器_跳转落点已确认
         AddHandler 播放控制器.HDR输出状态已确认, AddressOf 播放控制器_HDR输出状态已确认
         AddHandler 播放控制器.外部字幕已加载, AddressOf 播放控制器_外部字幕已加载
         AddHandler 播放控制器.字幕选择已变化, AddressOf 播放控制器_字幕选择已变化
         AddHandler 播放控制器.外部弹幕已加载, AddressOf 播放控制器_外部弹幕已加载
         AddHandler 播放控制器.外部歌词已加载, AddressOf 播放控制器_外部歌词已加载
         AddHandler 界面呈现器.请求跳转到关键帧, AddressOf 界面呈现器_请求跳转到关键帧
+        AddHandler 界面呈现器.请求跳转到位置, AddressOf 界面呈现器_请求跳转到位置
         AddHandler 界面呈现器.音量已变更, AddressOf 界面呈现器_音量已变更
         AddHandler 界面呈现器.播放状态已刷新, AddressOf 剪辑区间控制器.播放状态已刷新
         ' 双耳策略的"跟随设备"就靠这条 100 ms 心跳：内核在默认端点变化后自己会重建
         ' 渲染器并重读端点形态，这里再把"形态还适不适用"折算一次下发。不另开
         ' 通知线程，也不给内核加设备回调。
         AddHandler 界面呈现器.播放状态已刷新, AddressOf 播放控制器_同步双耳策略
+        AddHandler 界面呈现器.播放状态已刷新, AddressOf 界面呈现器_播放状态已刷新
         AddHandler 剪辑区间控制器.模式已变化, AddressOf 剪辑区间控制器_模式已变化
         AddHandler MB_剪辑区间模式.Click, AddressOf 剪辑区间控制器.切换模式
         AddHandler P_剪辑区间按钮容器.SizeChanged, AddressOf 剪辑区间控制器.按钮容器大小已变化
@@ -419,16 +444,71 @@ Public Class Form1
         End If
         ' 内容原始尺寸模式在打开媒体后才决定窗口；启动阶段保留设计器默认尺寸，
         ' 避免先按 854×480 落位再被媒体事件改一次。
-        If Not 设置.实例对象.内容原始尺寸模式 Then
+        ' "最大化窗口"模式的置顶动作放在 Shown（chrome Attach 之后），Load 里设的
+        ' WindowState 会被接管边界重置。
+        If Not 设置.实例对象.启动窗口最大化 AndAlso Not 设置.实例对象.内容原始尺寸模式 Then
             窗口布局控制器.应用初始画面尺寸(设置.实例对象.取得初始画面尺寸())
         End If
         PerformLayout()
         核心文件检查通过 = True
+        Return ""
+    End Function
+
+    ''' <summary>任务栏缩略图底部按钮：上一个、播放/暂停、下一个。失败不影响播放器启动。</summary>
+    Private Sub 初始化任务栏缩略图()
+        If 正在关闭 OrElse IsDisposed OrElse 任务栏缩略图 IsNot Nothing OrElse
+           按钮图标 Is Nothing OrElse 播放控制器 Is Nothing OrElse 界面呈现器 Is Nothing Then Return
+        Try
+            任务栏缩略图 = New 播放器任务栏缩略图(
+                Me, 按钮图标,
+                AddressOf 播放控制器.切换播放暂停,
+                Sub() 播放相邻项目(-1),
+                Sub() 播放相邻项目(1))
+            任务栏缩略图.更新播放状态(界面呈现器.当前播放状态)
+        Catch ex As Exception
+            任务栏缩略图?.Dispose()
+            任务栏缩略图 = Nothing
+            System.Diagnostics.Debug.WriteLine("初始化任务栏缩略图按钮失败：" & ex.Message)
+        End Try
     End Sub
+
+    Private Sub 界面呈现器_播放状态已刷新(sender As Object, e As EventArgs)
+        If 正在关闭 OrElse 界面呈现器 Is Nothing Then Return
+        任务栏缩略图?.更新播放状态(界面呈现器.当前播放状态)
+    End Sub
+
+    Private Function 准备FFmpeg核心目录() As String
+        FFmpeg核心管理.当前启动目录 = ""
+        FFmpeg核心管理.当前启动手动 = False
+        Try
+            Dim 解析 = FFmpeg核心管理.解析启动核心()
+            If 解析.手动 AndAlso 解析.检测 IsNot Nothing AndAlso String.IsNullOrEmpty(解析.错误) Then
+                Dim 旧记录 = 设置.实例对象.FFmpeg手动核心检测记录
+                If Not ReferenceEquals(旧记录, 解析.检测) Then
+                    设置.实例对象.FFmpeg手动核心检测记录 = 解析.检测
+                    设置.退出时保存设置()
+                End If
+            End If
+            If Not String.IsNullOrEmpty(解析.错误) OrElse String.IsNullOrEmpty(解析.目录) Then
+                Return If(String.IsNullOrEmpty(解析.错误), "未能解析到可用的 FFmpeg 核心目录。", 解析.错误)
+            End If
+            If Not 播放器原生接口.设置运行时目录(解析.目录) Then
+                Return "无法把 FFmpeg 核心目录注入内核：" & 解析.目录 &
+                    "（内核可能已提前加载 FFmpeg，或缺少目录注入导出）。"
+            End If
+            FFmpeg核心管理.当前启动目录 = 解析.目录
+            FFmpeg核心管理.当前启动手动 = 解析.手动
+            Return ""
+        Catch ex As Exception
+            Return "解析 FFmpeg 核心目录失败：" & ex.Message
+        End Try
+    End Function
 
     Private Shared Function 可以加载核心文件(文件名 As String) As Boolean
         If FFmpeg核心文件前缀.Any(Function(前缀) String.Equals(前缀, 文件名, StringComparison.OrdinalIgnoreCase)) Then
-            For Each 候选路径 In 枚举可加载核心文件(文件名)
+            Dim 解析目录 = FFmpeg核心管理.当前启动目录
+            If String.IsNullOrWhiteSpace(解析目录) Then Return False
+            For Each 候选路径 In FFmpeg核心管理.枚举核心文件(解析目录, 文件名)
                 If 尝试加载核心文件(候选路径) Then Return True
             Next
             Return False
@@ -486,74 +566,25 @@ Public Class Form1
         End Try
     End Function
 
-    ' 内核 delay-load 的目录序（FfmpegRuntime.cpp:93-112）：FFF.Native 所在目录 → exe 目录。
-    ' 只接受完全限定路径：裸名场景由调用方先用 GetModuleFileNameW 解析出实际命中路径再传入
-    ' （旧版「裸名恒 True」凭名字推断同址，多版本共存时会钉错版本，已废弃——LDR.003）。
+    ' 宿主只接受落在本次启动解析目录（或程序自身目录）中的 FFmpeg 核心文件，
+    ' 保证六个 DLL 均来自同一个核心目录，不跨目录混拼。
     Private Shared Function 属于内核搜索目录(文件名 As String) As Boolean
         If Not Path.IsPathFullyQualified(文件名) Then Return False
         Dim 目录 = Path.GetDirectoryName(Path.GetFullPath(文件名))
         If String.IsNullOrEmpty(目录) Then Return False
-        Dim 目标目录 = {AppContext.BaseDirectory, Path.GetDirectoryName(GetType(Form1).Assembly.Location)}
+        Dim 目标目录 = {AppContext.BaseDirectory,
+            Path.GetDirectoryName(GetType(Form1).Assembly.Location),
+            FFmpeg核心管理.当前启动目录}
         Return 目标目录.Any(Function(候选) Not String.IsNullOrEmpty(候选) AndAlso
             String.Equals(目录.TrimEnd("\"c, "/"c), 候选.TrimEnd("\"c, "/"c), StringComparison.OrdinalIgnoreCase))
     End Function
 
     Private Shared Iterator Function 枚举可加载核心文件(前缀 As String) As IEnumerable(Of String)
-        Dim 已检查目录 As New List(Of String)
-        Dim 目录列表 As New List(Of String) From {AppContext.BaseDirectory}
-        Dim 程序集目录 = Path.GetDirectoryName(GetType(Form1).Assembly.Location)
-        If Not String.IsNullOrWhiteSpace(程序集目录) Then 目录列表.Add(程序集目录)
-
-        Dim 环境路径 = Environment.GetEnvironmentVariable("PATH")
-        If Not String.IsNullOrWhiteSpace(环境路径) Then
-            目录列表.AddRange(环境路径.Split(Path.PathSeparator).
-                Select(Function(目录) 目录.Trim().Trim(""""c)).
-                Where(Function(目录) Not String.IsNullOrWhiteSpace(目录)))
-        End If
-
-        For Each 目录 In 目录列表
-            Dim 完整目录 As String
-            Try
-                完整目录 = Path.GetFullPath(目录)
-                If 完整目录.Length > 1 Then
-                    完整目录 = 完整目录.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                End If
-            Catch ex As Exception
-                Continue For
-            End Try
-            If 已检查目录.Any(Function(已检查) String.Equals(已检查, 完整目录, StringComparison.OrdinalIgnoreCase)) Then Continue For
-            已检查目录.Add(完整目录)
-
-            ' 排序与内核候选规则对齐（FfmpegRuntime.cpp:78-84：无同名文件时取字典序最大 = 版本号最大）。
-            ' 现状每个前缀只有一份，此序无行为差异；保留句柄后它决定「钉住的是哪一份」。
-            Dim 候选文件 As IEnumerable(Of String)
-            Try
-                候选文件 = Directory.EnumerateFiles(完整目录, 前缀 & "*.dll", SearchOption.TopDirectoryOnly).
-                    Where(Function(路径) 是支持的核心文件名(Path.GetFileName(路径), 前缀)).
-                    OrderByDescending(Function(路径) String.Equals(Path.GetFileName(路径), 前缀 & ".dll", StringComparison.OrdinalIgnoreCase)).
-                    ThenByDescending(Function(路径) Path.GetFileName(路径), StringComparer.OrdinalIgnoreCase).
-                    ToArray()
-            Catch ex As IOException
-                Continue For
-            Catch ex As UnauthorizedAccessException
-                Continue For
-            End Try
-
-            For Each 候选路径 In 候选文件
-                Yield 候选路径
-            Next
+        Dim 解析目录 = FFmpeg核心管理.当前启动目录
+        If String.IsNullOrWhiteSpace(解析目录) Then Return
+        For Each 候选路径 In FFmpeg核心管理.枚举核心文件(解析目录, 前缀)
+            Yield 候选路径
         Next
-    End Function
-
-    Private Shared Function 是支持的核心文件名(文件名 As String, 前缀 As String) As Boolean
-        If String.IsNullOrEmpty(文件名) OrElse
-            Not 文件名.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) OrElse
-            Not 文件名.StartsWith(前缀, StringComparison.OrdinalIgnoreCase) Then Return False
-
-        Dim 后缀 = 文件名.Substring(前缀.Length, 文件名.Length - 前缀.Length - 4)
-        If 后缀.Length = 0 Then Return True
-        If Not 后缀.StartsWith("-", StringComparison.Ordinal) OrElse 后缀.Length = 1 Then Return False
-        Return 后缀.Skip(1).All(Function(字符) 字符 >= "0"c AndAlso 字符 <= "9"c)
     End Function
 
     Private Function 创建界面呈现器() As 播放器界面呈现器
@@ -569,7 +600,8 @@ Public Class Form1
             AddressOf 播放控制器.读取双耳状态,
             Function() 播放控制器.是否正在切换,
             Function() 播放控制器.解码器,
-            Function() 播放控制器.GainMap已启用)
+            Function() 播放控制器.GainMap已启用,
+            AddressOf 播放控制器.读取色彩变换内容描述)
     End Function
 
     Private Sub 配置播放器按钮图标()
@@ -647,11 +679,42 @@ Public Class Form1
         If Not 核心文件检查通过 Then
             完成界面首绘()
             BeginInvoke(Sub()
-                            LakeUI.ExOverlayMsgBox(Me, 核心文件错误说明,
-                                MsgBoxStyle.Critical Or MsgBoxStyle.OkOnly, "播放器核心文件缺失")
-                            Close()
+                            If Not 启动修复FFmpeg核心(核心文件错误说明) Then
+                                Close()
+                                Return
+                            End If
+                            完成主窗口启动()
                         End Sub)
             Return
+        End If
+        完成主窗口启动()
+    End Sub
+
+    ''' <summary>启动时没有可用 FFmpeg 核心：弹出 FFmpeg 核心管理页，绑定成功后原地重试初始化，无需重启。</summary>
+    Private Function 启动修复FFmpeg核心(初始错误 As String) As Boolean
+        Dim 错误 = 初始错误
+        Do
+            核心文件错误说明 = 错误
+            Dim 设置页 As Form设置 = Nothing
+            Try
+                设置页 = New Form设置()
+                设置窗口 = 设置页
+                If 设置页.显示FFmpeg核心启动引导(错误) <> DialogResult.OK Then Return False
+            Finally
+                If 设置页 IsNot Nothing Then
+                    If ReferenceEquals(设置窗口, 设置页) Then 设置窗口 = Nothing
+                    设置页.Dispose()
+                End If
+            End Try
+            错误 = 尝试初始化核心和播放器()
+            If String.IsNullOrEmpty(错误) Then Return True
+        Loop
+    End Function
+
+    Private Sub 完成主窗口启动()
+        ' "最大化窗口"模式：chrome Attach 已在 Load 完成，这里再置最大化不会被接管重置。
+        If 设置.实例对象.启动窗口最大化 AndAlso WindowState <> FormWindowState.Maximized Then
+            WindowState = FormWindowState.Maximized
         End If
 
         启动解锁轮询()
@@ -665,6 +728,9 @@ Public Class Form1
         ' 排在 Load/Shown 产生的布局回调之后，再同步提交整棵控件树。
         BeginInvoke(Sub()
                         完成界面首绘()
+                        ' 任务栏按钮在窗口真正可见（解除 DWM Cloak）之后才存在；此时再挂接，
+                        ' 由 LakeUI 直接向当前任务栏按钮注册，不必赌 TaskbarButtonCreated 消息是否已错过。
+                        初始化任务栏缩略图()
                         If Not String.IsNullOrEmpty(请求文件) Then 打开外部文件(请求文件)
                     End Sub)
         ' 【2026-11-06 图片/视频启动分流】图片启动（画面优先）：chrome 与图层群延后到
@@ -843,16 +909,18 @@ Public Class Form1
         播放控制器?.应用蓝牙音频延迟()
     End Sub
 
-    ''' <summary>输码闭环：输入 → 提交 → 错了再来（有上限）→ 接受或放弃。码不落日志。
+    ''' <summary>时间码闭环：输入 6 个英文单词 → 提交 → 错了再来（有上限）→ 接受或放弃。码不落日志。
     ''' 只由 <see cref="解锁轮询_Tick"/> 调用（每进程至多一次）。</summary>
     Private Sub 解锁对话框循环()
+        Dim 初始提示 As String =
+            "检测到可选扩展模块「" & 外部模块接口.显示名称() & "」，但尚未解锁。" & vbCrLf &
+            "请输入时间码（6 个英文单词，约 3 分钟内有效）；留空或取消则本次按基础画面播放。"
         For 尝试 As Integer = 1 To 解锁最大尝试次数
             Dim 提示文本 As String
             If 尝试 = 1 Then
-                提示文本 = "检测到可选扩展模块「" & 外部模块接口.显示名称() & "」，但尚未解锁。" & vbCrLf &
-                    "请输入解锁码；留空或取消则本次按基础画面播放。"
+                提示文本 = 初始提示
             Else
-                提示文本 = "解锁码不正确，请重新输入。（第 " & 尝试.ToString() & " / " &
+                提示文本 = "时间码不正确，请重新输入。（第 " & 尝试.ToString() & " / " &
                     解锁最大尝试次数.ToString() & " 次）" & vbCrLf &
                     "留空或取消则本次按基础画面播放。"
             End If
@@ -860,8 +928,11 @@ Public Class Form1
             Dim 码 = LakeUI.ExInputBox(Me, 提示文本, "扩展模块解锁")
             If String.IsNullOrWhiteSpace(码) Then Return   ' 取消 / 空输入 ⇒ 放弃，静默
 
+            Dim 整理 = 外部模块接口.规范六词时间码(码)
+            If 整理 Is Nothing Then Continue For
+
             Dim 详情 As String = Nothing
-            Select Case 外部模块接口.提交解锁码(码.Trim(), 详情)
+            Select Case 外部模块接口.提交解锁码(整理, 详情)
                 Case 外部模块接口.解锁结果.已接受
                     ' 泵的补装载预算可能已经用尽（用户输码慢于 60 秒）：显式唤醒，
                     ' 否则这一场播放不会开始注入，而用户已经看到“已解锁”。
@@ -874,21 +945,19 @@ Public Class Form1
                     Return
 
                 Case 外部模块接口.解锁结果.已接受未落盘
-                    ' 码是对的，但票据写不进目标位置（常见于装在不可写目录）：
-                    ' 本次进程能用，重启后要重输。这句必须说清，否则用户以为"没成功"。
-                    ' 这条路径的授权只活在本进程的内存里，唤醒同样必须做——
-                    ' 否则用户会看到"已通过"但画面毫无变化。
+                    ' 时间码是对的，但本机保险箱没能保存密钥（无 TPM 且软件保险箱也写不进）：
+                    ' 本次进程能用，重启后要重输时间码。必须说清，否则用户以为"没成功"。
                     播放控制器?.唤醒色彩变换通路()
                     If 设置窗口 IsNot Nothing AndAlso Not 设置窗口.IsDisposed Then
                         设置窗口.刷新扩展设置页(True)
                     End If
                     LakeUI.ExOverlayMsgBox(Me,
-                        "解锁码已通过，但票据无法写入目标位置：本次运行可用，重启后需要重新输入。",
+                        "时间码已通过，但本机保险箱未能保存密钥：本次运行可用，重启后需要重新输入时间码。",
                         MsgBoxStyle.Exclamation Or MsgBoxStyle.OkOnly, "扩展模块解锁")
                     Return
 
                 Case 外部模块接口.解锁结果.被拒
-                    ' 码不对：换文案再给一次机会（详情只进调试输出，不含码）。
+                    ' 时间码不对：换文案再给一次机会（详情只进调试输出，不含码）。
                     Continue For
 
                 Case Else
@@ -902,6 +971,8 @@ Public Class Form1
 
     Private Sub Form1_FormClosed(sender As Object, e As FormClosedEventArgs) Handles Me.FormClosed
         正在关闭 = True
+        任务栏缩略图?.Dispose()
+        任务栏缩略图 = Nothing
         播放列表数据.取消自动扫描()
         前后预取控制器?.释放()
         停止解锁轮询()
@@ -1189,7 +1260,10 @@ Public Class Form1
                 Dim 策略 = 解析视频打开尺寸策略(当前视频打开尺寸策略)
                 窗口布局控制器?.设置内容尺寸模式(策略 = 视频打开尺寸策略.内容原始尺寸, 立即应用:=False)
                 窗口布局控制器?.应用内容原始尺寸(内容尺寸, 播放控制器.当前视图旋转)
-                窗口布局控制器?.应用视频打开尺寸(策略, 设置.实例对象.取得初始画面尺寸())
+                ' "最大化窗口"模式：启动时已最大化，媒体打开的尺寸策略不再把窗口缩回。
+                If Not 设置.实例对象.启动窗口最大化 Then
+                    窗口布局控制器?.应用视频打开尺寸(策略, 设置.实例对象.取得初始画面尺寸())
+                End If
             End If
         Else
             当前视频打开尺寸策略 = Nothing
@@ -1198,7 +1272,9 @@ Public Class Form1
         End If
         ' 纯音频/无视频没有内容尺寸；内容模式启动时跳过了初始画面尺寸，这里补回默认画面尺寸，
         ' 否则会停在设计器默认的大窗口。图片和视频的内容尺寸非空，不会走到这里。
-        If 内容尺寸.IsEmpty AndAlso Not 播放控制器.当前媒体是视频 Then
+        ' "最大化窗口"模式下同样跳过：窗口保持启动时的最大化。
+        If 内容尺寸.IsEmpty AndAlso Not 播放控制器.当前媒体是视频 AndAlso
+            Not 设置.实例对象.启动窗口最大化 Then
             窗口布局控制器?.应用初始画面尺寸(设置.实例对象.取得初始画面尺寸())
         End If
         ' 媒体已打开事件会在“原位重开”和“会话打开完成”两条路径各触发一次；
@@ -1410,6 +1486,11 @@ Public Class Form1
         End If
     End Sub
 
+    Private Sub 播放控制器_跳转落点已确认(sender As Object, e As 播放器跳转请求事件参数)
+        If 正在关闭 Then Return
+        界面呈现器?.确认跳转落点(e.位置.TotalMilliseconds)
+    End Sub
+
     <CodeAnalysis.SuppressMessage("Performance", "CA1861:不要将常量数组作为参数", Justification:="<挂起>")>
     Private Sub 播放控制器_HDR输出状态已确认(sender As Object, e As 播放器HDR状态事件参数)
         If 正在关闭 Then Return
@@ -1474,7 +1555,9 @@ Public Class Form1
                 Function() 播放控制器.WASAPI模式,
                 Function() 画面控件.ClientSize,
                 AddressOf 播放控制器.读取音频峰值,
-                AddressOf 播放控制器.读取输入音频峰值)
+                AddressOf 播放控制器.读取输入音频峰值,
+                AddressOf 播放控制器.安全读取诊断记录,
+                Function() 播放控制器.当前媒体路径)
             AddHandler 媒体信息窗口.FormClosed,
                 Sub(sender, args)
                     If Object.ReferenceEquals(sender, 媒体信息窗口) Then 媒体信息窗口 = Nothing
@@ -1584,7 +1667,7 @@ Public Class Form1
     ' 原生调用与"新会话重放偏好"都留在 播放器视频超分辨率控制器 里，这里只做转发；
     ' 设置页不许自己再发一次 FFF3FP_SetVideoSuperResolution，否则两处会各写各的偏好。
     Friend Function 视频超分辨率可用() As Boolean
-        Return 视频超分辨率控制器?.可用 OrElse False
+        Return If(视频超分辨率控制器?.可用, False)
     End Function
 
     Friend Function 视频超分辨率已启用() As Boolean
@@ -1607,7 +1690,7 @@ Public Class Form1
     ' 与 VSR 同规矩：原生调用与"新会话重放偏好"都留在 播放器视频自动HDR控制器 里，
     ' 这里只做转发；设置页不许自己再发一次 FFF3FP_SetVideoAutoHdr。
     Friend Function 视频自动HDR可用() As Boolean
-        Return 视频自动HDR控制器?.可用 OrElse False
+        Return If(视频自动HDR控制器?.可用, False)
     End Function
 
     Friend Function 视频自动HDR已启用() As Boolean
@@ -1684,6 +1767,10 @@ Public Class Form1
 
     Private Sub 界面呈现器_请求跳转到关键帧(sender As Object, e As 播放器跳转请求事件参数)
         播放控制器.跳转到关键帧(e.位置)
+    End Sub
+
+    Private Sub 界面呈现器_请求跳转到位置(sender As Object, e As 播放器跳转请求事件参数)
+        播放控制器.跳转到位置(e.位置)
     End Sub
 
     Private Sub 界面呈现器_音量已变更(sender As Object, e As 播放器音量事件参数)

@@ -64,10 +64,9 @@ Public NotInheritable Class 播放进度存储
     Private Sub New()
     End Sub
 
-    ''' <summary>进度文件完整路径：默认在 %LOCALAPPDATA%\3FP\播放进度（用户可写，
-    ''' Program Files 下 exe 目录不可写）。仅在 %LOCALAPPDATA% 无法解析时回落 exe 目录并
-    ''' 显式日志；目录已解析但建目录/落盘被安全软件或组策略拦截时保持默认路径，错误由
-    ''' 落盘路径记录。测试可经 <see cref="测试用重定向"/> 重定向。</summary>
+    ''' <summary>进度文件完整路径：与 exe 同目录（发布规范：只写软件目录，
+    ''' 不写系统缓存或 LocalAppData）。写不进去时由落盘路径记录。测试可经
+    ''' <see cref="测试用重定向"/> 重定向。</summary>
     Public Shared ReadOnly Property 文件路径 As String
         Get
             If Not String.IsNullOrWhiteSpace(_测试路径) Then Return _测试路径
@@ -75,26 +74,8 @@ Public NotInheritable Class 播放进度存储
         End Get
     End Property
 
-    ''' <summary>解析默认数据目录。首选 %LOCALAPPDATA%\3FP\播放进度；仅当该路径无法解析时
-    ''' 回落到 exe 目录并显式写日志。目录解析成功但 CreateDirectory 被拦截时不切换路径——
-    ''' 否则受管环境会把默认路径漂移到 exe 目录，违背默认路径契约；写入错误由落盘路径记录。</summary>
+    ''' <summary>解析数据目录：固定为 exe 同目录（发布规范禁止写系统缓存目录）。</summary>
     Private Shared Function 解析数据目录() As String
-        Try
-            Dim local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-            If Not String.IsNullOrEmpty(local) Then
-                Dim 目录 = Path.Combine(local, "3FP", "播放进度")
-                ' 目录在首次真正落盘时由 落盘() 创建；这里只做 best-effort 预热。创建被安全软件
-                ' 拦截时**不改变默认路径**——否则在受管/被拦环境里默认路径会漂移到 exe 目录，
-                ' 与“默认在 %LOCALAPPDATA%\3FP\播放进度”的契约不符。写不进去的错误由落盘路径
-                ' 显式记录，绝不把 LocalAppData 误判成“不可用”。
-                Try
-                    Directory.CreateDirectory(目录)
-                Catch ex As Exception
-                End Try
-                Return 目录
-            End If
-        Catch ex As Exception
-        End Try
         Return 程序目录
     End Function
 

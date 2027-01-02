@@ -83,6 +83,7 @@ Friend NotInheritable Class 播放器信息图层呈现器
     Private ReadOnly 获取解码设备名称 As Func(Of String)
     Private ReadOnly 提交图层 As Action(Of Size, IReadOnlyList(Of 定时文字命令), ULong, Single)
     Private ReadOnly 刷新定时器 As LakeUI.PrecisionTimer
+    Private ReadOnly 帧率采样定时器 As System.Windows.Forms.Timer
     Private 普通字体 As New Font(默认信息字体, 信息字号, FontStyle.Regular, GraphicsUnit.Point)
     Private 普通字体名称 As String = 默认信息字体
     Private 临时字号偏移磅值 As Single
@@ -103,22 +104,32 @@ Friend NotInheritable Class 播放器信息图层呈现器
     Private 上次播放位置 As TimeSpan
     Private 上次时间轴代次 As ULong
     Private 最近媒体速度 As Double = 1
-    ' HDR 动态段的粘滞状态：动态元数据是逐帧口径（无 SEI 的帧会回落），
-    ' 直接显示会横跳；本流内一旦见过就保持显示，换片/换流时重置。
+    ' HDR 动态段：本流一旦确有动态元数据并应用，就保持「动态元数据已应用」显示；
+    ' 换片/换流时重置，避免无新元数据的保持帧让状态字横跳。
     Private 粘滞动态媒体键 As String = String.Empty
     Private 粘滞动态已见过 As Boolean
-    ' HDR 行快照派生段的"开流取一次"锁存：源峰值/显示目标/回退位/规格回退枚举
-    ' 全是逐帧口径，实时显示就是横跳本身。打开后的第一次有效读数取一次，
-    ' 整轮冻结；键含请求色彩模式 —— 用户主动换档是合法变化，必须重新可见。
+    ' HDR 行静态锁存：规格/兼容位/回退位等不是逐帧量，打开后的第一次有效读数
+    ' 取一次；原生动态 HDR（HDR10+ / Vivid / 2094-50）的源峰值另走下面的
+    ' 动态槽随 UI 刷新更新，静态格式的源峰值在快照首帧尚未提交时是 0，不能
+    ' 锁存一次就冻结，必须等快照报出有效值后持续跟上（静态峰值本身不变）。
+    ' 键含请求色彩模式 —— 用户主动换档是合法变化，必须重新可见。
     Private 粘滞HDR键 As String = String.Empty
     Private 粘滞HDR已取 As Boolean
     Private 粘滞HDR规格枚举 As HDR格式 = HDR格式.SDR
+    Private 粘滞HDR兼容位 As UInteger
+    Private 粘滞HDR10Plus版本 As Integer = -1
     Private 粘滞源峰值 As UInteger
-    ' 外部模块的逐帧峰值：与源峰值的“开流取一次”不同，这一项点名要动态显示——
-    ' 启用位粘滞（见过一帧就固定走逐帧口径，无模块峰值的帧保持末值不回跳），
-    ' 数值随 UI 刷新取泵最新发布；换片/换流时随动态键重置。
+    ' 原生动态 HDR 的当前场景峰值：快照的源峰值在 HDR10+/Vivid/2094-50
+    ' 下随元数据变化；动态无效时作废，回到静态锁存值。
+    Private 粘滞逐帧源峰值 As UInteger
+    Private 粘滞逐帧源峰值有效 As Boolean
+    ' 外部模块的逐帧峰值（模块注入状态的末帧峰值）：与源峰值的“开流取一次”不同，
+    ' 这一项点名要动态显示——启用位粘滞（见过一帧就固定走逐帧口径，无逐帧峰值
+    ' 的帧保持末值不回跳），数值随 UI 刷新取泵最新发布；换片/换流时随动态键重置。
     Private 粘滞外部峰值已见过 As Boolean
     Private 粘滞外部峰值 As UInteger
+    ' HDR 输出显示目标（HDR有效目标峰值尼特）：显示器能力（DXGI 查询）与峰值映射
+    ' 档位的落地都晚于开流，开流瞬间常读到 0 或兜底值，所以单独走“迟到补取”。
     Private 粘滞目标有效 As Boolean
     Private 粘滞目标尼特 As UInteger
     Private 粘滞回退 As Boolean
@@ -170,6 +181,9 @@ Friend NotInheritable Class 播放器信息图层呈现器
             StringFormatFlags.MeasureTrailingSpaces Or StringFormatFlags.NoWrap
         刷新定时器 = New LakeUI.PrecisionTimer With {.Interval = 200, .SynchronizingObject = 画面控件}
         AddHandler 刷新定时器.Tick, AddressOf 刷新定时器_Tick
+        帧率采样定时器 = New System.Windows.Forms.Timer With {.Interval = 500}
+        AddHandler 帧率采样定时器.Tick, AddressOf 帧率采样定时器_Tick
+        帧率采样定时器.Start()
         AddHandler 画面控件.ClientSizeChanged, AddressOf 画面大小已变化
     End Sub
 
@@ -260,6 +274,12 @@ Friend NotInheritable Class 播放器信息图层呈现器
         If Not 调试可见 AndAlso 操作消息列表.Count = 0 Then 刷新定时器.Stop()
     End Sub
 
+    Private Sub 帧率采样定时器_Tick(sender As Object, e As EventArgs)
+        If 已释放 OrElse 调试可见 Then Return
+        ' HUD 收起时也保留一条低频采样，暂停后再打开 HUD 仍能看到最近一次播放帧率。
+        更新实际帧率(安全获取(获取快照))
+    End Sub
+
     Private Sub 画面大小已变化(sender As Object, e As EventArgs)
         使内容失效()
     End Sub
@@ -341,25 +361,33 @@ Friend NotInheritable Class 播放器信息图层呈现器
             添加配对行如果有值(结果, "视频：", 视频概要, 品红, 8)
             添加配对行如果有值(结果, "输入：", 视频输入(视频, 快照.视频实时比特率), 紫色)
             添加配对行如果有值(结果, "色彩：", 视频色彩(视频), 蓝色)
-            ' 内容分类与合成状态都由外部模块的注入泵产出（解锁后才非空）；宿主只显示
-            ' 不解释，"空值自然不出现"。当前口径：模块激活时**额外注入**——基础 HDR
-            ' 规格照常显示，模块文本以「内容：P…」一段追加，不替换基础词、也不把
-            ' 宿主段抹掉。合成段同源：显示模块快照文本自己的措辞（"已请求"≠"已合成"，
-            ' 措辞由模块负责）。
+            ' 模块内容：P 档位（P5/P7 FEL/P8.1/P8.4/P10…）直接成为 HDR 基础规格，
+            ' 其他注入文本不再进入精简 HDR 行；合成文本仍保留给模块契约与测试。
             Dim 内容描述 = 安全获取(获取内容描述)
-            Dim 合成文本 = 安全获取(获取合成文本)
             ' 粘滞窗口按 媒体路径|视频流 划界：跨过边界一律从头累计。
+            ' 音频流不进键：换音轨不改变视频 HDR 状态，不该让动态/峰值段瞬间清零。
             Dim 粘滞键 = $"{媒体路径}|{快照.当前视频流}"
             If 粘滞键 <> 粘滞动态媒体键 Then
                 粘滞动态媒体键 = 粘滞键
                 粘滞动态已见过 = False
                 粘滞外部峰值已见过 = False
+                粘滞逐帧源峰值 = 0
+                粘滞逐帧源峰值有效 = False
             End If
-            If 快照.动态HDR元数据有效 Then 粘滞动态已见过 = True
-            ' 外部逐帧峰值：>0 即启用粘滞并跟随刷新（换片/换流时随键重置；
-            ' 0 是“本帧无模块峰值/未解锁”，保持末值，不把读数回跳到零）。
-            ' -1 是“通路没在跑”（泵已停）：末值已经冻结，粘滞位必须作废，
-            ' 否则泵死之后这一行还挂着“逐帧”两字，把静态旧读数冒充成实时。
+            ' “动态元数据已应用”按动态元数据是否生效判定，不绑定色调映射曲线：
+            ' HDR10+（含无曲线的统计量元数据）只要动态元数据有效即算已应用；
+            ' HDR Vivid 需要片内动态特性位确认真的应用；杜比等外部模块注入
+            ' 走外部色彩变换路径时，同样视为动态元数据已应用。
+            If 动态元数据已应用(快照.动态HDR元数据有效, 快照.动态色调映射特性,
+                                 快照.HDR规格, 快照.HDR处理路径) Then
+                粘滞动态已见过 = True
+            ElseIf Not 快照.动态HDR元数据有效 Then
+                ' 流级动态状态已回退为静态（例如 HDR10+ 保持超时），不能继续挂
+                ' 粘滞的“已应用”；保持期内动态有效仍为真，不会因单帧缺 SEI 横跳。
+                粘滞动态已见过 = False
+            End If
+            ' 外部峰值（模块回注）：>0 启用并跟随刷新；0 保持末值，-1 表示通路
+            ' 停止，必须作废启用位，避免把静态旧值继续当实时逐帧峰值。
             Dim 外部峰值 = 安全获取(获取外部峰值)
             ' 上界防护放在取数之后、转换之前：安全获取 只管"读"这一步，转换在外面。
             ' NaN 本身是安全的（NaN 的比较恒为 False，不进分支），但 +Infinity 会穿过
@@ -371,25 +399,69 @@ Friend NotInheritable Class 播放器信息图层呈现器
                 粘滞外部峰值已见过 = True
                 粘滞外部峰值 = CUInt(Math.Round(外部峰值))
             End If
-            ' HDR 行"开流取一次"锁存：换片/换流/用户换档跨过键界才重取，
-            ' 其余时刻不再读快照的逐帧派生段 —— 显示层从此没有逐帧输入。
+            ' HDR 基础规格/静态峰值：换片/换流/用户换档跨过键界才重取；
+            ' 原生动态格式的当前峰值则在下方按快照持续刷新。
             Dim HDR键 = $"{媒体路径}|{快照.当前视频流}|{快照.请求色彩模式}"
             If HDR键 <> 粘滞HDR键 Then
                 粘滞HDR键 = HDR键
                 粘滞HDR已取 = False
+                粘滞HDR10Plus版本 = -1
+                粘滞HDR规格枚举 = HDR格式.SDR
+                粘滞HDR兼容位 = 0UI
+                粘滞源峰值 = 0UI
+                粘滞目标有效 = False
+                粘滞目标尼特 = 0UI
+                粘滞回退 = False
             End If
             If Not 粘滞HDR已取 AndAlso (快照.是HDR源 OrElse 视频.是HDR) Then
                 粘滞HDR已取 = True
-                粘滞HDR规格枚举 = 快照.HDR规格
-                粘滞源峰值 = 快照.源峰值尼特
-                粘滞目标有效 = 快照.实际色彩模式 = 色彩输出模式.峰值映射HDR AndAlso
-                    快照.HDR有效目标峰值尼特 > 0
-                粘滞目标尼特 = 快照.HDR有效目标峰值尼特
+                ' 快照还没应用新流 HDR 状态时可能读到 SDR；留 SDR 让下面的
+                ' “SDR 可被任意非 SDR 快照纠正”分支在后续刷新里接住（别把
+                ' 快照的 SDR 当成流规格写进去锁死）。
+                If 快照.HDR规格 <> HDR格式.SDR Then
+                    粘滞HDR规格枚举 = 快照.HDR规格
+                    粘滞HDR兼容位 = 快照.兼容HDR规格
+                End If
                 粘滞回退 = 快照.HDR回退有效
+            End If
+            ' 帧级证据（首帧 Vivid / HDR10+ SEI）会把流规格从 HLG/HDR10 升为
+            ' 更具体的动态格式；开流锁存可能撞上快照尚未应用新流 HDR 状态的
+            ' 瞬间（读到 SDR），所以锁存值为 SDR 时允许被任何非 SDR 快照纠正，
+            ' 其余只接受升为更具体的动态格式（单向升级，不随后续无 SEI 帧回退
+            ' 到基础分类）。HDR10+ 版本在一次有效载荷后保持，避免无 SEI 的帧把
+            ' "v1" 抹回裸 "HDR10+"。
+            Dim 快照HDR规格 = 快照.HDR规格
+            If HDR规格可采纳(粘滞HDR规格枚举, 快照HDR规格, 快照.动态HDR元数据有效) Then
+                粘滞HDR规格枚举 = 快照HDR规格
+                粘滞HDR兼容位 = 快照.兼容HDR规格
+            End If
+            Dim 动态版本 = 快照.动态HDR元数据应用版本
+            If 快照HDR规格 = HDR格式.HDR10Plus AndAlso
+               动态版本 >= 0 AndAlso 动态版本 < 255 Then
+                粘滞HDR10Plus版本 = 动态版本
+            End If
+            ' 峰值：
+            ' · 原生动态（HDR10+/Vivid/2094-50）：快照当前源峰值逐帧刷新（逐帧峰值）；
+            '   HDR10+ SEI 通常按场景/变更帧下发，无新元数据的帧由内核保持上一份峰值。
+            ' · 静态 HDR：快照源峰值在首帧提交前是 0（Close 清零、首帧提交才写入），
+            '   不能开流锁存一次就冻结成 0；只要快照报出有效值就持续跟上（静态峰值
+            '   本身不逐帧变化，读数稳定）。
+            Dim 有原生动态峰值 = 原生动态峰值可用(粘滞HDR规格枚举, 快照.动态HDR元数据有效)
+            Dim 快照源峰值有效 = 快照.源峰值尼特 > 0 AndAlso 快照.源峰值尼特 <= 10000UI
+            If 有原生动态峰值 Then
+                If 快照源峰值有效 Then
+                    粘滞逐帧源峰值 = 快照.源峰值尼特
+                    粘滞逐帧源峰值有效 = True
+                End If
+            Else
+                粘滞逐帧源峰值有效 = False
+                If 粘滞HDR已取 AndAlso 快照源峰值有效 Then
+                    粘滞源峰值 = 快照.源峰值尼特
+                End If
             End If
             ' 显示目标的迟到补取：显示器能力（DXGI 查询）与峰值映射档的落地都晚于
             ' 开流，开流一刻常读到无效或兜底读数 ⇒ 只补目标段：快照一旦报出有效
-            ' 目标且与已锁存值不同，就一次性升级（取到后照旧冻结；目标不是逐帧量，
+            ' 目标且与已锁存值不同，就升级（取到后照旧冻结；目标不是逐帧量，
             ' 内核侧只在真实显示/配置变化时改写它，不存在横跳输入）。
             If 快照.实际色彩模式 = 色彩输出模式.峰值映射HDR AndAlso
                 快照.HDR有效目标峰值尼特 > 0 AndAlso
@@ -397,11 +469,10 @@ Friend NotInheritable Class 播放器信息图层呈现器
                 粘滞目标有效 = True
                 粘滞目标尼特 = 快照.HDR有效目标峰值尼特
             End If
-            ' HDR 基础规格来自公开标准元数据（HDR10/HLG 等），宿主可独立显示，不依赖模块；
-            ' 只有「内容：」「模块峰值」「合成」这些模块自有语义段是模块激活后的额外信息。
-            添加配对行如果有值(结果, "HDR：", 视频HDR(视频, 快照, 内容描述, 合成文本), 橙色)
+            ' HDR 行：基础规格 + 动态状态 + 峰值（源峰值/逐帧峰值/模块峰值/显示目标）+ 回退。
+            添加配对行如果有值(结果, "HDR：", 视频HDR(视频, 快照, 内容描述), 橙色)
 
-            添加配对行如果有值(结果, "输出：", 视频输出(快照, 画面控件.ClientSize), 绿色)
+            添加配对行如果有值(结果, "输出：", 视频输出(快照, 画面控件.ClientSize, 内容描述), 绿色)
             添加配对行如果有值(结果, "渲染：", 视频渲染(快照), 黄色)
             ' RTX 视频超分辨率与 RTX 自动 HDR（TrueHDR）各一行。这两行存在的理由相同：
             ' 内核逐帧跳过时**完全静默**（软解源没有 D3D11_BIND_DECODER、窗口没放大、
@@ -583,12 +654,21 @@ Friend NotInheritable Class 播放器信息图层呈现器
 
     Private Sub 更新实际帧率(快照 As 播放器快照)
         Dim 当前时钟 = Stopwatch.GetTimestamp()
-        If 快照 Is Nothing OrElse 快照.状态 <> 播放状态.正在播放 Then
-            上次视频帧次数 = If(快照 Is Nothing, 0UL, 快照.已呈现视频帧数)
-            上次总丢帧数 = If(快照 Is Nothing, 0UL, 计算总丢帧数(快照))
+        If 快照 Is Nothing Then
+            上次视频帧次数 = 0UL : 上次总丢帧数 = 0UL
             上次帧率采样时钟 = 当前时钟 : 最近实际帧率 = 0 : 最近实时丢帧数 = 0
-            上次播放位置 = If(快照 Is Nothing, TimeSpan.Zero, 快照.播放位置)
-            上次时间轴代次 = If(快照 Is Nothing, 0UL, 快照.时间轴代次)
+            上次播放位置 = TimeSpan.Zero : 上次时间轴代次 = 0UL : 最近媒体速度 = 1
+            Return
+        End If
+        If 快照.状态 <> 播放状态.正在播放 Then
+            ' 暂停或播放结束时保留最近一次播放帧率，别让“渲染”行突然少掉帧率项；
+            ' 只有换片/跳转（时间轴代次变化）才清掉旧读数。
+            If 快照.时间轴代次 <> 上次时间轴代次 Then 最近实际帧率 = 0
+            上次视频帧次数 = 快照.已呈现视频帧数
+            上次总丢帧数 = 计算总丢帧数(快照)
+            上次帧率采样时钟 = 当前时钟 : 最近实时丢帧数 = 0
+            上次播放位置 = 快照.播放位置
+            上次时间轴代次 = 快照.时间轴代次
             最近媒体速度 = 1
             Return
         End If
@@ -602,7 +682,8 @@ Friend NotInheritable Class 播放器信息图层呈现器
             Return
         End If
         Dim 已过秒数 = CDbl(当前时钟 - 上次帧率采样时钟) / Stopwatch.Frequency
-        If 已过秒数 < 0.85R Then Return
+        ' 首次打开 HUD 或换片后先给一个短采样窗口，尽快显示帧率；稳定后维持 0.85 秒窗口。
+        If 已过秒数 < If(最近实际帧率 > 0, 0.85R, 0.25R) Then Return
         最近实际帧率 = If(快照.已呈现视频帧数 >= 上次视频帧次数,
             (快照.已呈现视频帧数 - 上次视频帧次数) / 已过秒数, 0)
         Dim 总丢帧 = 计算总丢帧数(快照)
@@ -644,65 +725,138 @@ Friend NotInheritable Class 播放器信息图层呈现器
             If(String.IsNullOrEmpty(范围), String.Empty, $"色彩范围 {范围}"))
     End Function
 
-    Private Shared Function 视频输出(快照 As 播放器快照, 输出大小 As Size) As String
+    Private Shared Function 视频输出(快照 As 播放器快照, 输出大小 As Size,
+                                      内容描述 As String) As String
         Dim 格式 = 视频输出格式(快照.视频输出位深度)
         Return 合并字段(
             If(String.IsNullOrEmpty(格式), String.Empty, $"格式 {格式}"),
             If(输出大小.Width > 0 AndAlso 输出大小.Height > 0,
                $"分辨率 {输出大小.Width}x{输出大小.Height}", String.Empty),
-            $"色彩模式 {色彩模式文本(快照)}")
+            $"色彩模式 {色彩模式文本(快照, 内容描述)}")
     End Function
 
     Private Function 视频HDR(流 As 媒体流信息, 快照 As 播放器快照,
-                             内容描述 As String, 合成文本 As String) As String
-        ' 模块注入的文本（模块自定义的等级描述，解锁后才有值）：宿主不解释，只作为额外段显示。
+                             内容描述 As String) As String
+        ' 模块注入的档位（P5/P7 FEL/P8.1/P8.4/P10 等）；有档位时直接作为基础规格。
         Dim 等级 = If(String.IsNullOrWhiteSpace(内容描述), String.Empty, 内容描述.Trim())
-        ' 门控：HDR 源照常；外部增强流可能被本体判成 SDR 基底（如无色彩标记的增强流）——
-        ' 模块在场时这是"SDR 分类 + 外部色彩变换"的合法形态，不能因 SDR 就整行消失。
         If Not 快照.是HDR源 AndAlso Not 流.是HDR AndAlso 等级.Length = 0 Then Return String.Empty
-        ' 基础规格始终保留；模块激活时把它的文本作为"内容："额外段追加，绝不替换
-        ' 基础词、也不因为模块有文本就把宿主段抹掉（用户口径：额外注入，不是二选一）。
-        Dim 基础规格 = If(String.IsNullOrWhiteSpace(流.HDR格式) OrElse 流.HDR格式 = "SDR",
-                    规格显示文本(粘滞HDR规格枚举, 流.HDR格式),
-                    规格显示文本(HDR格式.SDR, 流.HDR格式))
-        ' 动态段与模块内容并存：模块注入的是额外内容，宿主的动态判定不因此消失。
-        Dim 动态 = If(粘滞动态已见过, "动态元数据已用于处理", String.Empty)
-        ' 扩展合成状态：模块注入泵自己的措辞，原样追加（模块说"已请求"就是请求——
-        ' 配对与否宿主无从知晓，也不许宿主替模块下结论）。泵没说时这段自然不出现。
-        Dim 合成 = 合成文本
-        ' 亮度段同样走加法：宿主自己的源峰值照常显示；模块激活且回注了逐帧峰值时，
-        ' 再追加一段模块峰值，不覆盖宿主读数（两者口径不同，合并展示才不丢信息）。
-        Dim 宿主峰值 = If(粘滞源峰值 > 0, $"源峰值 {粘滞源峰值:0}尼特", String.Empty)
-        Dim 模块峰值 = If(粘滞外部峰值已见过,
-                    $"模块峰值 {粘滞外部峰值:0}尼特 逐帧", String.Empty)
-        Dim 亮度 = 合并字段(宿主峰值, 模块峰值)
-        If 粘滞目标有效 Then
-            亮度 = 合并字段(亮度, $"显示目标 {粘滞目标尼特:0}尼特")
+        If 快照.HDR规格 = HDR格式.SMPTE2094App5 Then 粘滞HDR规格枚举 = HDR格式.SMPTE2094App5
+        Dim 基础规格 = HDR基础规格文本(粘滞HDR规格枚举, 粘滞HDR兼容位, 流.HDR格式, 等级)
+        If 粘滞HDR规格枚举 = HDR格式.HDR10Plus AndAlso
+           粘滞HDR10Plus版本 >= 0 AndAlso 粘滞HDR10Plus版本 < 255 Then
+            基础规格 &= $" v{粘滞HDR10Plus版本}"
         End If
+        Dim 动态 = If(粘滞动态已见过, "动态元数据已应用", String.Empty)
+        ' 峰值段四类：静态源峰值、原生动态元数据的逐帧峰值、模块注入的逐帧峰值、
+        ' HDR 输出色调映射的显示目标。原生动态格式的源峰值本身是逐帧口径，归逐帧峰值；
+        ' 静态 HDR 与模块档位的兼容基底保留源峰值。
+        Dim 原生动态 = 粘滞逐帧源峰值有效
+        Dim 源峰值 As UInteger = 0UI
+        If Not 原生动态 AndAlso 粘滞HDR已取 Then 源峰值 = 粘滞源峰值
+        Dim 逐帧有效 = 原生动态 AndAlso 粘滞逐帧源峰值 > 0UI AndAlso 粘滞逐帧源峰值 <= 10000UI
+        Dim 模块峰值有效 = 粘滞外部峰值已见过
+        Dim 显示目标有效 = 粘滞目标有效 AndAlso 快照.实际色彩模式 = 色彩输出模式.峰值映射HDR
+        Dim 峰值 = HDR峰值段(源峰值, 逐帧有效, 粘滞逐帧源峰值,
+                             模块峰值有效, 粘滞外部峰值, 显示目标有效, 粘滞目标尼特)
         Dim 回退 = If(粘滞回退, "HDR fallback", String.Empty)
-        Return HDR行文本(基础规格, 等级, 动态, 合成, 亮度, 回退)
+        Return HDR行文本(基础规格, 动态, 峰值, 回退)
     End Function
 
-    ''' <summary>HDR 行拼装：基础规格保留，模块内容作为「内容：」额外段追加。
-    ''' 宿主只做字段搬运，不解释模块文本；纯函数供回归锁“加法而非替换”。</summary>
-    Friend Shared Function HDR行文本(基础规格 As String, 模块内容 As String,
-                                     动态 As String, 合成 As String,
-                                     亮度 As String, 回退 As String) As String
-        Dim 内容段 = If(String.IsNullOrWhiteSpace(模块内容), String.Empty,
-                      "内容：" & 模块内容.Trim())
-        Return 合并字段(基础规格, 内容段, 动态, 合成, 亮度, 回退)
+    ''' <summary>原生动态格式（HDR10+/HDR Vivid/2094-50）的峰值跟随快照刷新；
+    ''' 静态 HDR 与外层模块路径不在这里取动态峰值。</summary>
+    Friend Shared Function 原生动态峰值可用(规格 As HDR格式,
+                                              动态有效 As Boolean) As Boolean
+        If Not 动态有效 Then Return False
+        Select Case 规格
+            Case HDR格式.HDR10Plus, HDR格式.HDRVivid, HDR格式.SMPTE2094App5
+                Return True
+            Case Else
+                Return False
+        End Select
+    End Function
+
+    ''' <summary>动态元数据是否已应用：HDR10+ 等原生动态格式只要动态元数据
+    ''' 有效即算已应用（不要求携带色调映射曲线）；HDR Vivid 需要片内动态
+    ''' 特性位确认真的应用；杜比等外部模块注入生效时走外部色彩变换路径，
+    ''' 同样算动态元数据已应用。</summary>
+    Friend Shared Function 动态元数据已应用(动态有效 As Boolean,
+                                              动态特性 As UInteger,
+                                              HDR规格 As HDR格式,
+                                              处理路径 As HDR处理路径) As Boolean
+        If Not 动态有效 Then Return False
+        If 处理路径 = HDR处理路径.外部色彩变换 Then Return True
+        If HDR规格 <> HDR格式.HDRVivid Then Return True
+        Return 动态特性 <> 0UI
+    End Function
+
+    ''' <summary>HDR 基础规格是否采纳快照的新分类：锁存到 SDR（快照尚未应用新流
+    ''' HDR 状态的瞬间）时允许被任何非 SDR 快照纠正；其余只接受升为更具体的
+    ''' 动态格式（HDR10+ / Vivid / 2094-50）。动态元数据已失效（保持超时
+    ''' 退回静态）时允许回落基础 HDR10/HLG，防止流状态已经静态而 HUD 仍挂旧名。</summary>
+    Friend Shared Function HDR规格可采纳(当前 As HDR格式, 快照规格 As HDR格式,
+                                          Optional 动态有效 As Boolean = True) As Boolean
+        If 快照规格 = HDR格式.SDR OrElse 快照规格 = 当前 Then Return False
+        If 当前 = HDR格式.SDR Then Return True
+        If Not 动态有效 Then
+            Dim 当前是动态 = 当前 = HDR格式.HDR10Plus OrElse
+                当前 = HDR格式.HDRVivid OrElse 当前 = HDR格式.SMPTE2094App5
+            If 当前是动态 AndAlso
+               (快照规格 = HDR格式.HDR10 OrElse 快照规格 = HDR格式.HLG) Then Return True
+        End If
+        Return 快照规格 = HDR格式.HDR10Plus OrElse
+               快照规格 = HDR格式.HDRVivid OrElse
+               快照规格 = HDR格式.SMPTE2094App5
+    End Function
+
+    ''' <summary>峰值段：静态源峰值、动态元数据的逐帧峰值、模块注入的逐帧峰值
+    ''' 与 HDR 输出显示目标，各自有值才显示。</summary>
+    Friend Shared Function HDR峰值段(源峰值尼特 As UInteger,
+                                     逐帧峰值有效 As Boolean,
+                                     逐帧峰值尼特 As UInteger,
+                                     Optional 模块峰值有效 As Boolean = False,
+                                     Optional 模块峰值尼特 As UInteger = 0UI,
+                                     Optional 显示目标有效 As Boolean = False,
+                                     Optional 显示目标尼特 As UInteger = 0UI) As String
+        Dim 源段 = If(源峰值尼特 > 0UI AndAlso 源峰值尼特 <= 10000UI,
+            $"源峰值 {源峰值尼特:0}尼特", String.Empty)
+        Dim 逐帧段 = If(逐帧峰值有效 AndAlso 逐帧峰值尼特 > 0UI AndAlso 逐帧峰值尼特 <= 10000UI,
+            $"逐帧峰值 {逐帧峰值尼特:0}尼特", String.Empty)
+        Dim 模块段 = If(模块峰值有效 AndAlso 模块峰值尼特 > 0UI AndAlso 模块峰值尼特 <= 10000UI,
+            $"模块峰值 {模块峰值尼特:0}尼特 逐帧", String.Empty)
+        Dim 目标段 = If(显示目标有效 AndAlso 显示目标尼特 > 0UI AndAlso 显示目标尼特 <= 10000UI,
+            $"显示目标 {显示目标尼特:0}尼特", String.Empty)
+        Return 合并字段(源段, 逐帧段, 模块段, 目标段)
+    End Function
+
+    ''' <summary>HDR 行基础规格词：模块已给出 P 档位（P5/P7 FEL/P8.1/P8.4/P10…）时
+    ''' 以 “HDR + 档位文本” 作为基础词（如 HDR P5、HDR P7 FEL）；无模块档位时按宿主基础规格显示。</summary>
+    Friend Shared Function HDR基础规格文本(规格 As HDR格式, 兼容位 As UInteger,
+                                            流HDR格式 As String, 模块内容 As String) As String
+        Dim 模块档位 = If(String.IsNullOrWhiteSpace(模块内容), String.Empty, 模块内容.Trim())
+        If 模块档位词(模块档位).Length > 0 Then Return "HDR " & 模块档位
+        If 规格 = HDR格式.SMPTE2094App5 Then Return "Eclipsa Video"
+        If 规格 <> HDR格式.SDR Then Return 规格显示文本(规格, 流HDR格式, 兼容位)
+        Return 规格显示文本(HDR格式.SDR, 流HDR格式)
+    End Function
+
+    ''' <summary>HDR 行拼装：只保留规格、动态状态、峰值与必要的回退提示。</summary>
+    Friend Shared Function HDR行文本(基础规格 As String, 动态 As String,
+                                     峰值 As String, 回退 As String) As String
+        Return 合并字段(基础规格, 动态, 峰值, 回退)
     End Function
 
     ''' <summary>HDR 行的规格词（2026-11-02 口径）：基础 HDR 用传输函数表述 ——
     ''' HDR10 ⇒ "HDR10 PQ"、HLG ⇒ "HDR HLG"；HDR10+/Vivid 保持注册名。枚举判不出的
     ''' （SDR/未知）回退媒体文本，且对常见的 "HDR10"/"HLG" 字样做同一映射。
     ''' 外部增强注入态不走这里 —— 模块的 "P…" 文本拼在 "HDR " 后（见 视频HDR）。</summary>
-    Private Shared Function 规格显示文本(规格 As HDR格式, 媒体文本 As String) As String
+    Private Shared Function 规格显示文本(规格 As HDR格式, 媒体文本 As String,
+                                          Optional 兼容位 As UInteger = 0UI) As String
         Select Case 规格
             Case HDR格式.HDR10 : Return "HDR10 PQ"
-            Case HDR格式.HDR10Plus : Return "HDR10+"
+            Case HDR格式.HDR10Plus : Return "HDR10+ PQ"
             Case HDR格式.HLG : Return "HDR HLG"
-            Case HDR格式.HDRVivid : Return "HDR Vivid"
+            Case HDR格式.HDRVivid : Return If((兼容位 And 2UI) <> 0UI, "HDR Vivid HLG", "HDR Vivid PQ")
+            Case HDR格式.SMPTE2094App5 : Return "Eclipsa Video"
             Case Else
                 Select Case 媒体文本
                     Case "HDR10" : Return "HDR10 PQ"
@@ -835,17 +989,42 @@ Friend NotInheritable Class 播放器信息图层呈现器
         Return $"{CInt(Math.Floor(值.TotalHours)):00}:{值.Minutes:00}:{值.Seconds:00}"
     End Function
 
-    Private Shared Function 色彩模式文本(快照 As 播放器快照) As String
+    ''' <summary>从模块内容描述中取档位词（P5 / P7 / P8.1 / P8.4 / P10…）；
+    ''' 仅解析模块给出的首段标签，不做 profile 位推断。</summary>
+    Friend Shared Function 模块档位词(内容 As String) As String
+        If String.IsNullOrWhiteSpace(内容) Then Return String.Empty
+        Dim 文本 = 内容.Trim()
+        If 文本.Length < 2 OrElse (文本(0) <> "P"c AndAlso 文本(0) <> "p"c) Then Return String.Empty
+        Dim 结束 = 1
+        While 结束 < 文本.Length AndAlso
+            (Char.IsDigit(文本(结束)) OrElse 文本(结束) = "."c)
+            结束 += 1
+        End While
+        If 结束 = 1 Then Return String.Empty
+        Return 文本.Substring(0, 结束).ToUpperInvariant()
+    End Function
+
+    ''' <summary>P5 没有 SDR 基底；模块已识别为 P5 时，输出色彩模式不能再标 (SDR 源)。</summary>
+    Friend Shared Function 视为HDR源(快照是HDR源 As Boolean, 内容 As String) As Boolean
+        Return 快照是HDR源 OrElse 模块档位词(内容) = "P5"
+    End Function
+
+    Private Shared Function 色彩模式文本(快照 As 播放器快照, 内容描述 As String) As String
+        Dim 有效HDR源 = 视为HDR源(快照.是HDR源, 内容描述)
+        Dim 档位 = 模块档位词(内容描述)
         Select Case 快照.实际色彩模式
             Case 色彩输出模式.峰值映射HDR
                 ' SDR 源现在也会被放到这条链上（默认策略：位深 >8 优先 16bit scRGB），
                 ' 所以"真实高亮"必须按**源**说话——把高位深 SDR 报成 HDR 是假陈述。
-                If 快照.是HDR源 Then
-                    Return $"{规格显示文本(快照.HDR规格, "HDR")} 真实高亮"
+                If 有效HDR源 Then
+                    Dim 规格 = If(快照.是HDR源,
+                        规格显示文本(快照.HDR规格, "HDR", 快照.兼容HDR规格),
+                        If(档位.Length > 0, 档位, "HDR"))
+                    Return $"{规格} 真实高亮"
                 End If
                 Return "scRGB 高位深（SDR 源）"
             Case 色彩输出模式.原始HDR按SDR呈现 : Return "原始 HDR 灰"
-            Case Else : Return If(快照.是HDR源, "映射 SDR", "SDR")
+            Case Else : Return If(有效HDR源, "映射 SDR", "SDR")
         End Select
     End Function
 
@@ -946,6 +1125,8 @@ Friend NotInheritable Class 播放器信息图层呈现器
         已释放 = True
         刷新定时器.Stop()
         RemoveHandler 刷新定时器.Tick, AddressOf 刷新定时器_Tick
+        帧率采样定时器.Stop()
+        RemoveHandler 帧率采样定时器.Tick, AddressOf 帧率采样定时器_Tick
         RemoveHandler 画面控件.ClientSizeChanged, AddressOf 画面大小已变化
         操作消息列表.Clear() : 图层命令.Clear() : 图层序号 += 1UL
         Try
@@ -953,7 +1134,8 @@ Friend NotInheritable Class 播放器信息图层呈现器
             提交图层(画布, Array.Empty(Of 定时文字命令)(), 图层序号, 10.0F)
         Catch
         End Try
-        刷新定时器.Dispose() : 文本测量格式.Dispose() : 普通字体.Dispose()
+        刷新定时器.Dispose() : 帧率采样定时器.Dispose()
+        文本测量格式.Dispose() : 普通字体.Dispose()
         GC.SuppressFinalize(Me)
     End Sub
 End Class

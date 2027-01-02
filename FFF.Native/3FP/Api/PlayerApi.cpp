@@ -424,6 +424,8 @@ FFFResult FFF3FP_GetMediaInfo(const FFF3FPHandle player, char* output, const std
     std::uint32_t* required) noexcept { if (!player) return FFFResult::InvalidArgument; try { return CopyUtf8(static_cast<PlayerSession*>(player)->MediaInfo(), output, size, required); } catch (...) { return FFFResult::NativeFailure; } }
 FFFResult FFF3FP_GetLastError(const FFF3FPHandle player, char* output, const std::uint32_t size,
     std::uint32_t* required) noexcept { if (!player) return FFFResult::InvalidArgument; try { return CopyUtf8(static_cast<PlayerSession*>(player)->LastError(), output, size, required); } catch (...) { return FFFResult::NativeFailure; } }
+FFFResult FFF3FP_GetDiagnosticNotices(const FFF3FPHandle player, char* output, const std::uint32_t size,
+    std::uint32_t* required) noexcept { if (!player) return FFFResult::InvalidArgument; try { return CopyUtf8(static_cast<PlayerSession*>(player)->DiagnosticNotices(), output, size, required); } catch (...) { return FFFResult::NativeFailure; } }
 FFFResult FFF3FP_ProbeSubtitleStreams(const char* localPathUtf8, char* output, const std::uint32_t size,
     std::uint32_t* required) noexcept { try { return ProbeSubtitleStreams(localPathUtf8, output, size, required); } catch (...) { return FFFResult::NativeFailure; } }
 // Render-target diagnostics
@@ -439,7 +441,10 @@ FFFResult FFF3FP_GetVideoRenderBackend(const FFF3FPHandle player, std::uint32_t*
 
 FFFResult FFF3FP_GetVideoRenderDiagnostics(const FFF3FPHandle player,
     FFF3FPVideoRenderDiagnostics* const status) noexcept {
-    if (!player || !status || status->size < sizeof(*status) || status->version != 20)
+    // GetVideoRenderDiagnostics() returns version 21, so accept both 20 (older
+    // callers) and 21 (callers matching the returned version) on input.
+    if (!player || !status || status->size < sizeof(*status) ||
+        (status->version != 20 && status->version != 21))
         return FFFResult::InvalidArgument;
     static_cast<PlayerSession*>(player)->GetVideoRenderDiagnostics(*status);
     return FFFResult::Success;
@@ -532,6 +537,27 @@ FFFResult FFF3FP_GetLastCopyFrameBitDepth(const FFF3FPHandle player,
     if (player == nullptr || bitDepth == nullptr) return FFFResult::InvalidArgument;
     *bitDepth = static_cast<PlayerSession*>(player)->LastCopyFrameBitDepth();
     return FFFResult::Success;
+}
+
+// JPEG XL 10-bit HDR screenshot. Additive like the readback exports above:
+// PlayerApiVersion is unchanged, hosts resolve this through GetProcAddress.
+FFFResult FFF3FP_SaveScreenshotJxl(const FFF3FPHandle player,
+    const char* pathUtf8) noexcept {
+    if (player == nullptr || pathUtf8 == nullptr) return FFFResult::InvalidArgument;
+    return static_cast<PlayerSession*>(player)->SaveScreenshotJxl(pathUtf8);
+}
+
+FFFResult FFF3FP_SaveScreenshotJxlWithPng(const FFF3FPHandle player,
+    const char* pathUtf8, void* pngPixels, const std::uint32_t pngCapacity,
+    std::uint32_t* width, std::uint32_t* height) noexcept {
+    if (player == nullptr || pathUtf8 == nullptr || width == nullptr || height == nullptr)
+        return FFFResult::InvalidArgument;
+    std::uint32_t frameWidth = 0, frameHeight = 0;
+    const auto result = static_cast<PlayerSession*>(player)->SaveScreenshotJxlWithPng(
+        pathUtf8, pngPixels, pngCapacity, frameWidth, frameHeight);
+    *width = frameWidth;
+    *height = frameHeight;
+    return result;
 }
 
 // Embedded-track audio delay (lip-sync correction). Appended after the v16 surface

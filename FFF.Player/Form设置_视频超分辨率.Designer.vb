@@ -56,6 +56,7 @@ Partial Class Form设置_视频超分辨率
         ' 
         ModernPanel1.BackColor = Color.Transparent
         ModernPanel1.BackColor1 = Color.Transparent
+        ModernPanel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         ModernPanel1.BorderSize = 0
         ModernPanel1.Controls.Add(HCL_自动HDR使用条件)
         ModernPanel1.Controls.Add(MB_自动HDR调整与读数)

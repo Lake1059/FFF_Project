@@ -79,6 +79,7 @@ Partial Class Form设置_支持者
         ' 
         Panel4.BackColor = Color.Transparent
         Panel4.BackColor1 = Color.Transparent
+        Panel4.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel4.BorderSize = 0
         Panel4.Controls.Add(ModernTextBox1)
         Panel4.Controls.Add(JustEmptyControl5)

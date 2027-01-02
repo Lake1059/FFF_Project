@@ -13,10 +13,13 @@ Friend Module 外部模块ABI回归
     Friend Function 运行() As Integer
         失败数 = 0
         用例数 = 0
+        ' 测试进程显式开启环境变量覆盖；正常播放器启动不会走这条路。
+        外部模块接口.启用测试模块覆盖()
         测结构布局()
         测内核快照与直通模式()
         测模块缺席()
         测中性模块()
+        测时间码格式()
         测假模块分支()
         Console.WriteLine()
         Console.WriteLine($"外部模块 ABI 回归：{用例数} 条，失败 {失败数} 条")
@@ -36,7 +39,7 @@ Friend Module 外部模块ABI回归
         ' 仅用于锁住当前托管镜像，防止后续结构漂移。
         检查整数("injection.contentText offset", CInt(Marshal.OffsetOf(Of 注入状态)(NameOf(注入状态.内容文本字节))), 52)
         检查整数("injection.compositionText offset", CInt(Marshal.OffsetOf(Of 注入状态)(NameOf(注入状态.合成文本字节))), 116)
-        检查整数("auxiliary composition 32 B", Marshal.SizeOf(Of 原生辅层合成)(), 32)
+        检查整数("auxiliary composition 120 B", Marshal.SizeOf(Of 原生辅层合成)(), 120)
         检查整数("status.processedFrames offset", CInt(Marshal.OffsetOf(Of 外部处理器状态)(NameOf(外部处理器状态.已处理帧数))), 16)
         检查整数("status.lastFrameIndex offset", CInt(Marshal.OffsetOf(Of 外部处理器状态)(NameOf(外部处理器状态.末帧帧号))), 48)
         检查整数("status.lastPeakNits offset", CInt(Marshal.OffsetOf(Of 外部处理器状态)(NameOf(外部处理器状态.末帧峰值尼特))), 56)
@@ -55,14 +58,19 @@ Friend Module 外部模块ABI回归
         检查整数("audioPass.free offset", CInt(Marshal.OffsetOf(Of 音频直通能力表)(NameOf(音频直通能力表.释放))), 40)
         检查整数("aux.frame offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.帧序号))), 8)
         检查整数("aux.enabled offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.是否启用))), 16)
-        检查整数("aux.max offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.最大值))), 28)
+        检查整数("aux.nlqValid offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ有效Y))), 24)
+        检查整数("aux.nlqOffset offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ偏移Y))), 36)
+        检查整数("aux.nlqSlope offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ斜率Y))), 48)
+        检查整数("aux.nlqThreshold offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ阈值Y))), 60)
+        检查整数("aux.nlqInMax offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.NLQ输入上限Y))), 72)
+        检查整数("aux.yccToRgb offset", CInt(Marshal.OffsetOf(Of 原生辅层合成)(NameOf(原生辅层合成.YccToRgb00))), 84)
 
         ' ---- 全量 Sequential 结构 ABI 矩阵（2026-11-15）----
         ' 每个结构至少 size + 关键字段 offset；值与 FFF.Player.Api.h 的 static_assert pin 一致。
         ' size 对齐：
         检查整数("config 112 B", Marshal.SizeOf(Of 原生播放器配置)(), 112)
-        检查整数("pacing 80 B", Marshal.SizeOf(Of 原生呈现节律状态)(), 80)
-        检查整数("snapshot 616 B", Marshal.SizeOf(Of 原生播放器快照)(), 616)
+        检查整数("pacing 88 B", Marshal.SizeOf(Of 原生呈现节律状态)(), 88)
+        检查整数("snapshot 624 B", Marshal.SizeOf(Of 原生播放器快照)(), 624)
         检查整数("imageInfo 64 B", Marshal.SizeOf(Of 原生图片信息)(), 64)
         检查整数("pixelProbe 48 B", Marshal.SizeOf(Of 原生视频像素探针)(), 48)
         检查整数("audioPeak 80 B", Marshal.SizeOf(Of 原生音频峰值)(), 80)
@@ -89,6 +97,8 @@ Friend Module 外部模块ABI回归
         ' pacing 关键字段 offset：
         检查整数("pacing.slotError offset", CInt(Marshal.OffsetOf(Of 原生呈现节律状态)(NameOf(原生呈现节律状态.上限节奏误差100纳秒))), 32)
         检查整数("pacing.holdSampled offset", CInt(Marshal.OffsetOf(Of 原生呈现节律状态)(NameOf(原生呈现节律状态.停留采样数))), 40)
+        检查整数("pacing.neverComposited offset", CInt(Marshal.OffsetOf(Of 原生呈现节律状态)(NameOf(原生呈现节律状态.从未上屏翻帧数))), 72)
+        检查整数("pacing.vrrState offset", CInt(Marshal.OffsetOf(Of 原生呈现节律状态)(NameOf(原生呈现节律状态.VRR状态))), 80)
 
         ' snapshot C 侧 static_assert pin（line 481-512）：
         检查整数("snap.extAudioOffset offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.外部音轨偏移100纳秒))), 88)
@@ -100,6 +110,9 @@ Friend Module 外部模块ABI回归
         检查整数("snap.ptActive offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.音频直通已接管))), 592)
         检查整数("snap.decodeSkipRung offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧档位))), 604)
         检查整数("snap.decodeSkipReason offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.解码跳帧原因))), 608)
+        检查整数("snap.dynamicMetadataAppVersion offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.动态HDR元数据应用版本))), 612)
+        检查整数("snap.dynamicToneMappingFlags offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.动态色调映射特性))), 616)
+        检查整数("snap.dynamicWindowTargetPeakNits offset", CInt(Marshal.OffsetOf(Of 原生播放器快照)(NameOf(原生播放器快照.动态窗口目标曲线峰值尼特))), 620)
 
         ' imageInfo：
         检查整数("imgInfo.frameCount offset", CInt(Marshal.OffsetOf(Of 原生图片信息)(NameOf(原生图片信息.帧数))), 8)
@@ -195,6 +208,8 @@ Friend Module 外部模块ABI回归
             假.授权状态值 = 2
             检查整数("就绪状态", CInt(假.模块.授权状态()), CInt(外部授权状态.就绪))
             检查文本("授权文本", 假.模块.授权文本(外部授权文本用途.未授权解释), "模块原话")
+            检查文本("V3 锁定文本", 假.模块.授权文本(外部授权文本用途.锁定提示), "假模块锁定提示")
+            检查文本("V3 时间不可信文本", 假.模块.授权文本(外部授权文本用途.时间不可信), "假模块时间不可信提示")
 
             Dim 详情 As String = Nothing
             检查整数("解锁接受", CInt(假.模块.提交解锁码("good", 详情)), CInt(外部解锁结果.已接受))
@@ -226,6 +241,20 @@ Friend Module 外部模块ABI回归
         End Using
     End Sub
 
+    Private Sub 测时间码格式()
+        检查整数("V3 文本用途：时间不可信", CInt(外部授权文本用途.时间不可信), 6)
+        检查整数("V3 文本用途：清单校验失败", CInt(外部授权文本用途.清单校验失败), 8)
+        检查文本("V3 时间码：规范六词", 外部模块接口.规范六词时间码("  amber   badge cabin  damage fabric gadget "), "amber badge cabin damage fabric gadget")
+        检查文本("V3 时间码：大小写不敏感", 外部模块接口.规范六词时间码("Amber BADGE Cabin Damage FABRIC Gadget"), "amber badge cabin damage fabric gadget")
+        检查文本("V3 时间码：允许连字符词", 外部模块接口.规范六词时间码("drop-down badge cabin damage fabric gadget"), "drop-down badge cabin damage fabric gadget")
+        检查文本("V3 时间码：拒绝旧 22 位 Base64url", 外部模块接口.规范六词时间码(New String("A"c, 22)), Nothing)
+        检查文本("V3 时间码：拒绝五词", 外部模块接口.规范六词时间码("amber badge cabin damage fabric"), Nothing)
+        检查文本("V3 时间码：拒绝七词", 外部模块接口.规范六词时间码("amber badge cabin damage fabric gadget abacus"), Nothing)
+        检查文本("V3 时间码：拒绝数字字符", 外部模块接口.规范六词时间码("amber badge cabin damage fabric2 gadget"), Nothing)
+        检查文本("V3 时间码：拒绝空输入", 外部模块接口.规范六词时间码("   "), Nothing)
+        检查布尔("V3 生产模块名匹配", 外部模块接口.生产模块文件名匹配("fff.hdrdp.test.dll"), True)
+        检查布尔("V3 生产模块名拒绝测试名", 外部模块接口.生产模块文件名匹配("FFF.FakeModule.Test.dll"), False)
+    End Sub
 
     Private 原分支 As String
     Private 原文件名 As String
@@ -494,6 +523,8 @@ Friend Class 假中性模块
     Private ReadOnly _处理器表 As IntPtr
     Private ReadOnly _直通表 As IntPtr
     Private ReadOnly _文本指针 As IntPtr
+    Private ReadOnly _锁定提示指针 As IntPtr
+    Private ReadOnly _时间不可信指针 As IntPtr
     Private ReadOnly _状态文本 As Byte()
     Private ReadOnly _详情文本 As Byte()
     Private _处理器运行 As UInteger
@@ -511,6 +542,10 @@ Friend Class 假中性模块
 
         _文本指针 = Marshal.StringToCoTaskMemUTF8("模块原话")
         _保留文本.Add(_文本指针)
+        _锁定提示指针 = Marshal.StringToCoTaskMemUTF8("假模块锁定提示")
+        _保留文本.Add(_锁定提示指针)
+        _时间不可信指针 = Marshal.StringToCoTaskMemUTF8("假模块时间不可信提示")
+        _保留文本.Add(_时间不可信指针)
         _状态文本 = 文本缓冲("处理中")
         _详情文本 = 文本缓冲("已匹配")
 
@@ -604,7 +639,16 @@ Friend Class 假中性模块
     End Function
 
     Private Function 模拟取授权文本(context As IntPtr, 用途 As UInteger) As IntPtr
-        Return If(用途 = 1UI, _文本指针, IntPtr.Zero)
+        Select Case 用途
+            Case 1UI
+                Return _文本指针
+            Case 4UI
+                Return _锁定提示指针
+            Case 6UI
+                Return _时间不可信指针
+            Case Else
+                Return IntPtr.Zero
+        End Select
     End Function
 
     Private Function 模拟提交授权(context As IntPtr, 代码UTF8 As IntPtr) As Integer

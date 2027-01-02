@@ -4,6 +4,7 @@
 #include "Core/Session.h"
 #include "Timeline/QpcTimeline.h"
 #include "Ffmpeg/VideoMuxer.h"
+#include "Shared/Ffmpeg/FfmpegRuntimeConfig.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -124,6 +125,43 @@ HRESULT AppendEndpoints(IMMDeviceEnumerator* enumerator, const EDataFlow flow, c
     }
     return S_OK;
 }
+
+// FFmpeg 延迟加载由宿主或探针提前固定目录；这里只做 UTF-8 到 UTF-16 的转换与路径合法性检查。
+std::wstring NormalizeRuntimeDirectory(const std::string& text) {
+    if (text.empty()) return {};
+    auto value = FromUtf8(text.c_str());
+    if (value.empty()) return {};
+    const auto attributes = GetFileAttributesW(value.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return {};
+    std::vector<wchar_t> buffer(value.size() + 2);
+    const auto length = GetFullPathNameW(value.c_str(), static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+    if (length == 0 || length >= buffer.size()) return {};
+    std::wstring result(buffer.data(), length);
+    while (result.size() > 3 && (result.back() == L'\\' || result.back() == L'/')) result.pop_back();
+    return result;
+}
+
+std::string TrimText(std::string value) {
+    const auto isSpace = [](const unsigned char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
+    while (!value.empty() && isSpace(static_cast<unsigned char>(value.front()))) value.erase(value.begin());
+    while (!value.empty() && isSpace(static_cast<unsigned char>(value.back()))) value.pop_back();
+    return value;
+}
+
+std::vector<std::string> SplitText(const std::string& value, const char separator) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    for (;;) {
+        const auto position = value.find(separator, start);
+        if (position == std::string::npos) {
+            parts.push_back(value.substr(start));
+            break;
+        }
+        parts.push_back(value.substr(start, position - start));
+        start = position + 1;
+    }
+    return parts;
+}
 }
 
 // 返回产品自有 C ABI 的主版本。本函数不分配内存，不依赖会话或 COM 初始化，可用于最早阶段
@@ -157,15 +195,97 @@ FFFResult FFF_RunSelfTest(char* outputUtf8, const std::uint32_t outputSize,
 FFFResult FFF_GetRuntimeInfo(char* outputUtf8, const std::uint32_t outputSize,
     std::uint32_t* requiredSize) noexcept {
     try {
-        const std::string json = "{\"apiVersion\":" + std::to_string(ApiVersion) +
-            ",\"ffmpegVersion\":\"" + EscapeJson(av_version_info()) +
-            "\",\"avcodec\":" + std::to_string(avcodec_version()) +
-            ",\"avformat\":" + std::to_string(avformat_version()) +
-            ",\"avutil\":" + std::to_string(avutil_version()) +
-            ",\"swresample\":" + std::to_string(swresample_version()) +
-            ",\"swscale\":" + std::to_string(swscale_version()) +
-            ",\"avfilter\":" + std::to_string(avfilter_version()) + "}";
-        return CopyUtf8(json, outputUtf8, outputSize, requiredSize);
+        const char* versionText = av_version_info();
+        const std::string version = versionText != nullptr ? versionText : "";
+        const std::wstring runtimeDirectory = GetEffectiveFfmpegRuntimeDirectory();
+        std::ostringstream json;
+        json << "{\"apiVersion\":" << ApiVersion
+            << ",\"ffmpegVersion\":\"" << EscapeJson(version)
+            << "\",\"runtimeDirectory\":\"" << EscapeJson(ToUtf8(runtimeDirectory.c_str()))
+            << "\",\"avcodec\":" << avcodec_version()
+            << ",\"avformat\":" << avformat_version()
+            << ",\"avutil\":" << avutil_version()
+            << ",\"swresample\":" << swresample_version()
+            << ",\"swscale\":" << swscale_version()
+            << ",\"avfilter\":" << avfilter_version() << "}";
+        return CopyUtf8(json.str(), outputUtf8, outputSize, requiredSize);
+    } catch (...) { return FFFResult::NativeFailure; }
+}
+
+// 宿主/探针在加载任何 FFmpeg 模块前限定核心目录。空串恢复原生旧搜索行为，供原生测试使用。
+FFFResult FFF_SetRuntimeDirectory(const char* directoryUtf8) noexcept {
+    try {
+        if (directoryUtf8 == nullptr || *directoryUtf8 == '\0') {
+            return SetConfiguredFfmpegRuntimeDirectory({}) ? FFFResult::Success : FFFResult::InvalidState;
+        }
+        const auto normalized = NormalizeRuntimeDirectory(directoryUtf8);
+        if (normalized.empty()) return FFFResult::InvalidArgument;
+        return SetConfiguredFfmpegRuntimeDirectory(normalized) ? FFFResult::Success : FFFResult::InvalidState;
+    } catch (...) { return FFFResult::NativeFailure; }
+}
+
+// 仅在加载了 ABI 匹配的 FFmpeg 后逐项查询解码器注册表，输出结构与探针请求逐行对应。
+// 能力项按编码格式划分，仅检查该编码格式的候选解码器是否存在；不再把扩展名/封装格式当能力项。
+FFFResult FFF_ProbeRuntimeCapabilities(const char* requestUtf8, char* outputUtf8,
+    const std::uint32_t outputSize, std::uint32_t* requiredSize) noexcept {
+    try {
+        const bool majorsMatch = AV_VERSION_MAJOR(avcodec_version()) == LIBAVCODEC_VERSION_MAJOR &&
+            AV_VERSION_MAJOR(avformat_version()) == LIBAVFORMAT_VERSION_MAJOR &&
+            AV_VERSION_MAJOR(avutil_version()) == LIBAVUTIL_VERSION_MAJOR &&
+            AV_VERSION_MAJOR(swresample_version()) == LIBSWRESAMPLE_VERSION_MAJOR &&
+            AV_VERSION_MAJOR(swscale_version()) == LIBSWSCALE_VERSION_MAJOR &&
+            AV_VERSION_MAJOR(avfilter_version()) == LIBAVFILTER_VERSION_MAJOR;
+        std::ostringstream json;
+        json << "{\"probeVersion\":1,\"ffmpegVersion\":\"";
+        if (majorsMatch) {
+            const char* versionText = av_version_info();
+            json << EscapeJson(versionText != nullptr ? versionText : "");
+        }
+        json << "\",\"ffmpegMajorsMatch\":" << (majorsMatch ? "true" : "false");
+        if (!majorsMatch) {
+            json << ",\"error\":\"ffmpeg_abi_major_mismatch\",\"items\":[]}";
+            return CopyUtf8(json.str(), outputUtf8, outputSize, requiredSize);
+        }
+
+        json << ",\"error\":\"\",\"items\":[";
+        bool firstItem = true;
+        if (requestUtf8 != nullptr) {
+            std::istringstream input(requestUtf8);
+            std::string line;
+            while (std::getline(input, line)) {
+                line = TrimText(line);
+                if (line.empty()) continue;
+                const auto fields = SplitText(line, '\t');
+                if (fields.size() < 4) continue;
+                const auto key = TrimText(fields[0]);
+                const auto category = TrimText(fields[1]);
+                const auto displayName = TrimText(fields[2]);
+                const auto decoderCandidates = SplitText(TrimText(fields[3]), '|');
+
+                bool decoderFound = false;
+                std::string matchedDecoder;
+                for (const auto& rawCandidate : decoderCandidates) {
+                    const auto candidate = TrimText(rawCandidate);
+                    if (candidate.empty()) continue;
+                    const auto* codec = avcodec_find_decoder_by_name(candidate.c_str());
+                    if (codec != nullptr && av_codec_is_decoder(codec) != 0) {
+                        decoderFound = true;
+                        matchedDecoder = candidate;
+                        break;
+                    }
+                }
+                if (!firstItem) json << ',';
+                firstItem = false;
+                json << "{\"key\":\"" << EscapeJson(key)
+                    << "\",\"category\":\"" << EscapeJson(category)
+                    << "\",\"name\":\"" << EscapeJson(displayName)
+                    << "\",\"supported\":" << (decoderFound ? "true" : "false")
+                    << ",\"missingDecoder\":" << (decoderFound ? "false" : "true")
+                    << ",\"matchedDecoder\":\"" << EscapeJson(matchedDecoder) << "\"}";
+            }
+        }
+        json << "]}";
+        return CopyUtf8(json.str(), outputUtf8, outputSize, requiredSize);
     } catch (...) { return FFFResult::NativeFailure; }
 }
 

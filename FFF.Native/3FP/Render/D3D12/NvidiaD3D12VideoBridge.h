@@ -21,9 +21,6 @@ public:
     struct Request {
         bool vsrRequested = false;
         bool hdrRequested = false;
-        // Baseline YUV->RGB conversion through the video processor, used when
-        // the D3D12 shader path is fill-bound and the source is SDR NV12/P010.
-        bool rgbRequested = false;
         // HDR10 P010 -> linear scRGB through the standard video processor. This
         // is separate from the NVIDIA TrueHDR extension: it needs HDR output to
         // be active and produces R16G16B16A16_FLOAT for the picture shader.

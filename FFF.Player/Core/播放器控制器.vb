@@ -128,6 +128,9 @@ Public NotInheritable Class 播放器控制器
     Public Event 播放结束 As EventHandler
     Public Event 播放错误 As EventHandler(Of 播放器错误事件参数)
     Public Event 操作提示 As EventHandler(Of 播放器操作提示事件参数)
+    ' 原生跳转真正落点确认（精确/参考帧或关键帧降级都走这里），供界面解除
+    ' 进度条的临时保持值并按实际快照收敛。
+    Friend Event 跳转落点已确认 As EventHandler(Of 播放器跳转请求事件参数)
     Public Event HDR输出状态已确认 As EventHandler(Of 播放器HDR状态事件参数)
     Public Event 外部字幕已加载 As EventHandler(Of 播放器字幕事件参数)
     Public Event 字幕选择已变化 As EventHandler
@@ -324,6 +327,16 @@ Public NotInheritable Class 播放器控制器
         Return 安全读取会话(Function(目标) 目标.读取原始帧(), Nothing)
     End Function
 
+    ''' <summary>保存当前 HDR 输出链的 JPEG XL 10 位截图；不支持或失败时返回 False。</summary>
+    Friend Function 保存原始帧为Jxl(路径 As String) As Boolean
+        Return 安全读取会话(Function(目标) 目标.保存原始帧为Jxl(路径), False)
+    End Function
+
+    ''' <summary>从同一锁定缓存帧导出 JPEG XL 与 SDR 配对 PNG；失败时返回 Nothing。</summary>
+    Friend Function 保存原始帧为Jxl并读取同帧Png(路径 As String) As Bitmap
+        Return 安全读取会话(Function(目标) 目标.保存原始帧为Jxl并读取同帧Png(路径), Nothing)
+    End Function
+
     ''' <summary>系统媒体缩略图用：优先取 SDR 合成帧（HDR 源也能得到可直接上屏的
     ''' 8 位图像），失败再回落到源分辨率原帧；没有画面时返回 Nothing。</summary>
     Friend Function 读取缩略图帧() As Bitmap
@@ -350,6 +363,11 @@ Public NotInheritable Class 播放器控制器
 
     Public Function 安全读取媒体信息() As 媒体信息
         Return 安全读取会话(Function(目标) 目标.当前媒体信息)
+    End Function
+
+    ''' <summary>本次播放期间内核记录的就地诊断（换行分隔；只驻内存、不落盘；无会话/无记录答空串）。</summary>
+    Public Function 安全读取诊断记录() As String
+        Return 安全读取会话(Function(目标) 目标.诊断记录, String.Empty)
     End Function
 
     ''' <summary>当前会话的原生句柄；无会话 / 会话已释放答 Nothing。
@@ -1215,7 +1233,10 @@ Public NotInheritable Class 播放器控制器
         跳转等待 = Nothing
         跳转等待会话 = Nothing
         跳转等待代次 += 1
-        If 成功 Then 记录跳转位置(实际位置, 总时长)
+        If 成功 Then
+            记录跳转位置(实际位置, 总时长)
+            RaiseEvent 跳转落点已确认(Me, New 播放器跳转请求事件参数(实际位置))
+        End If
         等待.TrySetResult(成功)
     End Sub
 
@@ -1254,9 +1275,25 @@ Public NotInheritable Class 播放器控制器
                 If Not 文档.RootElement.TryGetProperty("position100ns", 位置) OrElse
                     位置.ValueKind <> JsonValueKind.Number Then Return False
                 Dim 实际 = TimeSpan.FromTicks(位置.GetInt64())
-                Dim 容差 = If(名称 = "seek-keyframe",
-                    TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(500))
-                If 实际 < 跳转等待目标 - 容差 OrElse 实际 > 跳转等待目标 + 容差 Then Return False
+                ' 播放态下核心按统一落点策略可能把普通时间跳转降级到前序
+                ' 关键帧（远格式/解码路线不允许参考帧精确落地时）；此时原生
+                ' 在关键帧真正呈现后才回报，直接采信实际落点并解除滑条挂起。
+                Dim 关键帧落点 As Boolean = False
+                Dim 落点字段 As JsonElement
+                If 文档.RootElement.TryGetProperty("landing", 落点字段) AndAlso
+                    落点字段.ValueKind = JsonValueKind.String Then
+                    关键帧落点 = String.Equals(落点字段.GetString(), "keyframe",
+                        StringComparison.OrdinalIgnoreCase)
+                End If
+                If 关键帧落点 Then
+                    If 实际 < TimeSpan.Zero OrElse
+                        (跳转等待总时长 > TimeSpan.Zero AndAlso
+                         实际 > 跳转等待总时长 + TimeSpan.FromSeconds(2)) Then Return False
+                Else
+                    Dim 容差 = If(名称 = "seek-keyframe",
+                        TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(500))
+                    If 实际 < 跳转等待目标 - 容差 OrElse 实际 > 跳转等待目标 + 容差 Then Return False
+                End If
                 完成跳转(等待, True, 实际)
                 Return True
             End Using
@@ -1477,7 +1514,7 @@ Public NotInheritable Class 播放器控制器
         Dim 目标 = 会话
         Dim 快照 = 安全读取快照()
         If 已释放 OrElse 正在切换会话 OrElse 目标 Is Nothing OrElse 快照 Is Nothing OrElse
-            Not 可操作(快照.状态) OrElse Not 快照.是HDR源 Then Return
+            Not 可操作(快照.状态) OrElse Not 是有效HDR源(快照) Then Return
 
         ' 循环基点用快照的实际档：SDR 屏上请求真实HDR 会被内核降级成映射SDR，
         ' 若从请求值起算，第一次点击的新档恰好等于眼前这档，表现为"点了没反应"。
@@ -1510,7 +1547,7 @@ Public NotInheritable Class 播放器控制器
         If 目标 Is Nothing Then 当前色彩输出 = HDR色彩输出偏好
         Dim 快照 = 安全读取快照()
         If 已释放 OrElse 正在切换会话 OrElse 目标 Is Nothing OrElse 快照 Is Nothing OrElse
-            Not 可操作(快照.状态) OrElse Not 快照.是HDR源 Then Return
+            Not 可操作(快照.状态) OrElse Not 是有效HDR源(快照) Then Return
         Try
             目标.设置色彩模式(HDR色彩输出偏好, 当前SDR峰值尼特,
                 取得HDR输出峰值参数(HDR色彩输出偏好), SDR纸白尼特, False)
@@ -1703,7 +1740,7 @@ Public NotInheritable Class 播放器控制器
         Dim 目标 = 会话
         Dim 快照 = 安全读取快照()
         If 已释放 OrElse 正在切换会话 OrElse 目标 Is Nothing OrElse 快照 Is Nothing OrElse
-            Not 可操作(快照.状态) OrElse Not 快照.是HDR源 OrElse
+            Not 可操作(快照.状态) OrElse Not 是有效HDR源(快照) OrElse
             当前色彩输出 <> 色彩输出模式.峰值映射HDR OrElse 强制HDR输出 Then Return
 
         强制HDR输出 = True
@@ -1858,7 +1895,7 @@ Public NotInheritable Class 播放器控制器
                         Dim 原位初始快照 = 原会话.当前快照
                         Dim 原位媒体信息 = 原会话.当前媒体信息
                         Dim 原位请求色彩输出 = 原位初始快照.请求色彩模式
-                        If 原位初始快照.是HDR源 AndAlso
+                        If 是有效HDR源(原位初始快照) AndAlso
                             原位请求色彩输出 <> 原位目标色彩输出 Then
                             原会话.设置色彩模式(原位目标色彩输出, 当前SDR峰值尼特,
                                 取得HDR输出峰值参数(原位目标色彩输出), SDR纸白尼特, 强制HDR输出)
@@ -2270,7 +2307,7 @@ Public NotInheritable Class 播放器控制器
         If sender IsNot 会话 Then Return
         RaiseEvent 状态已变化(Me, EventArgs.Empty)
         Dim 快照 = 安全读取快照()
-        If 快照 IsNot Nothing AndAlso 快照.是HDR源 Then
+        If 是有效HDR源(快照) Then
             Dim 可以强制开启 = 用户请求过HDR AndAlso
                 当前色彩输出 = 色彩输出模式.峰值映射HDR AndAlso
                 快照.实际色彩模式 <> 色彩输出模式.峰值映射HDR AndAlso Not 强制HDR输出
@@ -2663,18 +2700,24 @@ Public NotInheritable Class 播放器控制器
         Return If(解码器 = 解码模式.GPU, "GPU", "CPU")
     End Function
 
+    ''' <summary>有效 HDR 源：标准 HDR 源，或外部模块已识别且内核无 HDR VUI 的 P5。</summary>
+    Private Function 是有效HDR源(快照 As 播放器快照) As Boolean
+        If 快照 Is Nothing Then Return False
+        If 快照.是HDR源 Then Return True
+        Return 播放器信息图层呈现器.视为HDR源(False, 读取色彩变换内容描述())
+    End Function
+
     Friend Function 读取HDR操作提示() As String
         Dim 快照 = 安全读取快照()
-        If 快照 Is Nothing OrElse Not 快照.是HDR源 Then Return String.Empty
+        If Not 是有效HDR源(快照) Then Return String.Empty
         Return 取得HDR模式说明(快照)
     End Function
 
     Private Function 取得HDR模式说明(快照 As 播放器快照) As String
         ' 按**实际**档说话：说"看到的是什么"。只有在映射SDR 这一档才需要回看
         ' 请求值——请求真实HDR 却被内核降级，和用户主动选映射SDR 是两回事。
-        ' 本函数只服务 HDR 源（两个调用点都先判 是HDR源）；SDR 源的 scRGB 文案由
-        ' 播放器信息图层呈现器 自己的 色彩模式文本 提供，那里对 SDR 也可见。
-        If 快照 Is Nothing OrElse Not 快照.是HDR源 Then Return String.Empty
+        ' 本函数服务有效 HDR 源（含外部模块 P5）；SDR 源由信息图层自己的色彩模式文本显示。
+        If Not 是有效HDR源(快照) Then Return String.Empty
         Select Case 快照.实际色彩模式
             Case 色彩输出模式.映射到SDR
                 If 快照.请求色彩模式 = 色彩输出模式.峰值映射HDR Then
@@ -2684,7 +2727,9 @@ Public NotInheritable Class 播放器控制器
             Case 色彩输出模式.原始HDR按SDR呈现
                 Return "原始 HDR 按 SDR 呈现"
             Case 色彩输出模式.峰值映射HDR
-                Return $"{HDR规格文本(快照)} 真实高亮"
+                If 快照.是HDR源 Then Return $"{HDR规格文本(快照)} 真实高亮"
+                Dim 档位 = 播放器信息图层呈现器.模块档位词(读取色彩变换内容描述())
+                Return $"{If(档位.Length > 0, 档位, "HDR")} 真实高亮"
             Case Else
                 Return String.Empty
         End Select
@@ -2696,6 +2741,7 @@ Public NotInheritable Class 播放器控制器
             Case HDR格式.HDR10Plus : Return "HDR10+"
             Case HDR格式.HLG : Return "HDR HLG"
             Case HDR格式.HDRVivid : Return "HDR Vivid"
+            Case HDR格式.SMPTE2094App5 : Return "Eclipsa Video (2094-50)"
             Case Else : Return "HDR10 PQ"
         End Select
     End Function

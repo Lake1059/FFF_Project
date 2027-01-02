@@ -6,9 +6,13 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <immintrin.h>
 #include <string>
+#include <thread>
+#include <vector>
 
 extern "C" {
 #include <libavutil/buffer.h>
@@ -19,11 +23,86 @@ extern "C" {
 
 #pragma comment(lib, "d3d12.lib")
 
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+extern "C" void FFF_ZCDirect(std::uint64_t, std::uint64_t) noexcept;
+extern "C" void FFF_ZCDecoderSet(std::uint64_t) noexcept;
+extern "C" void FFF_ZCCopyFrame(std::uint64_t, std::uint64_t) noexcept;
+extern "C" void FFF_ZCCopyCall(std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
+extern "C" void FFF_ZCBarrier(std::uint64_t) noexcept;
+extern "C" void FFF_ZCDecodedTex(std::uint64_t, std::uint64_t, std::uint64_t) noexcept;
+extern "C" void FFF_ZCGpuCopy(std::uint64_t) noexcept;
+extern "C" void FFF_ZCColorConvert(std::uint64_t kind) noexcept;
+#endif
+
 namespace {
 constexpr UINT64 MiB = 1024 * 1024;
 constexpr UINT64 MaxCpuBuffers = 640 * MiB;
 constexpr UINT64 RetainedReadbackBytes = 8 * MiB;
 constexpr UINT ConstantStride = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+enum class UploadCopyMode { Row, Streaming, Bulk };
+
+UploadCopyMode UploadCopyModeForProcess() noexcept {
+    static const UploadCopyMode mode = [] {
+        wchar_t value[16]{};
+        const auto written = GetEnvironmentVariableW(L"FFF3FP_UPLOAD_COPY_MODE", value, 16);
+        if (written > 0 && written < 16 &&
+            (wcscmp(value, L"stream") == 0 || wcscmp(value, L"1") == 0))
+            return UploadCopyMode::Streaming;
+        if (written > 0 && written < 16 && wcscmp(value, L"bulk") == 0)
+            return UploadCopyMode::Bulk;
+        return UploadCopyMode::Row;
+    }();
+    return mode;
+}
+
+unsigned UploadThreadsForProcess() noexcept {
+    static const unsigned count = [] {
+        wchar_t value[16]{};
+        const auto written = GetEnvironmentVariableW(L"FFF3FP_UPLOAD_THREADS", value, 16);
+        if (written > 0 && written < 16) {
+            const int parsed = _wtoi(value);
+            if (parsed >= 1 && parsed <= 16) return static_cast<unsigned>(parsed);
+        }
+        return 1u;
+    }();
+    return count;
+}
+
+// The D3D12 upload ring is persistently mapped write-combining (WC) memory.
+// Non-temporal stores avoid read-for-ownership on each cache line and let the
+// CPU assemble full 64-byte WC bursts; caller issues _mm_sfence() once all rows
+// of the frame have been written.
+void CopyUploadRowStreaming(std::uint8_t* dst, const std::uint8_t* src,
+    std::size_t bytes) noexcept {
+    while (bytes > 0 && (reinterpret_cast<std::uintptr_t>(dst) & 15u) != 0u) {
+        *dst++ = *src++;
+        --bytes;
+    }
+    while (bytes >= 64) {
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 0),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 0)));
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 16),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16)));
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 32),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32)));
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + 48),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 48)));
+        dst += 64;
+        src += 64;
+        bytes -= 64;
+    }
+    while (bytes >= 16) {
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+        dst += 16;
+        src += 16;
+        bytes -= 16;
+    }
+    while (bytes > 0) {
+        *dst++ = *src++;
+        --bytes;
+    }
+}
 
 bool DecoderExclusiveEnabled() noexcept {
     static const bool enabled = [] {
@@ -34,6 +113,53 @@ bool DecoderExclusiveEnabled() noexcept {
         return on;
     }();
     return enabled;
+}
+
+// Reasons a frame can leave the direct decoder-surface path. One bit each in
+// D3D12VideoRenderer::noticedDirectBits_, so every reason is recorded at most
+// once per playback in the host's in-memory notice list.
+enum DirectNoticeBit : std::uint32_t {
+    DirectNoticeGeometry = 0,
+    DirectNoticeBridge,
+    DirectNoticeCpuPlanes,
+    DirectNoticeAuxNotImportable,
+    DirectNoticeAuxMismatch,
+    DirectNoticeDrawFallback,
+    DirectNoticeNvidiaUnavailable,
+    DirectNoticeNvidiaNoOutput,
+    DirectNoticeScaleBudget,
+    DirectNoticeNvidiaInitFailed,
+};
+
+// One-shot notice for a decision that moves frames off the direct
+// decoder-surface path. Two independent "first time" gates:
+//  - `consoleOnce` (process-wide): stderr + OutputDebugString, at most one line
+//    per reason per process for diagnostics; static flags are process-wide so
+//    the packaged player never floods a log.
+//  - `bits` (per playback, reset by ResetVideo/ResetDiagnosticNotices): records
+//    the reason once into the host's in-memory notice list (media info view,
+//    never written to disk).
+// The message is formatted only when one of the gates fires, so a stream that
+// stays on the fallback path pays one relaxed atomic operation per frame.
+template <class Format>
+void NoteDirectDiagnostic(std::atomic<std::uint32_t>& bits, const std::uint32_t bit,
+    D3D12VideoRenderer::DiagnosticSink sink, void* sinkContext,
+    std::atomic<bool>& consoleOnce, Format&& format) noexcept {
+    const auto flag = 1u << bit;
+    bool expected = false;
+    const bool firstConsole =
+        consoleOnce.compare_exchange_strong(expected, true, std::memory_order_relaxed);
+    const bool firstPlayback = (bits.fetch_or(flag, std::memory_order_relaxed) & flag) == 0;
+    if (!firstConsole && !firstPlayback) return;
+    char text[224]{};
+    format(text, sizeof(text));
+    if (firstPlayback && sink != nullptr) sink(sinkContext, text);
+    if (firstConsole) {
+        std::fprintf(stderr, "[d3d12] %s\n", text);
+        OutputDebugStringA("[3FP] ");
+        OutputDebugStringA(text);
+        OutputDebugStringA("\n");
+    }
 }
 
 UINT64 Elapsed100ns(const std::chrono::steady_clock::time_point start) noexcept {
@@ -146,25 +272,18 @@ D3D12VideoRenderer::~D3D12VideoRenderer() {
         textContext_->ClearState();
         textContext_->Flush();
     }
-    wchar_t vpTrace[2]{};
-    if (GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP_TRACE", vpTrace,
-            ARRAYSIZE(vpTrace)) == 1 && vpTrace[0] == L'1' && stats_.nativeVpDraws != 0) {
-        std::fprintf(stderr,
-            "[d3d12vp] stats draws=%llu skips=%llu cpu100ns=%llu cpuMsPerDraw=%.3f\n",
-            static_cast<unsigned long long>(stats_.nativeVpDraws),
-            static_cast<unsigned long long>(stats_.nativeVpSkips),
-            static_cast<unsigned long long>(stats_.nativeVpCpu100ns),
-            static_cast<double>(stats_.nativeVpCpu100ns) / 10000.0 /
-                static_cast<double>(stats_.nativeVpDraws));
-    }
-    if (nativeVp_) (void)nativeVp_->Drain();
     (void)DrainQueue();
+    ReleaseRetiredScaleTextures();
     for (auto& slot : uploads_) {
         av_buffer_unref(&slot.decoded);
         av_buffer_unref(&slot.elDecoded);
     }
-    for (auto& slot : draws_) av_buffer_unref(&slot.decoded);
+    for (auto& slot : draws_) {
+        av_buffer_unref(&slot.decoded);
+        av_buffer_unref(&slot.elDecoded);
+    }
     av_buffer_unref(&directFrameRef_);
+    av_buffer_unref(&elDirectFrameRef_);
     // Member ComPtrs are about to release every texture/back buffer; remove
     // their bytes from the process ledger in one step.
     ReleaseD3D12Vram(stats_.localBytes + backBufferBytes_);
@@ -210,19 +329,6 @@ HRESULT D3D12VideoRenderer::Initialize(IDXGIAdapter* adapter) noexcept {
     if (FAILED(hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
             draws_[0].allocator.Get(), nullptr, IID_PPV_ARGS(&commands_))) ||
         FAILED(hr = commands_->Close())) return hr;
-
-    // The native VP path is opt-in: it creates a second command queue and a
-    // per-draw output surface, so it must not change the default shader path
-    // until the user asks for it. An unavailable device is not an error here;
-    // RecordDraw simply keeps using the existing path.
-    if (NativeVideoProcessEnabled()) {
-        nativeVp_ = std::make_unique<D3D12VideoProcessor>();
-        const auto vpHr = nativeVp_->Initialize(device_.Get(), DrawSlots);
-        if (vpHr != S_OK || !nativeVp_->Available()) {
-            std::fprintf(stderr,
-                "[d3d12] native VIDEO_PROCESS unavailable; continuing with shader path\n");
-        }
-    }
 
     D3D12_DESCRIPTOR_HEAP_DESC heap{};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -270,7 +376,25 @@ void D3D12VideoRenderer::ResetNvidiaFailures() noexcept {
     nvidiaBridgeDisabled_ = false;
 }
 
-void D3D12VideoRenderer::MarkNvidiaBridgeSkipped() noexcept {
+namespace {
+// Fill the geometry/source facts from the current frame request so status reads
+// stay meaningful even when Process() is skipped or has not run yet. Target axes
+// match Process()'s rotation-adjusted swap.
+void ApplyNvidiaRequestFields(NvidiaD3D12VideoBridge::Status& status,
+    const NvidiaD3D12VideoBridge::Request& request) noexcept {
+    status.sourceWidth = request.sourceWidth;
+    status.sourceHeight = request.sourceHeight;
+    UINT targetW = request.targetWidth;
+    UINT targetH = request.targetHeight;
+    if ((request.rotation & 1u) != 0) std::swap(targetW, targetH);
+    status.targetWidth = targetW;
+    status.targetHeight = targetH;
+    status.hdrOutputAvailable = request.hdrOutputAvailable;
+    status.sourceSdr = request.sourceSdr;
+}
+} // namespace
+
+void D3D12VideoRenderer::MarkNvidiaBridgeSkipped(const char* stage) noexcept {
     nvidiaStatus_.vsrActive = false;
     nvidiaStatus_.hdrActive = false;
     nvidiaStatus_.hdrRgbActive = false;
@@ -278,10 +402,12 @@ void D3D12VideoRenderer::MarkNvidiaBridgeSkipped() noexcept {
     nvidiaStatus_.vsrNotUpscaling = false;
     nvidiaStatus_.vsrResolutionOutOfRange = false;
     nvidiaStatus_.lastHr = S_OK;
-    nvidiaStatus_.lastStage = "frame bypassed the NVIDIA bridge";
+    nvidiaStatus_.lastStage = stage != nullptr ? stage : "frame bypassed the NVIDIA bridge";
+    nvidiaStatus_.initialized = nvidiaBridge_ != nullptr;
     nvidiaStatus_.outputWidth = 0;
     nvidiaStatus_.outputHeight = 0;
     nvidiaStatus_.outputFormat = DXGI_FORMAT_UNKNOWN;
+    ApplyNvidiaRequestFields(nvidiaStatus_, nvidiaRequest_);
 }
 
 void D3D12VideoRenderer::MarkNvidiaBridgeFailed(const HRESULT hr) noexcept {
@@ -321,7 +447,11 @@ void D3D12VideoRenderer::Reclaim() noexcept {
         av_buffer_unref(&slot.elDecoded);
     }
     for (UINT index = 0; index < DrawSlots; ++index)
-        if (draws_[index].fence <= completed) av_buffer_unref(&draws_[index].decoded);
+        if (draws_[index].fence <= completed) {
+            av_buffer_unref(&draws_[index].decoded);
+            av_buffer_unref(&draws_[index].elDecoded);
+        }
+    if (fence_) ReclaimRetiredScaleTextures();
     for (UINT index = 0; index < OverlayCount; ++index)
         if (retiredFences_[index] <= completed) Release(retiredOverlays_[index]);
     if (!timestamps_ || completed == UINT64_MAX) return;
@@ -347,10 +477,6 @@ void D3D12VideoRenderer::Reclaim() noexcept {
 }
 
 HRESULT D3D12VideoRenderer::Drain() noexcept {
-    if (nativeVp_) {
-        const auto vpHr = nativeVp_->Drain();
-        if (FAILED(vpHr)) return vpHr;
-    }
     const auto hr = Wait(value_);
     if (SUCCEEDED(hr)) Reclaim();
     return hr;
@@ -373,6 +499,7 @@ HRESULT D3D12VideoRenderer::Begin(Slot& slot) noexcept {
     if (FAILED(hr)) return hr;
     Reclaim();
     hr = slot.allocator->Reset();
+    if (SUCCEEDED(hr)) viewportDirty_ = true;
     return FAILED(hr) ? hr : commands_->Reset(slot.allocator.Get(), nullptr);
 }
 
@@ -448,6 +575,25 @@ void D3D12VideoRenderer::Release(Texture& texture) noexcept {
     ReleaseD3D12Vram(texture.bytes);
     texture = {};
     ++descriptorEpoch_;
+}
+
+void D3D12VideoRenderer::ReclaimRetiredScaleTextures() noexcept {
+    if (!fence_) return;
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX) return;
+    for (auto it = retiredScaleTextures_.begin(); it != retiredScaleTextures_.end();) {
+        if (it->fence <= completed) {
+            Release(it->texture);
+            it = retiredScaleTextures_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void D3D12VideoRenderer::ReleaseRetiredScaleTextures() noexcept {
+    for (auto& retired : retiredScaleTextures_) Release(retired.texture);
+    retiredScaleTextures_.clear();
 }
 
 HRESULT D3D12VideoRenderer::EnsureBuffer(Buffer& buffer, const UINT64 size,
@@ -577,14 +723,20 @@ HRESULT D3D12VideoRenderer::ResetVideo() noexcept {
     for (auto& texture : textures_) Release(texture);
     Release(decodedTexture_);
     decodedTextureFenceValue_ = 0;
+    decodedTextureFresh_ = false;
     Release(elTexture_);
-    for (auto& texture : nativeVpOutputs_) Release(texture);
     elPacked_ = false;
     directDecoded_.Reset();
     directFence_.Reset();
     av_buffer_unref(&directFrameRef_);
     directDecodeActive_ = false;
     directFallbackPending_ = false;
+    directSkipReason_ = 0;
+    UpdateDirectTelemetry(false);
+    elDirectActive_ = false;
+    elDirectDecoded_.Reset();
+    elDirectFence_.Reset();
+    av_buffer_unref(&elDirectFrameRef_);
     Release(readTarget_);
     Release(readback_);
     for (auto& slot : uploads_) Release(slot.buffer);
@@ -592,14 +744,28 @@ HRESULT D3D12VideoRenderer::ResetVideo() noexcept {
         for (auto& pass : scale.passes) Release(pass.texture);
         scale = {};
     }
+    ReleaseRetiredScaleTextures();
+    lastScaleRequestWidth_ = lastScaleRequestHeight_ = 0;
+    lumaScaleOutputActive_ = false;
     for (auto& texture : backdrop_) Release(texture);
     ++pictureGeneration_;
     scaledGeneration_ = backdropGeneration_ = 0;
     decodedActive_ = false;
+    // New playback starts with a clean per-playback notice history; the host
+    // notice list itself is cleared by PlayerSession when a media opens.
+    noticedDirectBits_.store(0, std::memory_order_relaxed);
     stats_.draws = stats_.scalePasses = stats_.overlayDraws = stats_.scaleBudgetSkips = 0;
     stats_.wait100ns = stats_.gpu100ns = stats_.gpuSamples = stats_.scaleCpu100ns = 0;
-    stats_.nativeVpDraws = stats_.nativeVpSkips = stats_.nativeVpCpu100ns = 0;
     return S_OK;
+}
+
+void D3D12VideoRenderer::SetDiagnosticSink(const DiagnosticSink sink, void* const context) noexcept {
+    diagnosticSink_ = sink;
+    diagnosticSinkContext_ = context;
+}
+
+void D3D12VideoRenderer::ResetDiagnosticNotices() noexcept {
+    noticedDirectBits_.store(0, std::memory_order_relaxed);
 }
 
 void D3D12VideoRenderer::TrimCachesForPause() noexcept {
@@ -633,8 +799,10 @@ void D3D12VideoRenderer::TrimCachesForPause() noexcept {
         for (auto& pass : scale.passes) Release(pass.texture);
         scale = {};
     }
+    ReleaseRetiredScaleTextures();
+    lastScaleRequestWidth_ = lastScaleRequestHeight_ = 0;
+    lumaScaleOutputActive_ = false;
     for (auto& texture : backdrop_) Release(texture);
-    for (auto& texture : nativeVpOutputs_) Release(texture);
     for (auto& texture : retiredOverlays_) Release(texture);
     for (auto& fence : retiredFences_) fence = 0;
     Release(readTarget_);
@@ -674,8 +842,8 @@ bool D3D12VideoRenderer::CanImportAuxiliary(const AVFrame* frame) const noexcept
 
 HRESULT D3D12VideoRenderer::UploadPicture(std::span<const UploadPlane, ResourceCount> planes,
     const AVFrame* decoded, UINT64& bytes, const AVFrame* elDecoded,
-    const bool directDecodeAllowed) noexcept {
-    return Upload(planes, decoded, true, bytes, elDecoded, directDecodeAllowed);
+    const bool directDecodeAllowed, const DXGI_FORMAT cpuBridgeFormat) noexcept {
+    return Upload(planes, decoded, true, bytes, elDecoded, directDecodeAllowed, cpuBridgeFormat);
 }
 
 HRESULT D3D12VideoRenderer::UpdateColorResources(std::span<const UploadPlane, ResourceCount> planes) noexcept {
@@ -685,23 +853,48 @@ HRESULT D3D12VideoRenderer::UpdateColorResources(std::span<const UploadPlane, Re
 
 HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> planes,
     const AVFrame* decoded, const bool replacePicture, UINT64& bytes,
-    const AVFrame* elDecoded, const bool directDecodeAllowed) noexcept {
+    const AVFrame* elDecoded, const bool directDecodeAllowed,
+    const DXGI_FORMAT cpuBridgeFormat) noexcept {
     bytes = 0;
     (void)ElVerifyEnabled();
+    // CPU-uploaded 4:2:0 NV12 / P010 planes can also feed the NVIDIA bridge on
+    // D3D12: pack the R8/R8G8 (or R16/R16G16) textures into the shared NV12/P010
+    // decodedTexture_ below instead of rejecting every non-decoder surface.
+    bool cpuPackedBridge = false;
+    UINT packedWidth = 0, packedHeight = 0;
+    if (!decoded && replacePicture && cpuBridgeFormat != DXGI_FORMAT_UNKNOWN &&
+        NeedsNvidiaBridgeSource() &&
+        planes[0].data != nullptr && planes[1].data != nullptr &&
+        (cpuBridgeFormat == DXGI_FORMAT_NV12
+            ? (planes[0].format == DXGI_FORMAT_R8_UNORM && planes[1].format == DXGI_FORMAT_R8G8_UNORM)
+            : (cpuBridgeFormat == DXGI_FORMAT_P010 &&
+                planes[0].format == DXGI_FORMAT_R16_UNORM && planes[1].format == DXGI_FORMAT_R16G16_UNORM))) {
+        const auto w = planes[0].width;
+        const auto h = planes[0].height;
+        if (w != 0 && h != 0 && (w & 1u) == 0 && (h & 1u) == 0 &&
+            planes[1].width == w / 2u && planes[1].height == h / 2u) {
+            cpuPackedBridge = true;
+            packedWidth = w;
+            packedHeight = h;
+        }
+    }
     auto& slot = uploads_[uploadIndex_];
     auto hr = Wait(slot.fence);
     if (FAILED(hr)) return hr;
     Reclaim();
+    if (replacePicture) decodedTextureFresh_ = false;
     if (replacePicture) {
         // Keep exactly one source representation resident. This only drains
         // on a source-layout change (e.g. hardware decoder fallback).
-        bool retire = !decoded && decodedTexture_.resource;
+        bool retire = !decoded && !cpuPackedBridge && decodedTexture_.resource;
         for (UINT i = 0; i < VideoPlaneCount; ++i)
             retire = retire || (!planes[i].data && textures_[i].resource);
         if (retire) {
             if (FAILED(hr = Drain())) return hr;
-            if (!decoded) Release(decodedTexture_);
-            if (!decoded) decodedTextureFenceValue_ = 0;
+            if (!decoded && !cpuPackedBridge) {
+                Release(decodedTexture_);
+                decodedTextureFenceValue_ = 0;
+            }
             for (UINT i = 0; i < VideoPlaneCount; ++i)
                 if (!planes[i].data) Release(textures_[i]);
         }
@@ -735,72 +928,102 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
     if (decoded) {
         if (!CanImport(decoded)) return DXGI_ERROR_UNSUPPORTED;
         surface = reinterpret_cast<const AVD3D12VAFrame*>(decoded->data[0]);
-        // One-shot content probe for the external decoder texture: read the
-        // decoder-reported surface back through FFmpeg. If this is uniform or
-        // does not resemble the software reference, the decoder did not write
-        // the texture it handed to us.
-        static bool loggedDecodeReadback = false;
-        wchar_t readbackProbe[8]{};
-        const bool readbackProbeEnabled = !loggedDecodeReadback &&
-            GetEnvironmentVariableW(L"FFF3FP_D3D12_DECODER_READBACK_PROBE", readbackProbe, 8) > 0 &&
-            readbackProbe[0] == L'1';
-        if (readbackProbeEnabled && decoded->format == AV_PIX_FMT_D3D12) {
-            loggedDecodeReadback = true;
-            AVFrame* software = av_frame_alloc();
-            if (software != nullptr) {
-                const int transfer = av_hwframe_transfer_data(software, decoded, 0);
-                if (transfer >= 0 && software->data[0] != nullptr) {
-                    std::fprintf(stderr,
-                        "[d3d12] external readback: %dx%d y=%u,%u,%u,%u uv=%u,%u,%u,%u\n",
-                        software->width, software->height,
-                        software->data[0][0], software->data[0][1],
-                        software->data[0][2], software->data[0][3],
-                        software->data[1] != nullptr ? software->data[1][0] : 0,
-                        software->data[1] != nullptr ? software->data[1][1] : 0,
-                        software->data[1] != nullptr ? software->data[1][2] : 0,
-                        software->data[1] != nullptr ? software->data[1][3] : 0);
-                } else {
-                    std::fprintf(stderr, "[d3d12] external readback failed: %d\n", transfer);
-                }
-                av_frame_free(&software);
-            }
-        }
         const auto source = surface->texture->GetDesc();
         copyWidth = (static_cast<UINT>(decoded->width) + 1u) & ~1u;
         copyHeight = (static_cast<UINT>(decoded->height) + 1u) & ~1u;
         if (copyWidth > source.Width || copyHeight > source.Height) return E_INVALIDARG;
-        direct = directDecodeAllowed && !elDecoded && DirectDecodeEnabled() &&
-            NativeVideoProcessDirectEnabled() &&
-            !NeedsNvidiaBridgeSource() && !planes[0].data && !planes[1].data;
+        // Direct sampling binds the decoder surface itself. A surface whose
+        // allocation is larger than the visible frame (coded-size padding, e.g.
+        // 1088 rows for a 1080p picture) is valid to sample directly: the picture
+        // shader maps visible UV onto SourceWidth x SourceHeight inside the
+        // larger texture (SourceUvVisibleExtent) and clamps Lanczos taps to the
+        // visible extent. Only refuse when the texture is smaller than the
+        // visible copy extent or not a 2D resource.
+        const bool surfaceCoversVisible = source.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            source.Width >= copyWidth && source.Height >= copyHeight;
+        // Direct sampling stays 1:1 on the decoder slice. A present layer either
+        // goes direct too (combined array+packed pipeline) or both sides fall back
+        // to the owned copy; a mixed array-base / copied-EL pipeline is not built.
+        const bool elImportable = elDecoded && CanImportAuxiliary(elDecoded);
+        const bool directRequested = directDecodeAllowed && DirectDecodeEnabled();
+        const bool directBlockedByBridge = BridgeNeedsSourceCopy(copyWidth, copyHeight, source.Format);
+        const bool directBlockedByCpuPlanes = planes[0].data || planes[1].data;
+        const bool directBlockedByAux = elDecoded && !elImportable;
+        direct = directRequested && surfaceCoversVisible && !directBlockedByBridge &&
+            !directBlockedByCpuPlanes && !directBlockedByAux;
+        if (!directRequested)
+            directSkipReason_ = !DirectDecodeEnabled() ? 1u : 7u;
+        else if (!surfaceCoversVisible)
+            directSkipReason_ = 2u;
+        else if (directBlockedByBridge)
+            directSkipReason_ = 3u;
+        else if (directBlockedByCpuPlanes)
+            directSkipReason_ = 4u;
+        else if (directBlockedByAux)
+            directSkipReason_ = 5u;
+        if (directRequested && !direct) {
+            const std::uint32_t noticeBit = !surfaceCoversVisible ? DirectNoticeGeometry :
+                directBlockedByBridge ? DirectNoticeBridge :
+                directBlockedByCpuPlanes ? DirectNoticeCpuPlanes : DirectNoticeAuxNotImportable;
+            static std::atomic<bool> consoleOnce{false};
+            NoteDirectDiagnostic(noticedDirectBits_, noticeBit, diagnosticSink_,
+                diagnosticSinkContext_, consoleOnce, [&](char* text, const std::size_t size) noexcept {
+                    if (!surfaceCoversVisible)
+                        std::snprintf(text, size,
+                            "直采被跳过：解码面 %llux%u 小于可见画面 %ux%u，已用内部拷贝",
+                            static_cast<unsigned long long>(source.Width), source.Height,
+                            copyWidth, copyHeight);
+                    else if (directBlockedByBridge)
+                        std::snprintf(text, size,
+                            "直采被跳过：本帧 NVIDIA VSR/TrueHDR 视频处理器需读取内部拷贝");
+                    else if (directBlockedByCpuPlanes)
+                        std::snprintf(text, size,
+                            "直采被跳过：本帧由 CPU 平面上传");
+                    else
+                        std::snprintf(text, size,
+                            "直采被跳过：增强层不是可导入的解码面");
+                });
+        }
         // The bridge opens a shared NT handle on this texture and reads it from
         // its own D3D11 device. Without a bridge request the copy target is only
         // sampled by this renderer: a default heap avoids the shared-heap
         // allocation flags and the ALLOW_RENDER_TARGET metadata entirely.
         const bool bridgeSource = NeedsNvidiaBridgeSource();
-        // D3D11's OpenSharedResource1 rejects a D3D12 texture with no bind
-        // flags (E_INVALIDARG). ALLOW_RENDER_TARGET is what gives the D3D11
-        // view a usable binding; the bridge only ever samples it as a video
-        // processor input, so this does not change the texture contents.
-        hr = EnsureTexture(decodedTexture_, TextureDesc(copyWidth, copyHeight, source.Format,
-                bridgeSource ? (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) :
-                    D3D12_RESOURCE_FLAG_NONE),
-            D3D12_RESOURCE_STATE_COMMON, bridgeSource);
-        if (FAILED(hr)) return hr;
-        // The video decoder can still reference this picture while the copy queue
-        // reads it. Its allocation enables simultaneous access. Do not change
-        // the decoder surface's state; use COMMON read promotion on our queue.
-        slot.decoded = av_buffer_ref(decoded->buf[0]);
-        if (!slot.decoded) return E_OUTOFMEMORY;
+        // Pure direct sampling never reads decodedTexture_ (bridge skips on
+        // non-fresh internal copies, and draw fallback allocates it lazily).
+        // Skipping the allocation saves a full-size NV12/P010 surface in VRAM.
+        if (!direct) {
+            // D3D11's OpenSharedResource1 rejects a D3D12 texture with no bind
+            // flags (E_INVALIDARG). ALLOW_RENDER_TARGET is what gives the D3D11
+            // view a usable binding; the bridge only ever samples it as a video
+            // processor input, so this does not change the texture contents.
+            hr = EnsureTexture(decodedTexture_, TextureDesc(copyWidth, copyHeight, source.Format,
+                    bridgeSource ? (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) :
+                        D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COMMON, bridgeSource);
+            if (FAILED(hr)) return hr;
+        }
+        // For pure direct sampling no command list is submitted by Upload, so an
+        // uploads_ slot fence can never protect a decoder lease; directFrameRef_
+        // plus per-draw leases on draws_[] own the surface lifetime instead.
+        // Only attach slot.decoded on the copy path (assigned after the EL/direct
+        // fallback decision below so all copy readers are covered).
         if (direct) {
             av_buffer_unref(&directFrameRef_);
             directFrameRef_ = av_buffer_ref(decoded->buf[0]);
             if (!directFrameRef_) return E_OUTOFMEMORY;
             directDecoded_ = surface->texture;
-            static bool loggedDirectSurface = false;
-            if (!loggedDirectSurface &&
-                GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP_DIRECT", nullptr, 0) > 0) {
-                loggedDirectSurface = true;
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+            // The direct SRV binds this frame's decoder output texture
+            // (surface->texture); record the same pointer so identityMatch
+            // proves the bound SRV is the decoder resource, not a CPU copy.
+            FFF_ZCDecoderSet(reinterpret_cast<std::uint64_t>(surface->texture));
+            FFF_ZCDecodedTex(1, copyWidth, copyHeight);
+#endif
+            static std::atomic<bool> loggedDirectSurface{false};
+            if (GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP_DIRECT", nullptr, 0) > 0 &&
+                !loggedDirectSurface.exchange(true, std::memory_order_relaxed)) {
                 const auto d = surface->texture->GetDesc();
                 const auto* framesHw = decoded->hw_frames_ctx != nullptr
                     ? reinterpret_cast<const AVD3D12VAFramesContext*>(
@@ -815,9 +1038,8 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             }
             directFence_ = surface->sync_ctx.fence;
             directFenceValue_ = surface->sync_ctx.fence_value;
-            static bool loggedDirectFence = false;
-            if (!loggedDirectFence) {
-                loggedDirectFence = true;
+            static std::atomic<bool> loggedDirectFence{false};
+            if (!loggedDirectFence.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr,
                     "[d3d12] direct fence=%p value=%llu completed=%llu texture=%p\n",
                     static_cast<void*>(surface->sync_ctx.fence),
@@ -830,23 +1052,70 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             directWidth_ = copyWidth;
             directHeight_ = copyHeight;
             directFormat_ = source.Format;
+            directSimultaneous_ =
+                (source.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
             directDecodeActive_ = true;
             directFallbackPending_ = false;
+            decodedTextureFresh_ = false;
+            directSkipReason_ = 0;
+            // Evidence marker for the direct-import regression suite: the
+            // renderer actually bound a decoder surface instead of falling
+            // back to the owned-copy path. Printed once per process.
+            static std::atomic<bool> loggedDirectActive{false};
+            if (!loggedDirectActive.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                    "[d3d12] direct decoder-surface sampling active "
+                    "(surface=%ux%u flags=0x%x implicitCommon=%d)\n",
+                    copyWidth, copyHeight, static_cast<unsigned>(source.Flags),
+                    directSimultaneous_ ? 1 : 0);
+            }
         } else {
             directDecodeActive_ = false;
             directFallbackPending_ = false;
+            directSimultaneous_ = false;
             directDecoded_.Reset();
             directFence_.Reset();
             av_buffer_unref(&directFrameRef_);
+            elDirectActive_ = false;
+            elDirectDecoded_.Reset();
+            elDirectFence_.Reset();
+            av_buffer_unref(&elDirectFrameRef_);
         }
+    } else if (replacePicture) {
+        // CPU-uploaded picture replaces a previous D3D12 decoder picture: drop
+        // the stale direct borrow so no later draw samples the old surface.
+        directDecodeActive_ = false;
+        directFallbackPending_ = false;
+        directSimultaneous_ = false;
+        directDecoded_.Reset();
+        directFence_.Reset();
+        av_buffer_unref(&directFrameRef_);
+        elDirectActive_ = false;
+        elDirectSimultaneous_ = false;
+        elDirectDecoded_.Reset();
+        elDirectFence_.Reset();
+        av_buffer_unref(&elDirectFrameRef_);
+        decodedTextureFresh_ = false;
+        directSkipReason_ = 7u;
     }
-    // Auxiliary layer straight from its own decoder surface. Same import contract as
-    // the base picture (this device's resource, simultaneous-access P010, signalled
-    // decoder fence), and the same GPU-to-GPU copy -- the difference is only that
-    // nobody reads it back to the CPU. `end == 0 && !surface` below must not treat
-    // this as "nothing to upload", so it joins the same early-out.
+    if (cpuPackedBridge) {
+        // Same shared + bind flags as the decoder-surface copy when the bridge
+        // is active (see the bridgeSource branch above): the bridge opens an
+        // NT handle and samples via D3D11 video processor input views.
+        hr = EnsureTexture(decodedTexture_, TextureDesc(packedWidth, packedHeight, cpuBridgeFormat,
+                D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            D3D12_RESOURCE_STATE_COMMON, true);
+        if (FAILED(hr)) return hr;
+    }
+    // Auxiliary layer. Same import contract as the base picture (this device's
+    // resource, simultaneous-access P010, signalled decoder fence). When qualified
+    // the EL decoder slice is borrowed directly as an SRV; otherwise it joins the
+    // owned elTexture_ copy and the packed 2D pipeline. `end == 0 && !surface`
+    // below must not treat this as "nothing to upload", so it joins the early-out.
     const AVD3D12VAFrame* elSurface = nullptr;
     UINT elWidth = 0, elHeight = 0;
+    bool elDirect = false;
     if (elDecoded) {
         // Both refusals below are invariant checks, not decisions: the caller only
         // passes a layer after CanImportAuxiliary() said yes, and that is what keeps a
@@ -859,14 +1128,127 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         elWidth = (static_cast<UINT>(elDecoded->width) + 1u) & ~1u;
         elHeight = (static_cast<UINT>(elDecoded->height) + 1u) & ~1u;
         if (elWidth > source.Width || elHeight > source.Height) return E_INVALIDARG;
+        // Same geometry contract as the base layer: the packed shader samples
+        // the decoder slice as-is, so only an exact-size slice may be borrowed.
+        const bool elGeometryMatches = source.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            source.Width == elWidth && source.Height == elHeight;
+        // EL direct: borrow the EL decoder surface the same way the base direct path
+        // borrows its own. Qualified when the base went direct and an EL fence
+        // signals. A single-slice 2D surface qualifies exactly like an array slice:
+        // the default D3D12VA pool hands out one 2D texture per frame with
+        // subresource_index 0, the decoder writes that texture (OutputSubresource
+        // is 0 for a 2D resource), and the packed 2D pipeline + TEXTURE2D plane
+        // views consume it. Any other case keeps the owned copy so the pipeline
+        // stays matched.
+        // The packed shader has separate resource declarations for a 2D source and
+        // a texture-array source. Both layers therefore have to have the same array
+        // shape before they can be sampled directly. Independently opened D3D12VA
+        // decoders may hand back different shapes, so mixed shapes use the owned 2D
+        // copies instead of binding an array SRV to a Texture2D slot.
+        const bool baseArray = surface != nullptr &&
+            surface->texture->GetDesc().DepthOrArraySize > 1;
+        const bool auxiliaryArray = source.DepthOrArraySize > 1;
+        elDirect = direct && elGeometryMatches && elSurface->sync_ctx.fence != nullptr &&
+            baseArray == auxiliaryArray;
+        if (elDirect) {
+            av_buffer_unref(&elDirectFrameRef_);
+            elDirectFrameRef_ = av_buffer_ref(elDecoded->buf[0]);
+            if (!elDirectFrameRef_) return E_OUTOFMEMORY;
+            elDirectDecoded_ = elSurface->texture;
+            elDirectFence_ = elSurface->sync_ctx.fence;
+            elDirectFenceValue_ = elSurface->sync_ctx.fence_value;
+            elDirectSlice_ = elSurface->subresource_index;
+            elDirectWidth_ = elWidth;
+            elDirectHeight_ = elHeight;
+            elDirectFormat_ = source.Format;
+            elDirectArray_ = source.DepthOrArraySize > 1;
+            elDirectSimultaneous_ =
+                (source.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
+            elDirectActive_ = true;
+        } else {
+            // A previous frame may have used a direct EL surface. Clear that
+            // per-frame borrow before preparing the copy path; the draw-slot AVBuffer
+            // lease, not this raw pointer, keeps an already submitted surface alive.
+            elDirectActive_ = false;
+            elDirectSimultaneous_ = false;
+            elDirectDecoded_.Reset();
+            elDirectFence_.Reset();
+            av_buffer_unref(&elDirectFrameRef_);
+            const bool bridgeSource = NeedsNvidiaBridgeSource();
+            hr = EnsureTexture(elTexture_, TextureDesc(elWidth, elHeight, source.Format,
+                    bridgeSource ? D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS :
+                        D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COMMON, bridgeSource);
+            if (FAILED(hr)) return hr;
+            slot.elDecoded = av_buffer_ref(elDecoded->buf[0]);
+            if (!slot.elDecoded) return E_OUTOFMEMORY;
+        }
+    }
+    if (replacePicture && !elDecoded) elDirectActive_ = false;
+    // A base-direct frame whose EL could not go direct must not bind an array-base
+    // SRV to the packed 2D pipeline: fall the base back to the owned copy as well.
+    if (decoded && directDecodeActive_ && elDecoded && !elDirect) {
+        static std::atomic<bool> consoleOnce{false};
+        NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeAuxMismatch, diagnosticSink_,
+            diagnosticSinkContext_, consoleOnce, [](char* text, const std::size_t size) noexcept {
+                std::snprintf(text, size,
+                    "直采被跳过：增强层解码面与基层不匹配，基层与增强层均使用内部拷贝");
+            });
+        direct = false;
+        directDecodeActive_ = false;
+        directFallbackPending_ = false;
+        directSimultaneous_ = false;
+        elDirectSimultaneous_ = false;
+        directDecoded_.Reset();
+        directFence_.Reset();
+        av_buffer_unref(&directFrameRef_);
+        directSkipReason_ = 6u;
+    }
+    // The base direct decision above skipped allocating decodedTexture_. If the
+    // auxiliary layer forced the base back to the owned-copy path, allocate the
+    // copy target now so the copy and draw never touch a null/stale texture.
+    if (decoded && surface && !direct) {
+        const auto sourceDesc = surface->texture->GetDesc();
         const bool bridgeSource = NeedsNvidiaBridgeSource();
-        hr = EnsureTexture(elTexture_, TextureDesc(elWidth, elHeight, source.Format,
-                bridgeSource ? D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS :
+        hr = EnsureTexture(decodedTexture_, TextureDesc(copyWidth, copyHeight, sourceDesc.Format,
+                bridgeSource ? (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) :
                     D3D12_RESOURCE_FLAG_NONE),
             D3D12_RESOURCE_STATE_COMMON, bridgeSource);
         if (FAILED(hr)) return hr;
-        slot.elDecoded = av_buffer_ref(elDecoded->buf[0]);
-        if (!slot.elDecoded) return E_OUTOFMEMORY;
+    }
+    // Attach the decoder-surface lease to the upload slot ONLY on the copy path:
+    // this path always Execute()s `slot` and stamps `slot.fence`, so Reclaim()
+    // cannot retire the lease before the GPU copy finishes. Direct frames keep
+    // their lifetime in directFrameRef_ + draws_[].decoded.
+    if (surface && !direct) {
+        av_buffer_unref(&slot.decoded);
+        slot.decoded = av_buffer_ref(decoded->buf[0]);
+        if (!slot.decoded) return E_OUTOFMEMORY;
+    }
+    // Pure direct-import frame: no CPU planes and no owned-copy work means the
+    // command list below would be submitted empty (the decoder fence waits are
+    // queue operations, not command-list records). Skip the whole
+    // reset/close/execute cycle and issue the queue waits here; the draw's
+    // submission is enqueued afterwards, so the ordering is unchanged. This
+    // removes one full command-list submit per frame from the default path.
+    if (end == 0 && surface && direct && (!elSurface || elDirect)) {
+        if (directFence_ && directFence_->GetCompletedValue() < directFenceValue_)
+            hr = queue_->Wait(directFence_.Get(), directFenceValue_);
+        if (SUCCEEDED(hr) && elSurface && elDirectFence_ &&
+            elDirectFence_->GetCompletedValue() < elDirectFenceValue_)
+            hr = queue_->Wait(elDirectFence_.Get(), elDirectFenceValue_);
+        if (FAILED(hr)) return hr;
+        if (replacePicture) {
+            decodedActive_ = decoded != nullptr;
+            elPacked_ = elSurface != nullptr;
+            ++pictureGeneration_;
+        } else {
+            backdropGeneration_ = 0;
+        }
+        UpdateDirectTelemetry(false);
+        uploadIndex_ = (uploadIndex_ + 1u) % UploadSlots;
+        return hr;
     }
     if (end == 0 && !surface && !elSurface) return replacePicture ? E_INVALIDARG : S_OK;
     // A 4:4:4/float still can be larger than the two-slot budget. Reuse one slot
@@ -923,19 +1305,84 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
     }
     if (toCopyCount) commands_->ResourceBarrier(toCopyCount, toCopy.data());
+    const auto uploadCopyMode = UploadCopyModeForProcess();
+    struct RowCopyTask {
+        std::uint8_t* out = nullptr;
+        const std::uint8_t* in = nullptr;
+        std::size_t dstPitch = 0;
+        std::size_t srcPitch = 0;
+        UINT rows = 0;
+        UINT depth = 0;
+        std::size_t rowBytes = 0;
+    };
+    std::array<RowCopyTask, ResourceCount> copyTasks{};
+    UINT copyTaskCount = 0;
+    UINT64 totalCopyRows = 0;
     for (UINT i = 0; i < ResourceCount; ++i) {
         const auto& plane = planes[i];
         if (!plane.data) continue;
         const auto& fp = footprints[i];
-        auto* out = slot.buffer.mapped + fp.Offset;
-        const auto* in = static_cast<const std::uint8_t*>(plane.data);
-        for (UINT z = 0; z < plane.depth; ++z) {
-            for (UINT y = 0; y < rows[i]; ++y) {
-                const auto row = static_cast<std::ptrdiff_t>(z) * rows[i] + y;
-                std::memcpy(out + row * fp.Footprint.RowPitch, in + row * plane.rowPitch,
-                    static_cast<std::size_t>(rowBytes[i]));
+        auto& task = copyTasks[copyTaskCount++];
+        task.out = slot.buffer.mapped + fp.Offset;
+        task.in = static_cast<const std::uint8_t*>(plane.data);
+        task.dstPitch = fp.Footprint.RowPitch;
+        task.srcPitch = plane.rowPitch;
+        task.rows = rows[i];
+        task.depth = plane.depth;
+        task.rowBytes = static_cast<std::size_t>(rowBytes[i]);
+        totalCopyRows += static_cast<UINT64>(rows[i]) * plane.depth;
+    }
+    if (copyTaskCount != 0) {
+        const auto copyRange = [&](const UINT64 firstRow, const UINT64 lastRow) {
+            UINT64 taskBase = 0;
+            for (UINT t = 0; t < copyTaskCount; ++t) {
+                const auto& task = copyTasks[t];
+                const UINT64 taskRows = static_cast<UINT64>(task.rows) * task.depth;
+                const UINT64 taskEnd = taskBase + taskRows;
+                if (firstRow < taskEnd && lastRow > taskBase) {
+                    const auto begin = std::max(firstRow, taskBase) - taskBase;
+                    const auto end = std::min(lastRow, taskEnd) - taskBase;
+                    if (uploadCopyMode == UploadCopyMode::Bulk &&
+                        task.srcPitch == task.dstPitch && task.rowBytes == task.srcPitch &&
+                        begin == 0 && end == taskRows) {
+                        std::memcpy(task.out, task.in, task.rowBytes * static_cast<std::size_t>(taskRows));
+                    } else {
+                        for (UINT64 row = begin; row < end; ++row) {
+                            auto* dstRow = task.out + row * task.dstPitch;
+                            const auto* srcRow = task.in + row * task.srcPitch;
+                            if (uploadCopyMode == UploadCopyMode::Streaming)
+                                CopyUploadRowStreaming(dstRow, srcRow, task.rowBytes);
+                            else
+                                std::memcpy(dstRow, srcRow, task.rowBytes);
+                        }
+                    }
+                }
+                taskBase = taskEnd;
+                if (taskBase >= lastRow) break;
             }
+            if (uploadCopyMode == UploadCopyMode::Streaming) _mm_sfence();
+        };
+        const auto requestedThreads = UploadThreadsForProcess();
+        const auto threads = static_cast<unsigned>(std::min<UINT64>(
+            std::max<UINT64>(requestedThreads, 1), totalCopyRows));
+        if (threads <= 1) {
+            copyRange(0, totalCopyRows);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(threads - 1);
+            for (unsigned t = 1; t < threads; ++t) {
+                const UINT64 begin = totalCopyRows * t / threads;
+                const UINT64 end = totalCopyRows * (t + 1) / threads;
+                workers.emplace_back(copyRange, begin, end);
+            }
+            copyRange(0, totalCopyRows / threads);
+            for (auto& worker : workers) worker.join();
         }
+    }
+    for (UINT i = 0; i < ResourceCount; ++i) {
+        const auto& plane = planes[i];
+        if (!plane.data) continue;
+        const auto& fp = footprints[i];
         D3D12_TEXTURE_COPY_LOCATION from{};
         from.pResource = slot.buffer.resource.Get();
         from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -959,6 +1406,42 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     }
     if (toShaderCount) commands_->ResourceBarrier(toShaderCount, toShader.data());
+    if (cpuPackedBridge) {
+        // textures_[0..1] were just transitioned back to PIXEL_SHADER_RESOURCE
+        // above; borrow them as COPY_SOURCE and restore PIXEL_SHADER_RESOURCE so
+        // the ordinary plane-shader fallback state contract stays intact.
+        D3D12_RESOURCE_BARRIER planeCopyBarrier[2]{};
+        for (UINT plane = 0; plane < 2; ++plane) {
+            planeCopyBarrier[plane].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            planeCopyBarrier[plane].Transition.pResource = textures_[plane].resource.Get();
+            planeCopyBarrier[plane].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            planeCopyBarrier[plane].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            planeCopyBarrier[plane].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        }
+        commands_->ResourceBarrier(2, planeCopyBarrier);
+        auto* dest = decodedTexture_.resource.Get();
+        Transition(dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (UINT plane = 0; plane < 2; ++plane) {
+            D3D12_TEXTURE_COPY_LOCATION from{};
+            from.pResource = textures_[plane].resource.Get();
+            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            from.SubresourceIndex = 0;
+            D3D12_TEXTURE_COPY_LOCATION to{};
+            to.pResource = dest;
+            to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.SubresourceIndex = plane;
+            const D3D12_BOX crop{0, 0, 0, packedWidth >> plane, packedHeight >> plane, 1};
+            commands_->CopyTextureRegion(&to, 0, 0, 0, &from, &crop);
+        }
+        Transition(dest, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        for (UINT plane = 0; plane < 2; ++plane) {
+            planeCopyBarrier[plane].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            planeCopyBarrier[plane].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+        commands_->ResourceBarrier(2, planeCopyBarrier);
+        bytes += static_cast<UINT64>(packedWidth) * packedHeight *
+            (cpuBridgeFormat == DXGI_FORMAT_NV12 ? 3u : 6u) / 2u;
+    }
     if (surface && !direct) {
         const auto src = surface->texture->GetDesc();
         auto* dest = decodedTexture_.resource.Get();
@@ -986,7 +1469,7 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
         if (directFence_ && directFence_->GetCompletedValue() < directFenceValue_)
             hr = queue_->Wait(directFence_.Get(), directFenceValue_);
     }
-    if (elSurface) {
+    if (elSurface && !elDirect) {
         const auto src = elSurface->texture->GetDesc();
         auto* dest = elTexture_.resource.Get();
         Transition(dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1007,6 +1490,11 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
             hr = queue_->Wait(elSurface->sync_ctx.fence, elSurface->sync_ctx.fence_value);
         // 诊断读回排在导入拷贝之后、同一条命令列表里，所以它读到的一定是这次导入的结果。
         if (SUCCEEDED(hr) && ElVerifyEnabled()) hr = RecordElReadback();
+    } else if (elSurface && elDirect) {
+        // Direct EL keeps the decoder surface in COMMON (implicit SRV promotion);
+        // the draw still waits on the EL decoder fence queue-side, no CPU block.
+        if (elDirectFence_ && elDirectFence_->GetCompletedValue() < elDirectFenceValue_)
+            hr = queue_->Wait(elDirectFence_.Get(), elDirectFenceValue_);
     }
     if (FAILED(hr)) {
         (void)commands_->Close();
@@ -1018,22 +1506,24 @@ HRESULT D3D12VideoRenderer::Upload(std::span<const UploadPlane, ResourceCount> p
     slot.elDecoded = elLease;
     hr = Execute(slot);
     if (FAILED(hr)) return hr;
-    if (replacePicture && decoded != nullptr) {
+    if (replacePicture && (decoded != nullptr || cpuPackedBridge)) {
         // The copy into decodedTexture_ was submitted on the graphics queue.
         // Keep its fence so a non-direct native-VP call can put a queue wait
         // before ProcessFrames instead of sampling a texture that is still
         // being written (or has not reached COMMON yet).
         decodedTextureFenceValue_ = slot.fence;
     }
-    if (elVerify_.enabled == 1 && elSurface) (void)VerifyElImport(elDecoded);
-    if (surface && nvidiaSourceFence_ != nullptr) {
+    if (elVerify_.enabled == 1 && elSurface && !elDirect) (void)VerifyElImport(elDecoded);
+    if ((surface || cpuPackedBridge) && nvidiaSourceFence_ != nullptr) {
         hr = queue_->Signal(nvidiaSourceFence_.Get(), ++nvidiaSourceFenceValue_);
         if (FAILED(hr)) return hr;
     }
     if (replacePicture) {
-        decodedActive_ = decoded != nullptr;
+        decodedActive_ = decoded != nullptr || cpuPackedBridge;
         elPacked_ = elSurface != nullptr;
+        decodedTextureFresh_ = (surface != nullptr && !direct) || cpuPackedBridge;
         ++pictureGeneration_;
+        UpdateDirectTelemetry(false);
     } else {
         backdropGeneration_ = 0;
     }
@@ -1052,16 +1542,20 @@ bool D3D12VideoRenderer::ElVerifyEnabled() noexcept {
     return elVerify_.enabled == 1;
 }
 
-bool D3D12VideoRenderer::FastScaleEnabled(const bool requested) noexcept {
+bool D3D12VideoRenderer::FastScaleEnabled(const bool /*requested*/) noexcept {
     if (fastScale_ < 0) {
         wchar_t value[8]{};
         const auto written = GetEnvironmentVariableW(L"FFF3FP_D3D12_FAST_SCALE", value, 8);
+        // The separable chain (including decoder-array first passes) is now the
+        // default at every scaling quality. =1 opts back into the old single-pass
+        // picture-shader scaler for A/B diagnosis; =0 is accepted as explicit
+        // "chain on" for symmetry with earlier builds.
         fastScale_ = written > 0 && written < 8 && value[0] == L'1' ? 1 :
             written > 0 && written < 8 && value[0] == L'0' ? 0 : 2;
         if (fastScale_ == 1) std::fprintf(stderr, "[d3d12] single-pass scale forced on\n");
-        if (fastScale_ == 0) std::fprintf(stderr, "[d3d12] single-pass scale forced off\n");
+        if (fastScale_ == 0) std::fprintf(stderr, "[d3d12] separable scale chain forced on\n");
     }
-    return fastScale_ == 1 || (fastScale_ == 2 && requested);
+    return fastScale_ == 1;
 }
 
 bool D3D12VideoRenderer::SkipPictureEnabled() noexcept {
@@ -1088,65 +1582,63 @@ bool D3D12VideoRenderer::DirectDecodeEnabled() noexcept {
     if (directDecodeSetting_ < 0) {
         wchar_t value[8]{};
         const auto written = GetEnvironmentVariableW(L"FFF3FP_D3D12_DIRECT_DECODE", value, 8);
-        directDecodeSetting_ = written > 0 && written < 8 && value[0] == L'1' ? 1 : 0;
-        if (directDecodeSetting_ == 1)
-            std::fprintf(stderr, "[d3d12] direct decoder-surface sampling enabled\n");
+        // Direct decoder-surface sampling is the default; the env is an opt-out:
+        // =0 falls back to the internal decodedTexture_ copy path (A/B and fault
+        // isolation). Any other value or unset keeps direct sampling on.
+        const bool forcedOff = written > 0 && written < 8 && value[0] == L'0';
+        directDecodeSetting_ = forcedOff ? 0 : 1;
+        std::fprintf(stderr, "[d3d12] direct decoder-surface sampling %s\n",
+            forcedOff ? "disabled (internal copy path)" : "enabled");
     }
     return directDecodeSetting_ == 1;
 }
 
-bool D3D12VideoRenderer::NativeVideoProcessEnabled() noexcept {
-    if (nativeVpSetting_ < 0) {
-        wchar_t value[8]{};
-        const auto written = GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP", value, 8);
-        nativeVpSetting_ = written > 0 && written < 8 && value[0] == L'1' ? 1 : 0;
-        wchar_t renderValue[8]{};
-        const auto renderWritten = GetEnvironmentVariableW(
-            L"FFF3FP_D3D12_NATIVE_VP_RENDER", renderValue, 8);
-        if (nativeVpSetting_ == 1 && renderWritten > 0 && renderWritten < 8 &&
-            renderValue[0] == L'0') {
-            nativeVpSetting_ = 0;
-            std::fprintf(stderr, "[d3d12] native VP render disabled; decoder stays hardware direct\n");
-        }
-        if (nativeVpSetting_ == 1)
-            std::fprintf(stderr, "[d3d12] native D3D12 VIDEO_PROCESS path enabled\n");
-    }
-    return nativeVpSetting_ == 1;
+void D3D12VideoRenderer::UpdateDirectTelemetry(const bool drawUsedDirect) noexcept {
+    if (drawUsedDirect) lastDrawUsedDirect_ = true;
+    const std::uint32_t flags = (directDecodeActive_ ? 1u : 0u) |
+        (lastDrawUsedDirect_ ? 2u : 0u) |
+        ((directDecodeActive_ ? 0u : directSkipReason_) << 8);
+    directTelemetry_.store(flags, std::memory_order_release);
 }
 
-bool D3D12VideoRenderer::NativeVideoProcessDirectEnabled() noexcept {
-    if (nativeVpDirectSetting_ < 0) {
-        wchar_t value[8]{};
-        const auto written = GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP_DIRECT", value, 8);
-        nativeVpDirectSetting_ = written > 0 && written < 8 && value[0] == L'1' ? 1 : 0;
-        if (nativeVpDirectSetting_ == 1)
-            std::fprintf(stderr, "[d3d12] native VP direct decoder-surface input enabled\n");
-    }
-    return nativeVpDirectSetting_ == 1;
-}
+bool D3D12VideoRenderer::BridgeNeedsSourceCopy(const UINT width, const UINT height,
+    const DXGI_FORMAT format) const noexcept {
+    if (!nvidiaRequest_.vsrRequested && !nvidiaRequest_.hdrRequested &&
+        !nvidiaRequest_.hdrRgbRequested)
+        return false;
+    // Bridge can never process on this device or is latched off: do not block direct.
+    if (nvidiaBridgeDisabled_ ||
+        (nvidiaBridgeVendorChecked_ && !nvidiaBridgeVendorNvidia_))
+        return false;
+    if (format != DXGI_FORMAT_NV12 && format != DXGI_FORMAT_P010) return false;
+    if (width == 0 || height == 0 || (width & 1u) != 0 || (height & 1u) != 0) return false;
 
-bool D3D12VideoRenderer::NativeVideoProcessDirectAllSubresources() noexcept {
-    if (nativeVpDirectAllSetting_ < 0) {
-        wchar_t value[8]{};
-        const auto written = GetEnvironmentVariableW(L"FFF3FP_D3D12_NATIVE_VP_DIRECT_ALL", value, 8);
-        nativeVpDirectAllSetting_ = written > 0 && written < 8 && value[0] == L'0' ? 0 : 1;
-        if (nativeVpDirectAllSetting_ == 0)
-            std::fprintf(stderr, "[d3d12] native VP direct uses single-subresource barrier\n");
-    }
-    return nativeVpDirectAllSetting_ == 1;
-}
+    // Mirror NvidiaD3D12VideoBridge::Process's clean policy-skip gates so an
+    // ineligible VSR/TrueHDR request (4K source, 1:1 window, HDR output off,
+    // non-SDR source for TrueHDR) does not force an internal copy and disable
+    // direct sampling on every frame.
+    UINT targetWidth = nvidiaRequest_.targetWidth;
+    UINT targetHeight = nvidiaRequest_.targetHeight;
+    if ((nvidiaRequest_.rotation & 1u) != 0) std::swap(targetWidth, targetHeight);
+    if (targetWidth == 0 || targetHeight == 0 ||
+        (targetWidth & 1u) != 0 || (targetHeight & 1u) != 0)
+        targetWidth = targetHeight = 0; // mirror Process's "invalid target size" clean skip
 
-bool D3D12VideoRenderer::BaselineVpEnabled(const bool requested) noexcept {
-    if (baselineVp_ < 0) {
-        wchar_t value[8]{};
-        const auto written = GetEnvironmentVariableW(L"FFF3FP_D3D12_BASELINE_VP", value, 8);
-        if (written > 0 && written < 8 && value[0] == L'1') baselineVp_ = 1;
-        else if (written > 0 && written < 8 && value[0] == L'0') baselineVp_ = 0;
-        else baselineVp_ = 2;  // auto: follow the requested quality tier
-        if (baselineVp_ == 1) std::fprintf(stderr, "[d3d12] baseline video-processor RGB forced on\n");
-        if (baselineVp_ == 0) std::fprintf(stderr, "[d3d12] baseline video-processor RGB disabled\n");
+    const bool hdr = nvidiaRequest_.hdrRequested &&
+        nvidiaRequest_.hdrOutputAvailable && nvidiaRequest_.sourceSdr &&
+        !nvidiaStatus_.hdrRejected;
+    bool vsr = nvidiaRequest_.vsrRequested && !nvidiaStatus_.vsrRejected;
+    if (vsr && targetWidth != 0 && targetHeight != 0) {
+        if (height < 360 || height > 1440) vsr = false;
+        else if (targetWidth <= width && targetHeight <= height) vsr = false;
+    } else if (vsr) {
+        // Target size not published yet: keep the copy for one frame so the
+        // bridge has a valid input if it turns out to be an upscale.
+        return true;
     }
-    return baselineVp_ == 1 || (baselineVp_ == 2 && requested);
+    const bool hdrRgb = nvidiaRequest_.hdrRgbRequested && !nvidiaRequest_.sourceSdr &&
+        nvidiaRequest_.hdrOutputAvailable && !hdr && !vsr && !nvidiaStatus_.hdrRgbRejected;
+    return vsr || hdr || hdrRgb;
 }
 
 bool D3D12VideoRenderer::HdrVpEnabled() noexcept {
@@ -1159,15 +1651,6 @@ bool D3D12VideoRenderer::HdrVpEnabled() noexcept {
         if (hdrVp_ == 0) std::fprintf(stderr, "[d3d12] HDR video-processor RGB disabled\n");
     }
     return hdrVp_ != 0;
-}
-
-bool D3D12VideoRenderer::BaselineVpSizeEligible(const UINT width, const UINT height) noexcept {
-    (void)BaselineVpEnabled(false);
-    if (baselineVp_ == 1) return true;
-    if (baselineVp_ == 0) return false;
-    // 2560x1440: the RGB video-processor intermediate is still bounded here;
-    // 4K and above use the three-plane shader path unless explicitly forced.
-    return static_cast<UINT64>(width) * height <= 2560ull * 1440ull;
 }
 
 bool D3D12VideoRenderer::HdrVpSizeEligible(const UINT width, const UINT height) noexcept {
@@ -1294,6 +1777,15 @@ HRESULT D3D12VideoRenderer::CreatePipeline(ID3D12RootSignature* root, const D3D1
     return device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline));
 }
 
+HRESULT D3D12VideoRenderer::EnsurePipeline(std::array<ComPtr<ID3D12PipelineState>, 3>& slot,
+    ID3D12RootSignature* root, const D3D12_SHADER_BYTECODE ps, const DXGI_FORMAT format,
+    const bool blend) noexcept {
+    const auto index = OutputIndex(format);
+    if (index == UINT_MAX) return DXGI_ERROR_UNSUPPORTED;
+    if (slot[index]) return S_OK;
+    return CreatePipeline(root, ps, format, blend, &slot[index]);
+}
+
 HRESULT D3D12VideoRenderer::PreparePipelines(const DXGI_FORMAT format) noexcept {
     const auto index = OutputIndex(format);
     if (index == UINT_MAX) return DXGI_ERROR_UNSUPPORTED;
@@ -1338,34 +1830,29 @@ HRESULT D3D12VideoRenderer::PreparePipelines(const DXGI_FORMAT format) noexcept 
         params[1].Constants = {0, 0, 12};
         if (!overlayRoot_ && FAILED(hr = create(&overlayRoot_))) return hr;
     }
-    if (!picturePipelines_[index] && FAILED(hr = CreatePipeline(pictureRoot_.Get(),
-            {FFFPixelShaderBytecode, sizeof(FFFPixelShaderBytecode)}, format, false,
-            &picturePipelines_[index]))) return hr;
-    // Array-source permutation: the only difference is a Texture2DArray declaration
-    // and a slice taken from ImageMode.y, so the direct D3D12VA path can sample the
-    // decoder's DPB slice without a full-surface copy.
-    if (!directPipelines_[index] && FAILED(hr = CreatePipeline(pictureRoot_.Get(),
-            {FFFDirectPixelShaderBytecode, sizeof(FFFDirectPixelShaderBytecode)}, format, false,
-            &directPipelines_[index]))) return hr;
-    // Packed auxiliary-layer variant. Created with the rest so the first layered
-    // frame does not pay a pipeline compile on the present thread.
-    if (!elPackedPipelines_[index] && FAILED(hr = CreatePipeline(pictureRoot_.Get(),
-            {FFFPixelPackedShaderBytecode, sizeof(FFFPixelPackedShaderBytecode)}, format, false,
-            &elPackedPipelines_[index]))) return hr;
-    if (!overlayPipelines_[index] && FAILED(hr = CreatePipeline(overlayRoot_.Get(),
-            {FFFTimedTextPixelShaderBytecode, sizeof(FFFTimedTextPixelShaderBytecode)}, format,
-            true, &overlayPipelines_[index]))) return hr;
+    // Pipeline states are now compiled lazily by the first draw that needs a
+    // specific permutation. The old eager block compiled all five ~126 KB
+    // shaders during swap-chain preparation, so the first SDR direct frame paid
+    // four unused PSOs before presenting anything. Root signatures are tiny and
+    // stay here so every lazy EnsurePipeline call can rely on them.
     return S_OK;
 }
 
 void D3D12VideoRenderer::WriteView(const UINT drawIndex, const UINT offset, View input,
     const bool texture3d) noexcept {
     if (drawIndex >= DrawSlots || offset >= DescriptorsPerDraw) return;
+    // Decoder surfaces are texture arrays whose selected DPB slice travels in a
+    // shader constant (ImageMode.y for the picture shader, Padding.x for the
+    // scale shader). Bind the whole array once and let the shader index the
+    // slice, so rotating DPB slices does not rewrite this SRV every frame.
+    View key = input;
+    if (key.textureArray) key.arraySlice = 0;
     auto& cached = viewCache_[drawIndex][offset];
-    if (cached.epoch == descriptorEpoch_ && cached.resource == input.resource &&
-        cached.format == input.format && cached.plane == input.plane &&
-        cached.arraySlice == input.arraySlice && cached.textureArray == input.textureArray &&
-        cached.texture3d == texture3d) return;
+    const bool cacheHit = cached.epoch == descriptorEpoch_ && cached.resource == key.resource &&
+        cached.format == key.format && cached.plane == key.plane &&
+        cached.arraySlice == key.arraySlice && cached.textureArray == key.textureArray &&
+        cached.texture3d == texture3d;
+    if (cacheHit) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
     desc.Format = input.format;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -1373,11 +1860,12 @@ void D3D12VideoRenderer::WriteView(const UINT drawIndex, const UINT offset, View
         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
         desc.Texture3D.MipLevels = 1;
     } else if (input.textureArray) {
+        const auto depth = input.resource ? input.resource->GetDesc().DepthOrArraySize : 0u;
         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         desc.Texture2DArray.MostDetailedMip = 0;
         desc.Texture2DArray.MipLevels = 1;
-        desc.Texture2DArray.FirstArraySlice = input.arraySlice;
-        desc.Texture2DArray.ArraySize = 1;
+        desc.Texture2DArray.FirstArraySlice = 0;
+        desc.Texture2DArray.ArraySize = depth != 0 ? depth : 1;
         desc.Texture2DArray.PlaneSlice = input.plane;
     } else {
         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1387,8 +1875,8 @@ void D3D12VideoRenderer::WriteView(const UINT drawIndex, const UINT offset, View
     auto handle = views_->GetCPUDescriptorHandleForHeapStart();
     handle.ptr += static_cast<SIZE_T>(drawIndex * DescriptorsPerDraw + offset) * viewStride_;
     device_->CreateShaderResourceView(input.resource, &desc, handle);
-    cached = {input.resource, input.format, input.plane, input.arraySlice,
-        input.textureArray, texture3d, descriptorEpoch_};
+    cached = {key.resource, key.format, key.plane, key.arraySlice,
+        key.textureArray, texture3d, descriptorEpoch_};
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE D3D12VideoRenderer::ViewHandle(const UINT index, const UINT offset) const noexcept {
@@ -1415,127 +1903,301 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12VideoRenderer::Rtv(const UINT index, const UINT
 void D3D12VideoRenderer::SetViewport(const D3D12_VIEWPORT viewport, const UINT width,
     const UINT height) noexcept {
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
-    commands_->RSSetViewports(1, &viewport);
-    commands_->RSSetScissorRects(1, &scissor);
+    // The command list resets state, so the cache is invalidated in Begin();
+    // within a frame the scale chain and overlay loop often re-issue identical
+    // viewport/scissor pairs, which the driver would otherwise revalidate.
+    if (viewportDirty_ || memcmp(&viewport, &lastViewport_, sizeof(viewport)) != 0 ||
+        memcmp(&scissor, &lastScissor_, sizeof(scissor)) != 0) {
+        commands_->RSSetViewports(1, &viewport);
+        commands_->RSSetScissorRects(1, &scissor);
+        lastViewport_ = viewport;
+        lastScissor_ = scissor;
+        viewportDirty_ = false;
+    }
 }
 
 HRESULT D3D12VideoRenderer::PrepareScale(const Picture& picture,
     std::array<View, VideoPlaneCount>& inputs, bool& runScale) noexcept {
     runScale = false;
-    if (!picture.allowScale) return S_OK;
+    lumaScaleOutputActive_ = false;
+    if (!picture.allowScale || !inputs[0].resource) return S_OK;
+    // Recycle scale textures whose producing frames have completed before
+    // deciding how much VRAM this geometry may spend.
+    Reclaim();
     auto width = static_cast<UINT>(std::max(picture.viewport.Width, 1.0f));
     auto height = static_cast<UINT>(std::max(picture.viewport.Height, 1.0f));
-    if (static_cast<UINT>(picture.video.viewRotation) & 1u) std::swap(width, height);
-    bool changed = false;
-    const auto releaseChains = [this] {
+    const bool quarterTurn = (static_cast<UINT>(picture.video.viewRotation) & 1u) != 0;
+    if (quarterTurn) std::swap(width, height);
+    const bool viewportChanged = width != lastScaleRequestWidth_ || height != lastScaleRequestHeight_;
+    const bool hadPreviousRequest = lastScaleRequestWidth_ != 0 || lastScaleRequestHeight_ != 0;
+    const bool previousRequestChanged = viewportChanged && hadPreviousRequest;
+    lastScaleRequestWidth_ = width;
+    lastScaleRequestHeight_ = height;
+    const bool fastScale = FastScaleEnabled(picture.fastScale);
+    const bool imageMode = picture.video.imageModeX > 0.5f;
+    // The combined direct+array EL permutation currently expects an array base
+    // source; leave its historical single-pass path intact.
+    const bool elDirectSource = picture.auxiliary.enabled && elDirectActive_;
+    const bool chainAllowed = !fastScale && !imageMode && !elDirectSource;
+    const auto retireChains = [this] {
         for (auto& chain : scales_) {
-            for (auto& pass : chain.passes) Release(pass.texture);
+            for (UINT p = 0; p < chain.count; ++p) {
+                if (!chain.passes[p].texture.resource) continue;
+                RetiredScaleTexture retired;
+                retired.texture = chain.passes[p].texture;
+                chain.passes[p].texture = {};
+                retired.fence = value_;
+                retiredScaleTextures_.push_back(std::move(retired));
+            }
             chain = {};
         }
         scaledGeneration_ = 0;
     };
-    const bool fastScale = FastScaleEnabled(picture.fastScale);
-    if (scaleFastMode_ != fastScale) {
-        // The chain metadata is also the "already prepared" cache. Flipping
-        // Balanced/HighQuality must discard it, otherwise the zero-pass fast
-        // chain would make the quality mode reuse a stale empty chain.
-        const auto hr = Drain();
-        if (FAILED(hr)) return hr;
-        releaseChains();
-        scaleFastMode_ = fastScale;
-        changed = true;
+    if (!chainAllowed) {
+        bool hadChains = false;
+        for (const auto& chain : scales_) hadChains = hadChains || chain.count != 0 || chain.width != 0;
+        if (hadChains) retireChains();
+        return S_OK;
     }
     constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    struct PlanePlan {
+        UINT sw = 0, sh = 0, dw = 0, dh = 0, kind = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool arrayInput = false;
+    };
+    std::array<PlanePlan, VideoPlaneCount> plans{};
+    const UINT visibleLumaW = std::max(1u, static_cast<UINT>(picture.video.sourceWidth + 0.5f));
+    const UINT visibleLumaH = std::max(1u, static_cast<UINT>(picture.video.sourceHeight + 0.5f));
     for (UINT plane = 0; plane < picture.planeCount; ++plane) {
         const auto desc = inputs[plane].resource->GetDesc();
-        const auto sw = static_cast<UINT>(desc.Width) >> inputs[plane].plane;
-        const auto sh = desc.Height >> inputs[plane].plane;
-        const auto dw = std::min(width, sw);
-        const auto dh = std::min(height, sh);
-        const UINT kind = picture.video.inputLayout == 0 || picture.video.inputLayout == 3 ?
+        auto& plan = plans[plane];
+        plan.arrayInput = inputs[plane].textureArray;
+        if (plan.arrayInput) {
+            if (plane == 0) {
+                plan.sw = std::min(visibleLumaW, static_cast<UINT>(desc.Width));
+                plan.sh = std::min(visibleLumaH, static_cast<UINT>(desc.Height));
+            } else {
+                const UINT texW = static_cast<UINT>(desc.Width) >> inputs[plane].plane;
+                const UINT texH = desc.Height >> inputs[plane].plane;
+                plan.sw = std::min((visibleLumaW + 1) / 2, texW);
+                plan.sh = std::min((visibleLumaH + 1) / 2, texH);
+            }
+        } else {
+            const UINT texW = static_cast<UINT>(desc.Width) >> inputs[plane].plane;
+            const UINT texH = desc.Height >> inputs[plane].plane;
+            if (plane == 0) {
+                // Borrowed decoder surfaces may be padded to coded alignment
+                // (e.g. 1080p in a 1088-row or 1610p in a 1616-row texture).
+                // The single-pass shader resamples only the visible rectangle,
+                // so the chain must use the same extent instead of the padded
+                // allocation or it stretches/crops the picture vertically.
+                plan.sw = std::min(visibleLumaW, texW);
+                plan.sh = std::min(visibleLumaH, texH);
+            } else if (inputs[plane].plane != 0) {
+                plan.sw = std::min((visibleLumaW + 1) / 2, texW);
+                plan.sh = std::min((visibleLumaH + 1) / 2, texH);
+            } else {
+                plan.sw = texW;
+                plan.sh = texH;
+            }
+        }
+        const bool upscaleLuma = plane == 0 && !quarterTurn && !picture.coverBackdrop && !imageMode;
+        if (upscaleLuma) {
+            plan.dw = std::max(width, 1u);
+            plan.dh = std::max(height, 1u);
+        } else {
+            plan.dw = std::min(width, plan.sw);
+            plan.dh = std::min(height, plan.sh);
+        }
+        plan.kind = picture.video.inputLayout == 0 || picture.video.inputLayout == 3 ?
             (inputs[plane].format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 3u : 2u) :
             (picture.video.inputLayout == 2 && plane == 1 ? 1u : 0u);
-        auto& chain = scales_[plane];
-        const auto format = formats[kind];
-        if (chain.width == sw && chain.height == sh && chain.destWidth == dw && chain.destHeight == dh &&
-            chain.format == format) continue;
-        if (chain.count != 0) {
-            const auto hr = Drain();
-            if (FAILED(hr)) return hr;
-            for (auto& pass : chain.passes) Release(pass.texture);
+        plan.format = formats[plan.kind];
+    }
+    bool allMatch = true;
+    for (UINT plane = 0; plane < picture.planeCount; ++plane) {
+        const auto& plan = plans[plane];
+        const auto& chain = scales_[plane];
+        allMatch = allMatch && chain.width == plan.sw && chain.height == plan.sh &&
+            chain.destWidth == plan.dw && chain.destHeight == plan.dh && chain.format == plan.format;
+    }
+    bool reuseStale = false;
+    if (!allMatch && previousRequestChanged && !quarterTurn &&
+        scaledFilter_ == picture.scaleFilter && scales_[0].count != 0) {
+        bool sourceSame = true;
+        for (UINT plane = 0; plane < picture.planeCount; ++plane) {
+            const auto& plan = plans[plane];
+            const auto& chain = scales_[plane];
+            sourceSame = sourceSame && chain.width == plan.sw && chain.height == plan.sh &&
+                chain.format == plan.format && chain.count != 0;
         }
-        chain = {};
+        const auto wDiff = width > scales_[0].destWidth ? width - scales_[0].destWidth :
+            scales_[0].destWidth - width;
+        const auto hDiff = height > scales_[0].destHeight ? height - scales_[0].destHeight :
+            scales_[0].destHeight - height;
+        const auto wTolerance = std::max(64u, scales_[0].destWidth / 4);
+        const auto hTolerance = std::max(64u, scales_[0].destHeight / 4);
+        reuseStale = sourceSame && wDiff <= wTolerance && hDiff <= hTolerance;
+    }
+    bool changed = false;
+    if (!allMatch && !reuseStale) {
+        retireChains();
         changed = true;
-        // 单 pass 路径：不建中间缩放链，直接把原始平面交给 picture shader，
-        // 由目标 viewport 的归一化采样一次完成缩放 + YUV→RGB。Balanced
-        // 画质档自动走这里，HighQuality 仍走逐级减半链；环境变量可强制开关。
-        if (fastScale) {
-            chain.width = sw;
-            chain.height = sh;
-            chain.destWidth = dw;
-            chain.destHeight = dh;
-            chain.format = format;
-            continue;
-        }
-        auto cw = sw;
-        auto ch = sh;
-        const auto step = [&](const UINT w, const UINT h, const UINT axis) noexcept {
-            if (cw == w && ch == h) return S_OK;
-            if (chain.count >= MaxScalePasses) return E_INVALIDARG;
-            auto& pass = chain.passes[chain.count];
-            auto hr = EnsureTexture(pass.texture, TextureDesc(w, h, format,
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            if (FAILED(hr)) return hr;
-            pass.axis = axis;
-            ++chain.count;
-            cw = w;
-            ch = h;
-            return S_OK;
-        };
-        auto hr = S_OK;
-        if ((sw != dw || sh != dh) && !scalePipelines_[kind])
-            hr = CreatePipeline(overlayRoot_.Get(), {FFFScalePixelShaderBytecode, sizeof(FFFScalePixelShaderBytecode)},
-                format, false, &scalePipelines_[kind]);
-        while (SUCCEEDED(hr) && (cw != dw || ch != dh)) {
-            const auto nw = std::max(dw, (cw + 1) / 2);
-            const auto nh = std::max(dh, (ch + 1) / 2);
-            if (static_cast<UINT64>(nw) * ch <= static_cast<UINT64>(cw) * nh) {
-                hr = step(nw, ch, 0);
-                if (SUCCEEDED(hr)) hr = step(nw, nh, 1);
-            } else {
-                hr = step(cw, nh, 1);
-                if (SUCCEEDED(hr)) hr = step(nw, nh, 0);
+        for (UINT plane = 0; plane < picture.planeCount; ++plane) {
+            const auto& plan = plans[plane];
+            auto& chain = scales_[plane];
+            chain.width = plan.sw;
+            chain.height = plan.sh;
+            chain.destWidth = plan.dw;
+            chain.destHeight = plan.dh;
+            chain.format = plan.format;
+            chain.count = 0;
+            if (plan.dw == plan.sw && plan.dh == plan.sh) continue;
+            auto cw = plan.sw;
+            auto ch = plan.sh;
+            const auto step = [&](const UINT w, const UINT h, const UINT axis) noexcept {
+                if (cw == w && ch == h) return S_OK;
+                if (chain.count >= MaxScalePasses) return E_INVALIDARG;
+                auto& pass = chain.passes[chain.count];
+                auto hr = EnsureTexture(pass.texture, TextureDesc(w, h, plan.format,
+                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                if (FAILED(hr)) return hr;
+                pass.axis = axis;
+                pass.copyExact = false;
+                ++chain.count;
+                cw = w;
+                ch = h;
+                return S_OK;
+            };
+            auto hr = S_OK;
+            // Two-pass separable Lanczos: horizontal then vertical. This is the
+            // exact product kernel the single-pass path evaluates in 2D, without
+            // the extra resampling blur/ringing of repeated halvings, and it
+            // needs only two render targets per plane at any reduction ratio.
+            if (cw != plan.dw) hr = step(plan.dw, ch, 0);
+            if (SUCCEEDED(hr) && ch != plan.dh) hr = step(cw, plan.dh, 1);
+            if (FAILED(hr)) {
+                if (hr != E_OUTOFMEMORY) return hr;
+                const auto drain = Drain();
+                if (FAILED(drain)) return drain;
+                for (auto& built : scales_) {
+                    for (auto& pass : built.passes) Release(pass.texture);
+                    built = {};
+                }
+                ReleaseRetiredScaleTextures();
+                // Avoid retrying expensive allocations at every flip for this geometry.
+                for (UINT i = 0; i < picture.planeCount; ++i) {
+                    auto& skip = scales_[i];
+                    skip.width = plans[i].sw;
+                    skip.height = plans[i].sh;
+                    skip.destWidth = plans[i].dw;
+                    skip.destHeight = plans[i].dh;
+                    skip.format = plans[i].format;
+                    skip.count = 0;
+                }
+                scaledGeneration_ = 0;
+                ++stats_.scaleBudgetSkips;
+                static std::atomic<bool> consoleOnce{false};
+                NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeScaleBudget, diagnosticSink_,
+                    diagnosticSinkContext_, consoleOnce, [](char* text, const std::size_t size) noexcept {
+                        std::snprintf(text, size,
+                            "显存不足：本帧跳过缩放链，按原始尺寸绘制");
+                    });
+                return S_OK;
             }
         }
-        if (FAILED(hr)) {
-            if (hr != E_OUTOFMEMORY) return hr;
-            const auto drain = Drain();
-            if (FAILED(drain)) return drain;
-            releaseChains();
-            // Avoid retrying expensive allocations at every flip for this geometry.
-            for (UINT i = 0; i < picture.planeCount; ++i) {
-                const auto src = inputs[i].resource->GetDesc();
-                auto& skip = scales_[i];
-                skip.width = static_cast<UINT>(src.Width) >> inputs[i].plane;
-                skip.height = src.Height >> inputs[i].plane;
-                skip.destWidth = std::min(width, skip.width);
-                skip.destHeight = std::min(height, skip.height);
-                skip.format = formats[picture.video.inputLayout == 0 || picture.video.inputLayout == 3 ?
-                    (inputs[i].format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 3u : 2u) :
-                    (picture.video.inputLayout == 2 && i == 1 ? 1u : 0u)];
+        // Once the luma chain replaces the source, the main shader's
+        // SourceWidth/Height describe the scaled 2D luma texture. Any other
+        // plane that is still sampled from the original source must then be a
+        // 2D texture containing exactly its visible region: decoder texture
+        // arrays cannot mix with 2D, and a padded decoder surface (e.g. 1080p
+        // in 1088 rows, chroma in 544 rows) would otherwise expose its padded
+        // rows because the normalised visible-UV crop no longer applies.
+        if (scales_[0].count != 0) {
+            for (UINT plane = 1; plane < picture.planeCount; ++plane) {
+                if (scales_[plane].count != 0) continue;
+                const auto& plan = plans[plane];
+                bool needCopy = plan.arrayInput;
+                if (!needCopy) {
+                    const auto desc = inputs[plane].resource->GetDesc();
+                    const UINT texW = static_cast<UINT>(desc.Width) >> inputs[plane].plane;
+                    const UINT texH = desc.Height >> inputs[plane].plane;
+                    needCopy = texW != plan.sw || texH != plan.sh;
+                }
+                if (!needCopy) continue;
+                auto& chain = scales_[plane];
+                auto& pass = chain.passes[chain.count];
+                auto hr = EnsureTexture(pass.texture, TextureDesc(plan.sw, plan.sh, plan.format,
+                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                if (FAILED(hr)) {
+                    if (hr != E_OUTOFMEMORY) return hr;
+                    const auto drain = Drain();
+                    if (FAILED(drain)) return drain;
+                    for (auto& built : scales_) {
+                        for (auto& p : built.passes) Release(p.texture);
+                        built = {};
+                    }
+                    ReleaseRetiredScaleTextures();
+                    for (UINT i = 0; i < picture.planeCount; ++i) {
+                        auto& skip = scales_[i];
+                        skip.width = plans[i].sw;
+                        skip.height = plans[i].sh;
+                        skip.destWidth = plans[i].dw;
+                        skip.destHeight = plans[i].dh;
+                        skip.format = plans[i].format;
+                        skip.count = 0;
+                    }
+                    scaledGeneration_ = 0;
+                    ++stats_.scaleBudgetSkips;
+                    return S_OK;
+                }
+                pass.axis = 0;
+                pass.copyExact = true;
+                chain.count = 1;
             }
-            ++stats_.scaleBudgetSkips;
-            return S_OK;
         }
-        chain.width = sw;
-        chain.height = sh;
-        chain.destWidth = dw;
-        chain.destHeight = dh;
-        chain.format = format;
+        for (UINT plane = 0; plane < picture.planeCount; ++plane) {
+            const auto& plan = plans[plane];
+            const auto& chain = scales_[plane];
+            if (chain.count == 0) continue;
+            auto hr = S_OK;
+            if (plan.arrayInput && !scaleArrayPipelines_[plan.kind])
+                hr = CreatePipeline(overlayRoot_.Get(),
+                    {FFFScaleArrayPixelShaderBytecode, sizeof(FFFScaleArrayPixelShaderBytecode)},
+                    plan.format, false, &scaleArrayPipelines_[plan.kind]);
+            const bool needs2D = !plan.arrayInput || chain.count > 1;
+            if (SUCCEEDED(hr) && needs2D && !scalePipelines_[plan.kind])
+                hr = CreatePipeline(overlayRoot_.Get(),
+                    {FFFScalePixelShaderBytecode, sizeof(FFFScalePixelShaderBytecode)},
+                    plan.format, false, &scalePipelines_[plan.kind]);
+            if (FAILED(hr)) {
+                const auto drain = Drain();
+                if (FAILED(drain)) return drain;
+                for (auto& built : scales_) {
+                    for (auto& p : built.passes) Release(p.texture);
+                    built = {};
+                }
+                ReleaseRetiredScaleTextures();
+                for (UINT i = 0; i < picture.planeCount; ++i) {
+                    auto& skip = scales_[i];
+                    skip.width = plans[i].sw;
+                    skip.height = plans[i].sh;
+                    skip.destWidth = plans[i].dw;
+                    skip.destHeight = plans[i].dh;
+                    skip.format = plans[i].format;
+                    skip.count = 0;
+                }
+                scaledGeneration_ = 0;
+                ++stats_.scaleBudgetSkips;
+                return S_OK;
+            }
+        }
     }
     bool anyScale = false;
-    for (const auto& chain : scales_) anyScale = anyScale || chain.count != 0;
+    for (UINT plane = 0; plane < picture.planeCount; ++plane)
+        anyScale = anyScale || scales_[plane].count != 0;
+    lumaScaleOutputActive_ = scales_[0].count != 0;
     runScale = anyScale &&
         (changed || scaledGeneration_ != pictureGeneration_ || scaledFilter_ != picture.scaleFilter);
     return S_OK;
@@ -1546,6 +2208,7 @@ void D3D12VideoRenderer::RecordScale(const UINT index, UINT& viewOffset, UINT& r
     if (!picture.allowScale) return;
     const auto start = std::chrono::steady_clock::now();
     if (runScale) commands_->SetGraphicsRootSignature(overlayRoot_.Get());
+    ID3D12PipelineState* lastPipeline = nullptr;
     for (UINT i = 0; i < picture.planeCount; ++i) {
         const auto& chain = scales_[i];
         if (chain.count == 0) continue;
@@ -1556,29 +2219,62 @@ void D3D12VideoRenderer::RecordScale(const UINT index, UINT& viewOffset, UINT& r
             const auto kind = chain.format == DXGI_FORMAT_R16_FLOAT ? 0u :
                 chain.format == DXGI_FORMAT_R16G16_FLOAT ? 1u :
                 chain.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 2u : 3u;
-            commands_->SetPipelineState(scalePipelines_[kind].Get());
             for (UINT p = 0; p < chain.count; ++p) {
                 const auto& pass = chain.passes[p];
                 const auto dw = static_cast<UINT>(pass.texture.desc.Width);
                 const auto dh = pass.texture.desc.Height;
+                const bool inputArray = view.textureArray;
+                auto* pipeline = inputArray ? scaleArrayPipelines_[kind].Get() :
+                    scalePipelines_[kind].Get();
+                if (!pipeline) pipeline = scalePipelines_[kind].Get();
+                if (pipeline != lastPipeline) {
+                    commands_->SetPipelineState(pipeline);
+                    lastPipeline = pipeline;
+                }
                 WriteView(index, viewOffset, view);
                 commands_->SetGraphicsRootDescriptorTable(0, ViewHandle(index, viewOffset++));
                 const UINT constants[] = {std::bit_cast<UINT>(static_cast<float>(sw)),
                     std::bit_cast<UINT>(static_cast<float>(sh)), std::bit_cast<UINT>(static_cast<float>(dw)),
-                    std::bit_cast<UINT>(static_cast<float>(dh)), pass.axis, picture.scaleFilter, 0, 0};
+                    std::bit_cast<UINT>(static_cast<float>(dh)), pass.axis,
+                    pass.copyExact ? 2u : picture.scaleFilter,
+                    inputArray ? static_cast<UINT>(view.arraySlice) : 0u, 0};
                 commands_->SetGraphicsRoot32BitConstants(1, ARRAYSIZE(constants), constants, 0);
                 auto* target = pass.texture.resource.Get();
-                Transition(target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if (p > 0) {
+                    // The previous pass's render target hands back as an SRV exactly
+                    // when this pass's input is promoted to an RT: independent
+                    // resources, so both directions ride in one barrier call.
+                    D3D12_RESOURCE_BARRIER pair[2]{};
+                    auto& back = pair[0];
+                    back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    back.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    back.Transition = {chain.passes[p - 1].texture.resource.Get(),
+                        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+                    auto& forward = pair[1];
+                    forward.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    forward.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    forward.Transition = {target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+                    commands_->ResourceBarrier(2, pair);
+                } else if (p == 0) {
+                    // A reused chain was left in PIXEL_SHADER_RESOURCE by the prior
+                    // frame; promote it back to a render target only for a redraw.
+                    Transition(target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
                 const auto rtv = Rtv(index, rtvOffset++, target);
                 commands_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                 SetViewport({0, 0, static_cast<float>(dw), static_cast<float>(dh), 0, 1}, dw, dh);
                 commands_->DrawInstanced(3, 1, 0, 0);
-                Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 view = {target, chain.format};
                 sw = dw;
                 sh = dh;
                 ++stats_.scalePasses;
             }
+            // Hand the final pass's render target back as the picture shader's input.
+            if (chain.count != 0)
+                Transition(chain.passes[chain.count - 1].texture.resource.Get(),
+                    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
         inputs[i] = {chain.passes[chain.count - 1].texture.resource.Get(), chain.format};
     }
@@ -1680,12 +2376,30 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
     active = false;
     nvidiaDrawActive_ = false;
     nvidiaOutput_ = nullptr;
-    if (picture == nullptr || !decodedActive_ || !decodedTexture_.resource) {
-        MarkNvidiaBridgeSkipped();
+    if (!nvidiaRequest_.vsrRequested && !nvidiaRequest_.hdrRequested &&
+        !nvidiaRequest_.hdrRgbRequested) {
+        nvidiaStatus_.vsrActive = false;
+        nvidiaStatus_.hdrActive = false;
+        nvidiaStatus_.hdrRgbActive = false;
+        nvidiaStatus_.vsrYieldedToHdr = false;
         return S_FALSE;
     }
-    if (!nvidiaRequest_.vsrRequested && !nvidiaRequest_.hdrRequested &&
-        !nvidiaRequest_.rgbRequested && !nvidiaRequest_.hdrRgbRequested) return S_FALSE;
+    if (picture == nullptr || !decodedTexture_.resource) {
+        MarkNvidiaBridgeSkipped(picture == nullptr ?
+            "frame bypassed the NVIDIA bridge" : "no shared source");
+        return S_FALSE;
+    }
+    {
+        static int baselineSdrDirect_ = -1;
+        if (baselineSdrDirect_ < 0) {
+            wchar_t value[8]{};
+            const auto written = GetEnvironmentVariableW(L"FFF3FP_BASELINE_SDR_DIRECT", value, 8);
+            baselineSdrDirect_ = written > 0 && written < 8 && value[0] == L'1' ? 1 : 0;
+        }
+        // Baseline A/B: keep the three-plane direct shader on SDR frames; the
+        // TrueHDR VP upconvert must not capture them in the scRGB chain.
+        if (baselineSdrDirect_ == 1 && nvidiaRequest_.sourceSdr) return S_FALSE;
+    }
     if (!nvidiaBridgeVendorChecked_ && budgetAdapter_ != nullptr) {
         DXGI_ADAPTER_DESC desc{};
         if (SUCCEEDED(budgetAdapter_->GetDesc(&desc))) {
@@ -1696,25 +2410,38 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
     if (nvidiaBridgeVendorChecked_ && !nvidiaBridgeVendorNvidia_) {
         // The RTX extensions only exist on NVIDIA video processors. Do not
         // allocate/initialize the D3D11 device every backoff on AMD/Intel.
-        MarkNvidiaBridgeSkipped();
+        MarkNvidiaBridgeSkipped("renderer adapter is not NVIDIA");
         nvidiaStatus_.initialized = false;
         nvidiaStatus_.nvidiaAdapter = false;
         nvidiaStatus_.lastHr = E_NOINTERFACE;
-        nvidiaStatus_.lastStage = "renderer adapter is not NVIDIA";
+        static std::atomic<bool> consoleOnce{false};
+        NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaUnavailable,
+            diagnosticSink_, diagnosticSinkContext_, consoleOnce,
+            [](char* text, const std::size_t size) noexcept {
+                std::snprintf(text, size,
+                    "NVIDIA 超分/自动 HDR 未生效：当前渲染显卡不是 NVIDIA 显卡");
+            });
         return S_FALSE;
     }
     // The D3D12 bridge consumes the same unrotated NV12/P010 planes as the
-    // shader path. Projection and cover-art modes deliberately bypass the
-    // video processor in the D3D11 renderer too.
-    if (picture->planeCount != 2 || picture->coverBackdrop || !picture->allowScale) {
+    // shader path. Interlaced, projection and cover-art modes deliberately
+    // bypass the video processor, matching the D3D11 renderer.
+    if (picture->planeCount != 2 || picture->interlaced ||
+        picture->coverBackdrop || !picture->allowScale) {
         MarkNvidiaBridgeSkipped();
         return S_FALSE;
     }
     if (nvidiaBridgeDisabled_) {
-        MarkNvidiaBridgeSkipped();
+        MarkNvidiaBridgeSkipped("NVIDIA bridge disabled after repeated failures");
         nvidiaStatus_.initialized = false;
         nvidiaStatus_.lastHr = E_FAIL;
-        nvidiaStatus_.lastStage = "NVIDIA bridge disabled after repeated failures";
+        static std::atomic<bool> consoleOnce{false};
+        NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaUnavailable,
+            diagnosticSink_, diagnosticSinkContext_, consoleOnce,
+            [](char* text, const std::size_t size) noexcept {
+                std::snprintf(text, size,
+                    "NVIDIA 超分/自动 HDR 未生效：桥接组件连续失败已禁用");
+            });
         return S_FALSE;
     }
     if (!nvidiaBridge_) {
@@ -1723,11 +2450,17 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         // race: wait until the prerequisites exist, and back off after a real
         // initialization failure instead of retrying every presented frame.
         if (nvidiaSourceFenceHandle_ == nullptr || budgetAdapter_ == nullptr) {
-            MarkNvidiaBridgeSkipped();
+            MarkNvidiaBridgeSkipped("NVIDIA bridge prerequisites not ready");
             return S_FALSE;
         }
         if (nvidiaBridgeRetryCountdown_ > 0) {
             --nvidiaBridgeRetryCountdown_;
+            // Keep the previous failed init's lastStage/lastHr so status
+            // reporting sees DriverRejected rather than a generic skip.
+            nvidiaStatus_.vsrActive = nvidiaStatus_.hdrActive = nvidiaStatus_.hdrRgbActive = false;
+            nvidiaStatus_.vsrYieldedToHdr = false;
+            nvidiaStatus_.initialized = false;
+            ApplyNvidiaRequestFields(nvidiaStatus_, nvidiaRequest_);
             return S_FALSE;
         }
         auto bridge = std::make_unique<NvidiaD3D12VideoBridge>();
@@ -1741,10 +2474,31 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
             nvidiaBridgeRetryCountdown_ = 0;
         } else {
             ++nvidiaBridgeFailures_;
+            ApplyNvidiaRequestFields(nvidiaStatus_, nvidiaRequest_);
+            const auto failStage = nvidiaStatus_.lastStage != nullptr ?
+                nvidiaStatus_.lastStage : "Initialize";
+            const auto failHr = FAILED(init) ? init : nvidiaStatus_.lastHr;
+            nvidiaStatus_.lastHr = failHr;
+            {
+                static std::atomic<bool> consoleInitOnce{false};
+                NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaInitFailed,
+                    diagnosticSink_, diagnosticSinkContext_, consoleInitOnce,
+                    [&](char* text, const std::size_t size) noexcept {
+                        std::snprintf(text, size,
+                            "NVIDIA 超分/自动 HDR 桥接初始化未通过（阶段 %s，hr=0x%08X），将退避重试",
+                            failStage, static_cast<unsigned>(failHr));
+                    });
+            }
             if (nvidiaBridgeFailures_ >= 5) {
                 nvidiaBridgeDisabled_ = true;
                 nvidiaBridgeRetryCountdown_ = 0;
-                nvidiaStatus_.lastStage = "NVIDIA bridge disabled after repeated failures";
+                static std::atomic<bool> consoleOnce{false};
+                NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaUnavailable,
+                    diagnosticSink_, diagnosticSinkContext_, consoleOnce,
+                    [](char* text, const std::size_t size) noexcept {
+                        std::snprintf(text, size,
+                            "NVIDIA 超分/自动 HDR 未生效：桥接组件初始化连续失败，已停用（重新开关功能可重新探测）");
+                    });
             } else {
                 nvidiaBridgeRetryCountdown_ = 60u << (nvidiaBridgeFailures_ - 1);
             }
@@ -1752,7 +2506,37 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         }
     }
     if (!nvidiaBridge_ || !nvidiaStatus_.initialized) {
-        MarkNvidiaBridgeSkipped();
+        MarkNvidiaBridgeSkipped("bridge unavailable");
+        nvidiaStatus_.initialized = false;
+        return S_FALSE;
+    }
+    if (!decodedTextureFresh_) {
+        // This picture went direct at Upload time, so decodedTexture_ does not
+        // contain its pixels. Never feed stale copy pixels to Process. Keep
+        // nvidiaStatus_.initialized reflecting the real bridge object (setting
+        // it false here would trip the !nvidiaStatus_.initialized latch above
+        // on the next frame and permanently starve Process()). Publish the
+        // matching clean policy flags for status instead.
+        MarkNvidiaBridgeSkipped("NVIDIA bridge clean policy skip on direct frame");
+        nvidiaStatus_.initialized = nvidiaBridge_ != nullptr && nvidiaStatus_.initialized;
+        nvidiaStatus_.lastHr = S_OK;
+        UINT srcW = nvidiaRequest_.sourceWidth != 0 ? nvidiaRequest_.sourceWidth :
+            static_cast<UINT>(directWidth_);
+        UINT srcH = nvidiaRequest_.sourceHeight != 0 ? nvidiaRequest_.sourceHeight :
+            static_cast<UINT>(directHeight_);
+        UINT tgtW = nvidiaRequest_.targetWidth != 0 ? nvidiaRequest_.targetWidth :
+            static_cast<UINT>(std::max(picture->viewport.Width, 1.0f));
+        UINT tgtH = nvidiaRequest_.targetHeight != 0 ? nvidiaRequest_.targetHeight :
+            static_cast<UINT>(std::max(picture->viewport.Height, 1.0f));
+        if ((nvidiaRequest_.rotation & 1u) != 0) std::swap(tgtW, tgtH);
+        nvidiaStatus_.vsrResolutionOutOfRange = nvidiaRequest_.vsrRequested &&
+            (srcH < 360 || srcH > 1440);
+        nvidiaStatus_.vsrNotUpscaling = nvidiaRequest_.vsrRequested &&
+            !nvidiaStatus_.vsrResolutionOutOfRange && tgtW <= srcW && tgtH <= srcH;
+        nvidiaStatus_.sourceWidth = srcW;
+        nvidiaStatus_.sourceHeight = srcH;
+        nvidiaStatus_.targetWidth = tgtW;
+        nvidiaStatus_.targetHeight = tgtH;
         return S_FALSE;
     }
 
@@ -1792,13 +2576,31 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         nvidiaStatus_.vsrActive = false;
         nvidiaStatus_.hdrActive = false;
         nvidiaStatus_.hdrRgbActive = false;
+        if (SUCCEEDED(hr) && output == nullptr) {
+            // Clean policy skip from Process(): it already published the exact
+            // reason (vsrResolutionOutOfRange, vsrNotUpscaling, sourceSdr/HDR
+            // gates, driver rejection latch) and lastStage. Preserve them;
+            // wiping them misreported 4K/non-upscale as a driver failure and
+            // fired a bogus "produced no output" notice.
+            return S_OK;
+        }
+        // Genuine processing failure: clear derived active flags, keep the
+        // bridge's failure lastStage and lastHr for reason mapping.
         nvidiaStatus_.vsrYieldedToHdr = false;
         nvidiaStatus_.vsrNotUpscaling = false;
         nvidiaStatus_.vsrResolutionOutOfRange = false;
-        if (output == nullptr && SUCCEEDED(hr)) {
-            nvidiaStatus_.lastHr = E_FAIL;
-            nvidiaStatus_.lastStage = "NVIDIA bridge produced no output";
-        }
+        if (FAILED(nvidiaStatus_.lastHr) == false) nvidiaStatus_.lastHr = hr;
+        const auto failStage = nvidiaStatus_.lastStage != nullptr ?
+            nvidiaStatus_.lastStage : "Process";
+        const auto failHr = nvidiaStatus_.lastHr;
+        static std::atomic<bool> consoleOnce{false};
+        NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeNvidiaNoOutput,
+            diagnosticSink_, diagnosticSinkContext_, consoleOnce,
+            [&](char* text, const std::size_t size) noexcept {
+                std::snprintf(text, size,
+                    "NVIDIA 超分/自动 HDR 本帧处理未通过（阶段 %s，hr=0x%08X）：已回退普通渲染路径",
+                    failStage, static_cast<unsigned>(failHr));
+            });
         return S_OK;
     }
 
@@ -1842,25 +2644,21 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
         source[0] = {output, DXGI_FORMAT_R16G16B16A16_FLOAT, 0};
         source[1] = {};
         source[2] = {};
-    } else if (request.rgbRequested) {
-        // The video processor already produced gamma-encoded SDR RGB. Keep the
-        // picture shader on its direct RGB path: one texture sample, no YUV
-        // matrix and no transfer/gamut conversion.
-        bridgePicture.video.inputLayout = 0;
-        bridgePicture.video.sampleScale = 1.0f;
-        bridgePicture.video.colorMode = 0;
-        bridgePicture.video.transfer = 0;
-        bridgePicture.video.gamut = 0;
-        bridgePicture.planeCount = 1;
-        source[0] = {output, status.outputFormat, 0};
-        source[1] = {};
-        source[2] = {};
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+        FFF_ZCColorConvert(1); // HDR10 PQ -> linear scRGB
+#endif
     } else {
         const auto eightBit = decodedTexture_.desc.Format == DXGI_FORMAT_NV12;
         bridgePicture.planeCount = 2;
         source[0] = {output, eightBit ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM, 0};
         source[1] = {output, eightBit ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R16G16_UNORM, 1};
         source[2] = {};
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+        // Single shader conversion; classify by the decoded transfer/gamut.
+        const std::uint64_t colorKind = bridgePicture.video.transfer == 1 ? 1u :
+            bridgePicture.video.gamut == 1 ? 2u : 0u;
+        FFF_ZCColorConvert(colorKind);
+#endif
     }
     active = true;
     nvidiaDrawActive_ = true;
@@ -1870,8 +2668,25 @@ HRESULT D3D12VideoRenderer::TryNvidiaBridge(const Picture* picture,
 }
 
 HRESULT D3D12VideoRenderer::RecordDirectFallbackCopy() noexcept {
-    if (!directFallbackPending_ || !directDecoded_ || !decodedTexture_.resource) return S_OK;
+    if (!directFallbackPending_ || !directDecoded_) return S_OK;
+    if (!decodedTexture_.resource) {
+        // Lazy allocation on first draw-time fallback: EnsureTexture skips Drain()
+        // when the texture is not yet created, so the open command list stays valid.
+        const bool bridgeSource = NeedsNvidiaBridgeSource();
+        if (FAILED(EnsureTexture(decodedTexture_, TextureDesc(directWidth_, directHeight_, directFormat_,
+                bridgeSource ? (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) :
+                    D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_COMMON, bridgeSource)))
+            return E_OUTOFMEMORY;
+    }
+    if (!decodedTexture_.resource) return S_OK;
     directFallbackPending_ = false;
+    decodedTextureFresh_ = false;
+    if (directFence_ && directFence_->GetCompletedValue() < directFenceValue_) {
+        const auto waitHr = queue_->Wait(directFence_.Get(), directFenceValue_);
+        if (FAILED(waitHr)) return waitHr;
+    }
     auto* dest = decodedTexture_.resource.Get();
     Transition(dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     for (UINT plane = 0; plane < 2; ++plane) {
@@ -1885,145 +2700,22 @@ HRESULT D3D12VideoRenderer::RecordDirectFallbackCopy() noexcept {
         to.SubresourceIndex = plane;
         const D3D12_BOX crop{0, 0, 0, directWidth_ >> plane, directHeight_ >> plane, 1};
         commands_->CopyTextureRegion(&to, 0, 0, 0, &from, &crop);
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+        FFF_ZCCopyCall(reinterpret_cast<std::uint64_t>(directDecoded_.Get()),
+            reinterpret_cast<std::uint64_t>(dest), 0);
+#endif
     }
     Transition(dest, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+    {
+        const auto eightBitFb = directFormat_ == DXGI_FORMAT_NV12;
+        const std::uint64_t fbBytes = static_cast<std::uint64_t>(directWidth_) *
+            directHeight_ * (eightBitFb ? 3u : 4u) / 2u;
+        FFF_ZCCopyFrame(NeedsNvidiaBridgeSource() ? 2u : 5u, fbBytes);
+    }
+#endif
     if (directFence_ && directFence_->GetCompletedValue() < directFenceValue_)
         return queue_->Wait(directFence_.Get(), directFenceValue_);
-    return S_OK;
-}
-
-HRESULT D3D12VideoRenderer::TryNativeVideoProcess(const UINT index, const Picture& picture,
-    std::array<View, VideoPlaneCount>& source, Picture& nativePicture, bool& active) noexcept {
-    active = false;
-    nativeVpOutput_ = nullptr;
-    if (!NativeVideoProcessEnabled() || !nativeVp_ || !nativeVp_->Available()) return S_OK;
-    const auto skip = [this]() noexcept {
-        ++stats_.nativeVpSkips;
-        return S_OK;
-    };
-    if (!decodedActive_ || !decodedTexture_.resource || NeedsNvidiaBridgeSource()) return skip();
-    const bool direct = directDecodeActive_ && NativeVideoProcessDirectEnabled() &&
-        directDecoded_ != nullptr && directFrameRef_ != nullptr;
-    const auto inputFormat = direct ? directFormat_ : decodedTexture_.desc.Format;
-    if (inputFormat != DXGI_FORMAT_NV12 && inputFormat != DXGI_FORMAT_P010) return skip();
-    const auto sourceWidth = direct ? directWidth_ : static_cast<UINT>(decodedTexture_.desc.Width);
-    const auto sourceHeight = direct ? directHeight_ : decodedTexture_.desc.Height;
-    if (direct && (sourceWidth == 0 || sourceHeight == 0 ||
-        directSlice_ < 0 || static_cast<UINT>(directSlice_) >=
-            directDecoded_->GetDesc().DepthOrArraySize)) return skip();
-    if (picture.planeCount != 2 || picture.coverBackdrop || picture.auxiliary.enabled ||
-        picture.interlaced || picture.video.colorMode != 0 || picture.video.transfer != 0 ||
-        picture.video.gamut != 0 || picture.video.projection360 != 0 ||
-        picture.video.viewRotation != 0.0f || picture.video.imageModeX != 0.0f ||
-        picture.dynamic.enabled || picture.dynamic.transformEnabled ||
-        std::abs(picture.video.sampleScale - 1.0f) > 0.001f) return skip();
-
-    if (!std::isfinite(picture.viewport.Width) || !std::isfinite(picture.viewport.Height) ||
-        picture.viewport.Width <= 0.0f || picture.viewport.Height <= 0.0f) return skip();
-    const auto targetWidth = static_cast<UINT>(std::lround(picture.viewport.Width));
-    const auto targetHeight = static_cast<UINT>(std::lround(picture.viewport.Height));
-    if (sourceWidth == 0 || sourceHeight == 0 || targetWidth == 0 || targetHeight == 0 ||
-        targetWidth > 16384 || targetHeight > 16384) return skip();
-    const bool oneToOne = targetWidth == sourceWidth && targetHeight == sourceHeight;
-    // Balanced already accepts one-pass shader scaling; HighQuality must keep
-    // its separable chain unless the VP output is exactly the source size.
-    if ((!picture.allowScale && !oneToOne) || (!picture.fastScale && !oneToOne)) return skip();
-
-    // The video queue waits on this slot's previous graphics fence inside
-    // Process(), so the CPU does not block here waiting for the old draw.
-
-    auto& output = nativeVpOutputs_[index];
-    const auto outputDesc = TextureDesc(targetWidth, targetHeight, DXGI_FORMAT_R10G10B10A2_UNORM,
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-    auto hr = EnsureTexture(output, outputDesc, D3D12_RESOURCE_STATE_COMMON);
-    if (FAILED(hr)) {
-        if (!nativeVpErrorLogged_) {
-            std::fprintf(stderr, "[d3d12] native VP output allocation failed hr=0x%08lx\n",
-                static_cast<unsigned long>(hr));
-            nativeVpErrorLogged_ = true;
-        }
-        return skip();
-    }
-
-    const auto start = std::chrono::steady_clock::now();
-    const UINT inputSubresource = direct ? static_cast<UINT>(directSlice_) : 0;
-    const bool inputAllSubresources = direct && NativeVideoProcessDirectAllSubresources();
-    hr = nativeVp_->Process(index,
-        direct ? directDecoded_.Get() : decodedTexture_.resource.Get(), inputFormat,
-        inputSubresource, inputAllSubresources,
-        sourceWidth, sourceHeight, targetWidth, targetHeight, picture.colorSpace,
-        direct ? directFence_.Get() : fence_.Get(),
-        direct ? directFenceValue_ : decodedTextureFenceValue_,
-        fence_.Get(), draws_[index].fence, output.resource.Get(), queue_.Get());
-    stats_.nativeVpCpu100ns += Elapsed100ns(start);
-    if (hr == S_FALSE) return skip();
-    if (FAILED(hr)) {
-        if (!nativeVpErrorLogged_) {
-            std::fprintf(stderr, "[d3d12] native VP process failed hr=0x%08lx; shader fallback\n",
-                static_cast<unsigned long>(hr));
-            nativeVpErrorLogged_ = true;
-        }
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
-            hr == DXGI_ERROR_DEVICE_HUNG) return hr;
-        return skip();
-    }
-
-    if (direct && directFrameRef_) {
-        av_buffer_unref(&draws_[index].decoded);
-        draws_[index].decoded = std::exchange(directFrameRef_, nullptr);
-    }
-    source[0] = {output.resource.Get(), output.desc.Format};
-    source[1] = {};
-    source[2] = {};
-    nativePicture = picture;
-    nativePicture.planeCount = 1;
-    nativePicture.allowScale = false;
-    nativePicture.fastScale = true;
-    nativePicture.coverBackdrop = false;
-    nativePicture.backdropTint = 0;
-    nativePicture.backdropRadius = 0;
-    nativePicture.backdropPasses = 0;
-    nativePicture.backdropDownsample = 0;
-    nativePicture.dynamic = {};
-    nativePicture.auxiliary = {};
-    nativePicture.fullRange = true;
-    nativePicture.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    nativePicture.interlaced = false;
-    nativePicture.video.inputLayout = 0;
-    nativePicture.video.sampleScale = 1.0f;
-    nativePicture.video.yOffset = 0.0f;
-    nativePicture.video.yScale = 1.0f;
-    nativePicture.video.cOffset = 0.5f;
-    nativePicture.video.cScale = 1.0f;
-    nativePicture.video.colorMode = 0;
-    nativePicture.video.transfer = 0;
-    nativePicture.video.gamut = 0;
-    nativePicture.video.projection360 = 0;
-    nativePicture.video.viewRotation = 0.0f;
-    nativePicture.video.imageModeX = 0.0f;
-    nativePicture.video.chromaOffsetX = 0.0f;
-    nativePicture.video.chromaOffsetY = 0.0f;
-    nativePicture.video.sourceWidth = static_cast<float>(targetWidth);
-    nativePicture.video.sourceHeight = static_cast<float>(targetHeight);
-    nativePicture.video.outputWidth = static_cast<float>(targetWidth);
-    nativePicture.video.outputHeight = static_cast<float>(targetHeight);
-    nativeVpOutput_ = output.resource.Get();
-    active = true;
-    if (stats_.nativeVpDraws == 0) {
-        std::fprintf(stderr, "[d3d12] native VP first frame: %ux%u -> %ux%u %s%s\n",
-            sourceWidth, sourceHeight, targetWidth, targetHeight,
-            inputFormat == DXGI_FORMAT_NV12 ? "NV12" : "P010",
-            direct ? " direct" : "");
-        if (direct) {
-            const auto desc = directDecoded_->GetDesc();
-            std::fprintf(stderr,
-                "[d3d12] native VP direct input: slice=%u depth=%u mips=%u format=%u flags=0x%x all=%d\n",
-                inputSubresource, desc.DepthOrArraySize, desc.MipLevels,
-                static_cast<unsigned>(desc.Format), static_cast<unsigned>(desc.Flags),
-                inputAllSubresources ? 1 : 0);
-        }
-    }
-    ++stats_.nativeVpDraws;
     return S_OK;
 }
 
@@ -2033,49 +2725,57 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
     nvidiaDrawActive_ = false;
     nvidiaOutput_ = nullptr;
     nvidiaOutputSlot_ = UINT_MAX;
-    nativeVpOutput_ = nullptr;
     const auto desc = target->GetDesc();
     const auto formatIndex = OutputIndex(desc.Format);
     const bool skipPicture = SkipPictureEnabled();
     auto hr = PreparePipelines(desc.Format);
     if (FAILED(hr)) return hr;
+    // Leases for the decoder surfaces this draw samples. They are installed on
+    // draws_[index] only after Wait(slot.fence) below proves that slot's
+    // previous draw has finished, so the surfaces it leased stay out of
+    // FFmpeg's pool until the GPU is done with them. Until that handover the
+    // old leases stay in draws_[index] and this frame's refs live in this
+    // guard (released automatically on any early return).
+    struct PendingLeases {
+        AVBufferRef* base = nullptr;
+        AVBufferRef* el = nullptr;
+        ~PendingLeases() noexcept {
+            av_buffer_unref(&base);
+            av_buffer_unref(&el);
+        }
+    } pendingLeases;
     auto& slot = draws_[index];
     std::array<View, VideoPlaneCount> source{};
     bool decodedNeedsTransition = false;
     constexpr DXGI_FORMAT nullFormats[ResourceCount] = {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM,
-        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UINT};
     bool scale = false;
     bool directSource = false;
     bool directNeedsTransition = false;
-    bool directArraySource = false;
+    bool elDirectSource = false;
     bool backdrop = picture && !skipPicture && picture->coverBackdrop;
     Picture bridgePicture{};
     bool nvidiaActive = false;
-    Picture nativePicture{};
-    bool nativeActive = false;
     if (picture && !skipPicture) {
         if (picture->planeCount == 0 || picture->planeCount > VideoPlaneCount) return E_INVALIDARG;
-        if (decodedActive_) {
-            const auto bridgeResult = TryNvidiaBridge(picture, source, bridgePicture, nvidiaActive);
-            if (FAILED(bridgeResult)) return bridgeResult;
-            if (nvidiaActive) {
-                picture = &bridgePicture;
-            } else {
-                // Fixed-function VP is attempted only after the NVIDIA bridge:
-                // VSR/TrueHDR stay authoritative, and a successful VP frame
-                // skips both the direct/copy source selection and PrepareScale.
-                const auto nativeResult = TryNativeVideoProcess(
-                    index, *picture, source, nativePicture, nativeActive);
-                if (FAILED(nativeResult)) return nativeResult;
-                if (nativeActive) {
-                    picture = &nativePicture;
-                } else {
-                    if (picture->planeCount != 2 || !decodedTexture_.resource) return E_INVALIDARG;
-                    // Direct sampling is only valid while the draw consumes the whole
-                    // source at 1:1 and no packed auxiliary layer needs the 2D copy.
-                    // Any zoom, rotation, or auxiliary composition falls back to the
-                    // copy path; the decoder surface's fence is waited in that copy.
+        // Run the bridge check on every video draw (including CPU-plane frames)
+        // so per-frame status never reflects a stale previous frame and CPU
+        // NV12/P010 input packed by Upload() reaches the bridge as well.
+        const auto bridgeResult = TryNvidiaBridge(picture, source, bridgePicture, nvidiaActive);
+        if (FAILED(bridgeResult)) return bridgeResult;
+        if (nvidiaActive) {
+            picture = &bridgePicture;
+        } else if (decodedActive_) {
+            {
+                if (picture->planeCount != 2 ||
+                    (!directDecodeActive_ && !decodedTexture_.resource)) return E_INVALIDARG;
+                    // Direct sampling is valid for scaled/rotated viewports too: the
+                    // three-plane shader handles Lanczos3/bilinear sampling and UV
+                    // rotation from the decoder surface directly. The old gate forced
+                    // a copy for any viewport≠source mismatch; relaxing it saves the
+                    // copy (466 µs/frame) at the cost of the shader doing the scaling
+                    // itself (which it already does for the copy path).
                     bool needsScale = false;
                     if (directDecodeActive_ && picture->allowScale) {
                         const auto rotate = static_cast<UINT>(picture->video.viewRotation) & 1u;
@@ -2084,41 +2784,123 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
                         needsScale = std::abs(width - static_cast<float>(directWidth_)) > 0.5f ||
                             std::abs(height - static_cast<float>(directHeight_)) > 0.5f;
                     }
-                    if (directDecodeActive_ && !needsScale && !picture->auxiliary.enabled) {
+                    if (directDecodeActive_ &&
+                        (!picture->auxiliary.enabled || elDirectActive_)) {
                         directSource = true;
                         directNeedsTransition = true;
+                        elDirectSource = picture->auxiliary.enabled && elDirectActive_;
                         const auto eightBit = directFormat_ == DXGI_FORMAT_NV12;
                         const bool directArray = directDecoded_->GetDesc().DepthOrArraySize > 1;
-                        directArraySource = directArray;
                         source[0] = {directDecoded_.Get(), eightBit ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM,
                             0, directSlice_, directArray};
                         source[1] = {directDecoded_.Get(), eightBit ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R16G16_UNORM,
                             1, directSlice_, directArray};
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+                        {
+                            const std::uint64_t directBytes = static_cast<std::uint64_t>(directWidth_) *
+                                directHeight_ * (eightBit ? 3u : 4u) / 2u;
+                            FFF_ZCDirect(reinterpret_cast<std::uint64_t>(directDecoded_.Get()), directBytes);
+                        }
+#endif
+                        // Borrow a fresh reference (never move out of
+                        // directFrameRef_): directFrameRef_ remains the owner of
+                        // the resident picture across pause/redraw, and every
+                        // draw slot that samples directDecoded_ gets its own ref.
                         if (directFrameRef_) {
-                            av_buffer_unref(&draws_[index].decoded);
-                            draws_[index].decoded = std::exchange(directFrameRef_, nullptr);
+                            pendingLeases.base = av_buffer_ref(directFrameRef_);
+                            if (!pendingLeases.base) return E_OUTOFMEMORY;
+                        }
+                        if (elDirectSource && elDirectFrameRef_) {
+                            pendingLeases.el = av_buffer_ref(elDirectFrameRef_);
+                            if (!pendingLeases.el) return E_OUTOFMEMORY;
                         }
                     } else {
-                        if (directDecodeActive_) directFallbackPending_ = true;
+                        if (directDecodeActive_) {
+                            directFallbackPending_ = true;
+                            // Allocate before PrepareScale() so the first fallback
+                            // frame sees the real decoded texture and runs the same
+                            // separable scaling path as every following frame.
+                            if (!decodedTexture_.resource) {
+                                const bool bridgeSource = NeedsNvidiaBridgeSource();
+                                hr = EnsureTexture(decodedTexture_, TextureDesc(directWidth_,
+                                        directHeight_, directFormat_,
+                                        bridgeSource ? (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS |
+                                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) :
+                                            D3D12_RESOURCE_FLAG_NONE),
+                                    D3D12_RESOURCE_STATE_COMMON, bridgeSource);
+                                if (FAILED(hr)) return hr;
+                            }
+                            static std::atomic<bool> consoleOnce{false};
+                            NoteDirectDiagnostic(noticedDirectBits_, DirectNoticeDrawFallback,
+                                diagnosticSink_, diagnosticSinkContext_, consoleOnce,
+                                [&](char* text, const std::size_t size) noexcept {
+                                    std::snprintf(text, size,
+                                        "直采绘制回退：本帧改用内部拷贝（增强层=%d，桥源=%d）",
+                                        picture->auxiliary.enabled ? 1 : 0,
+                                        NeedsNvidiaBridgeSource() ? 1 : 0);
+                                });
+                        }
                         const auto eightBit = decodedTexture_.desc.Format == DXGI_FORMAT_NV12;
                         source[0] = {decodedTexture_.resource.Get(), eightBit ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM, 0};
                         source[1] = {decodedTexture_.resource.Get(), eightBit ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R16G16_UNORM, 1};
                         decodedNeedsTransition = true;
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+                        {
+                            const std::uint64_t copyBytes = static_cast<std::uint64_t>(directWidth_) *
+                                directHeight_ * (eightBit ? 3u : 4u) / 2u;
+                            const std::uint32_t reason = picture->auxiliary.enabled ? 1u :
+                                NeedsNvidiaBridgeSource() ? 2u :
+                                (needsScale ? 0u : 5u);
+                            FFF_ZCCopyFrame(reason, copyBytes);
+                        }
+#endif
+                        // Fallback copy reads directDecoded_ in this command
+                        // list too: hold a fresh reference on this draw slot
+                        // until its fence signals, same as the direct branch.
                         if (directFrameRef_) {
-                            av_buffer_unref(&draws_[index].decoded);
-                            draws_[index].decoded = std::exchange(directFrameRef_, nullptr);
+                            pendingLeases.base = av_buffer_ref(directFrameRef_);
+                            if (!pendingLeases.base) return E_OUTOFMEMORY;
                         }
                     }
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+                    // Bridge/native-VP inactive: the three-plane shader performs the
+                    // single conversion. Classify by decoded transfer/gamut.
+                    const std::uint64_t colorKind = picture->video.transfer == 1 ? 1u :
+                        picture->video.gamut == 1 ? 2u : 0u;
+                    FFF_ZCColorConvert(colorKind);
+#endif
                 }
-            }
-        } else {
+            } else {
             for (UINT i = 0; i < picture->planeCount; ++i) {
                 if (!textures_[i].resource) return E_INVALIDARG;
                 source[i] = {textures_[i].resource.Get(), textures_[i].desc.Format};
             }
+#if defined(FFF_LEDGER_BUILD) && FFF_LEDGER_BUILD
+            // CPU-uploaded source (no decoder binding): classify as a cpuPlane
+            // copy frame and record the single shader conversion, so per-frame
+            // counters close against presented frames on 8K / CPU decode.
+            {
+                const std::uint64_t uploadBytes = static_cast<std::uint64_t>(picture->viewport.Width) *
+                    static_cast<std::uint64_t>(picture->viewport.Height) * 2u;
+                FFF_ZCCopyFrame(5u, uploadBytes);
+                const std::uint64_t uploadColorKind = picture->video.transfer == 1 ? 1u :
+                    picture->video.gamut == 1 ? 2u : 0u;
+                FFF_ZCColorConvert(uploadColorKind);
+            }
+#endif
         }
-        hr = PrepareScale(*picture, source, scale);
-        if (FAILED(hr)) return hr;
+        // Separable scaling now also runs over borrowed decoder texture arrays:
+        // the first pass uses the array shader (visible crop from SourceWidth x
+        // SourceHeight), intermediate passes are ordinary 2D textures, and the
+        // picture shader receives the final 2D chain textures. The picture
+        // shader's single-pass Lanczos remains only for the diagnostic
+        // FFF3FP_D3D12_FAST_SCALE=1 opt-in and special layouts (imageMode, EL
+        // direct).
+        scale = false;
+        if (source[0].resource) {
+            hr = PrepareScale(*picture, source, scale);
+            if (FAILED(hr)) return hr;
+        }
         if (backdrop) {
             hr = PrepareBackdrop(picture);
             if (hr == E_OUTOFMEMORY) {
@@ -2128,43 +2910,77 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
                 backdropGeneration_ = 0;
                 backdrop = false;
             } else if (FAILED(hr)) return hr;
-            if (backdrop && !backdropPipelines_[formatIndex]) {
-                hr = CreatePipeline(overlayRoot_.Get(), {FFFCoverBackdropPixelShaderBytecode,
-                    sizeof(FFFCoverBackdropPixelShaderBytecode)}, desc.Format, false, &backdropPipelines_[formatIndex]);
-                if (FAILED(hr)) return hr;
-            }
+            const auto backdropFormat = backdrop_[0].desc.Format;
+            if (backdrop &&
+                FAILED(hr = EnsurePipeline(picturePipelines_, pictureRoot_.Get(),
+                    {FFFPixelShaderBytecode, sizeof(FFFPixelShaderBytecode)}, backdropFormat, false)))
+                return hr;
+            if (backdrop && !backdropPipelines_[formatIndex] &&
+                FAILED(hr = CreatePipeline(overlayRoot_.Get(), {FFFCoverBackdropPixelShaderBytecode,
+                    sizeof(FFFCoverBackdropPixelShaderBytecode)}, desc.Format, false, &backdropPipelines_[formatIndex])))
+                return hr;
         }
         hr = Wait(slot.fence);
         if (FAILED(hr)) return hr;
+        // This slot's previous draw has finished on the GPU: retire the leases
+        // it held and install this frame's. Handing over here (after the CPU
+        // side preparation) keeps the original late wait, so that preparation
+        // still overlaps the tail of any in-flight GPU frame.
+        if (pendingLeases.base != nullptr) {
+            av_buffer_unref(&draws_[index].decoded);
+            draws_[index].decoded = std::exchange(pendingLeases.base, nullptr);
+        }
+        if (pendingLeases.el != nullptr) {
+            av_buffer_unref(&draws_[index].elDecoded);
+            draws_[index].elDecoded = std::exchange(pendingLeases.el, nullptr);
+        }
         hr = EnsureBuffer(slot.buffer, (backdrop ? 4 : 3) * ConstantStride, D3D12_HEAP_TYPE_UPLOAD);
         if (FAILED(hr)) return hr;
     }
     hr = Begin(slot);
     if (FAILED(hr)) return hr;
-    if (directNeedsTransition)
-        Transition(directDecoded_.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // The direct fallback copy writes decodedTexture_ through COMMON <->
+    // COPY_DEST. It has to run before the entry barriers below, which then
+    // borrow that same texture as an SRV: running it afterwards starts from a
+    // texture already moved to PIXEL_SHADER_RESOURCE and leaves it in COMMON
+    // while the shader is about to sample it.
     if (directFallbackPending_) {
         hr = RecordDirectFallbackCopy();
         if (FAILED(hr)) return hr;
+        // source[] was captured before a lazy decodedTexture_ allocation; rebind
+        // now that RecordDirectFallbackCopy() has populated the texture.
+        const bool eightBitFbSrc = decodedTexture_.desc.Format == DXGI_FORMAT_NV12;
+        source[0] = {decodedTexture_.resource.Get(), eightBitFbSrc ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM, 0};
+        source[1] = {decodedTexture_.resource.Get(), eightBitFbSrc ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R16G16_UNORM, 1};
     }
-    if (decodedNeedsTransition)
-        Transition(decodedTexture_.resource.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    // The auxiliary surface was left in COMMON by its copy (Upload() always parks it
-    // there); borrow it as an SRV for exactly this draw, the way the base picture is
-    // borrowed above.
+    // Entry transitions all touch independent resources, so a single
+    // ResourceBarrier call carries them (each call has driver-side validation
+    // cost; the default direct frame previously issued these one by one).
+    // A simultaneous-access decoder surface has an immutable layout and is
+    // promoted from COMMON implicitly on the first shader read; transitioning
+    // it explicitly would ask the driver for a layout/flush pass on a resource
+    // the video decode queue also writes. Only exclusive surfaces (diagnostic
+    // DECODER_EXCLUSIVE mode) get the explicit borrow.
     const bool elNeedsTransition = picture != nullptr && picture->auxiliary.enabled &&
         elPacked_ && elTexture_.resource != nullptr;
-    if (elNeedsTransition)
-        Transition(elTexture_.resource.Get(), D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    if (nvidiaActive)
-        Transition(nvidiaOutput_, D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    else if (nativeActive)
-        Transition(nativeVpOutput_, D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    {
+        D3D12_RESOURCE_BARRIER entry[6]{};
+        UINT entryCount = 0;
+        const auto borrowAsSrv = [&](ID3D12Resource* resource) noexcept {
+            if (resource == nullptr) return;
+            auto& barrier = entry[entryCount++];
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+        };
+        if (directNeedsTransition && !directSimultaneous_) borrowAsSrv(directDecoded_.Get());
+        if (elDirectSource && !elDirectSimultaneous_) borrowAsSrv(elDirectDecoded_.Get());
+        if (decodedNeedsTransition) borrowAsSrv(decodedTexture_.resource.Get());
+        if (elNeedsTransition) borrowAsSrv(elTexture_.resource.Get());
+        if (nvidiaActive) borrowAsSrv(nvidiaOutput_);
+        if (entryCount) commands_->ResourceBarrier(entryCount, entry);
+    }
     const auto timing = timestamps_ && index < bufferCount_;
     if (timing) commands_->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * 2);
     UINT viewOffset = 0, rtvOffset = 0;
@@ -2195,7 +3011,11 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
         const auto constants = slot.buffer.resource->GetGPUVirtualAddress();
         auto videoSettings = picture->video;
         if (directSource) videoSettings.padding2 = static_cast<float>(directSlice_);
-        std::memcpy(slot.buffer.mapped, &videoSettings, sizeof(videoSettings));
+        // Only the array+array direct-packed permutation reads Reserved as the EL
+        // slice; the packed 2D variant samples the single-slice surface directly
+        // and keeps the caller's value.
+        if (elDirectSource && elDirectArray_)
+            videoSettings.reserved = static_cast<UINT>(elDirectSlice_);
         std::memcpy(slot.buffer.mapped + ConstantStride, &picture->dynamic, sizeof(picture->dynamic));
         std::memcpy(slot.buffer.mapped + 2 * ConstantStride, &picture->auxiliary, sizeof(picture->auxiliary));
         const auto bindViews = [&](const std::array<View, VideoPlaneCount>& planes) noexcept {
@@ -2204,7 +3024,14 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
                 auto view = i < planes.size() ? planes[i] : View{};
                 const bool active = (i == 3 && picture->dynamic.enabled) || (i == 4 && picture->dynamic.transformEnabled) ||
                     (i >= 5 && picture->auxiliary.enabled);
-                if (active && i >= 5 && elPacked_ && elTexture_.resource) {
+                if (active && i >= 5 && elDirectSource) {
+                    // Direct EL: P010 decoder slice, t5 luma / t6 interleaved chroma.
+                    // The array slice and plane make the view R16_UNORM / R16G16_UNORM.
+                    view = i == 5
+                        ? View{elDirectDecoded_.Get(), DXGI_FORMAT_R16_UNORM, 0, elDirectSlice_, elDirectArray_}
+                        : View{elDirectDecoded_.Get(), DXGI_FORMAT_R16G16_UNORM, 1, elDirectSlice_, elDirectArray_};
+                    if (i == 7) view = View{};
+                } else if (active && i >= 5 && elPacked_ && elTexture_.resource) {
                     // P010 plane pair: t5 is luma, t6 is U and V interleaved, and the
                     // packed variant declares no t7. The plane slice is what makes the
                     // view R16_UNORM / R16G16_UNORM rather than the whole surface.
@@ -2231,6 +3058,17 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
             RecordBackdrop(index, viewOffset, rtvOffset, *picture, views, constants, rtv, width, height, desc.Format);
         }
         RecordScale(index, viewOffset, rtvOffset, *picture, source, scale);
+        if (lumaScaleOutputActive_ && source[0].resource && !source[0].textureArray) {
+            // The chain output is a complete visible image, possibly at an older
+            // resize size while a drag is in flight. Tell the picture shader the
+            // exact visible extent of the texture it is about to sample so the
+            // remaining scale to the viewport covers the full frame (and is 1:1
+            // once the chain matches the stable viewport).
+            const auto scaledDesc = source[0].resource->GetDesc();
+            videoSettings.sourceWidth = static_cast<float>(scaledDesc.Width);
+            videoSettings.sourceHeight = static_cast<float>(scaledDesc.Height);
+        }
+        std::memcpy(slot.buffer.mapped, &videoSettings, sizeof(videoSettings));
         const auto videoViews = bindViews(source);
         commands_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         SetViewport(picture->viewport, width, height);
@@ -2241,17 +3079,48 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
         // The packed variant is the same picture shader with the auxiliary layer's
         // interleaved chroma in mind; it is selected only for the frames whose layer
         // actually arrived as a hardware surface.
-        const bool packedEl = picture->auxiliary.enabled && elPacked_ && elPackedPipelines_[formatIndex];
-        commands_->SetPipelineState(packedEl
-            ? elPackedPipelines_[formatIndex].Get()
-            : directSource && directArraySource ? directPipelines_[formatIndex].Get()
+        const bool packedEl = picture->auxiliary.enabled && elPacked_;
+        const bool directPacked = elDirectSource && elDirectArray_;
+        const bool finalArraySource = source[0].textureArray;
+        if (directPacked) {
+            hr = EnsurePipeline(directPackedPipelines_, pictureRoot_.Get(),
+                {FFFPixelDirectPackedShaderBytecode, sizeof(FFFPixelDirectPackedShaderBytecode)},
+                desc.Format, false);
+            if (FAILED(hr)) return hr;
+        } else if (packedEl) {
+            hr = EnsurePipeline(elPackedPipelines_, pictureRoot_.Get(),
+                {FFFPixelPackedShaderBytecode, sizeof(FFFPixelPackedShaderBytecode)},
+                desc.Format, false);
+            if (FAILED(hr)) return hr;
+        } else if (directSource && finalArraySource) {
+            hr = EnsurePipeline(directPipelines_, pictureRoot_.Get(),
+                {FFFDirectPixelShaderBytecode, sizeof(FFFDirectPixelShaderBytecode)},
+                desc.Format, false);
+            if (FAILED(hr)) return hr;
+        } else {
+            hr = EnsurePipeline(picturePipelines_, pictureRoot_.Get(),
+                {FFFPixelShaderBytecode, sizeof(FFFPixelShaderBytecode)},
+                desc.Format, false);
+            if (FAILED(hr)) return hr;
+        }
+        commands_->SetPipelineState(directPacked
+            ? directPackedPipelines_[formatIndex].Get()
+            : packedEl ? elPackedPipelines_[formatIndex].Get()
+            : directSource && finalArraySource ? directPipelines_[formatIndex].Get()
                            : picturePipelines_[formatIndex].Get());
         commands_->DrawInstanced(3, 1, 0, 0);
     }
 
     if (!overlays.empty()) {
-        commands_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        // The picture draw above already bound this RTV; only rebind when the
+        // picture was skipped entirely (no OMSetRenderTargets happened yet).
+        if (!picture || skipPicture)
+            commands_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         commands_->SetGraphicsRootSignature(overlayRoot_.Get());
+        hr = EnsurePipeline(overlayPipelines_, overlayRoot_.Get(),
+            {FFFTimedTextPixelShaderBytecode, sizeof(FFFTimedTextPixelShaderBytecode)},
+            desc.Format, true);
+        if (FAILED(hr)) return hr;
         commands_->SetPipelineState(overlayPipelines_[formatIndex].Get());
         for (const auto& overlay : overlays) {
             if (overlay.index >= OverlayCount || !overlays_[overlay.index].resource ||
@@ -2265,36 +3134,63 @@ HRESULT D3D12VideoRenderer::RecordDraw(const UINT index, ID3D12Resource* target,
             commands_->DrawInstanced(3, 1, 0, 0);
         }
     }
-    Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, final);
-    if (nvidiaActive)
-        Transition(nvidiaOutput_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    else if (nativeActive)
-        Transition(nativeVpOutput_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    else if (decodedNeedsTransition)
-        // Upload() always begins from COMMON. The shader path borrowed the
-        // decoded texture as an SRV for this draw, so hand it back in the
-        // state the next frame's upload expects instead of leaving it
-        // PIXEL_SHADER_RESOURCE (which made the next COPY_DEST transition
-        // invalid and failed playback after the first frame).
-        Transition(decodedTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    else if (directNeedsTransition)
-        // The direct decoder texture is handed back to COMMON for the next
-        // decode. Leaving it as an SRV makes the decoder's COMMON ->
-        // VIDEO_DECODE_WRITE barrier invalid after the first frame.
-        Transition(directDecoded_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
-    if (elNeedsTransition)
-        // Same hand-back for the auxiliary surface: its copy always starts from COMMON.
-        Transition(elTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
+    // Exit transitions: backbuffer hand-back plus every borrowed surface parked
+    // to COMMON for the next decode/upload. Independent resources — one call.
+    {
+        D3D12_RESOURCE_BARRIER exit[5]{};
+        UINT exitCount = 0;
+        const auto park = [&](ID3D12Resource* resource, const D3D12_RESOURCE_STATES before,
+            const D3D12_RESOURCE_STATES after) noexcept {
+            if (resource == nullptr || before == after) return;
+            auto& barrier = exit[exitCount++];
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+        };
+        park(target, D3D12_RESOURCE_STATE_RENDER_TARGET, final);
+        if (nvidiaActive)
+            park(nvidiaOutput_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        else if (decodedNeedsTransition)
+            // Upload() always begins from COMMON. The shader path borrowed the
+            // decoded texture as an SRV for this draw, so hand it back in the
+            // state the next frame's upload expects instead of leaving it
+            // PIXEL_SHADER_RESOURCE (which made the next COPY_DEST transition
+            // invalid and failed playback after the first frame).
+            park(decodedTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        else if (directNeedsTransition && !directSimultaneous_)
+            // The exclusive direct decoder texture is handed back to COMMON for
+            // the next decode. A simultaneous-access decoder surface was never
+            // transitioned and already reads as COMMON (implicit decay).
+            park(directDecoded_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        if (elNeedsTransition)
+            // Same hand-back for the auxiliary surface: its copy always starts from COMMON.
+            park(elTexture_.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        if (elDirectSource && !elDirectSimultaneous_)
+            // Hand the exclusive borrowed EL decoder slice back to COMMON for the next decode.
+            park(elDirectDecoded_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        if (exitCount) commands_->ResourceBarrier(exitCount, exit);
+    }
     if (timing) {
         commands_->EndQuery(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * 2 + 1);
         commands_->ResolveQueryData(timestamps_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
             index * 2, 2, timestampReadback_.resource.Get(), index * 2 * sizeof(UINT64));
     }
+    // Every submission that samples the borrowed decoder surface (including
+    // redraws that did not run Upload()) must be ordered after its decoder fence
+    // on our graphics queue. Upload()'s pure-direct early return already issued
+    // this wait, so normally GetCompletedValue() is ahead and this is a no-op.
+    if (directSource && directFence_ &&
+        directFence_->GetCompletedValue() < directFenceValue_) {
+        const auto waitHr = queue_->Wait(directFence_.Get(), directFenceValue_);
+        if (FAILED(waitHr)) return waitHr;
+    }
+    lastDrawUsedDirect_ = picture != nullptr && directSource;
+    UpdateDirectTelemetry(lastDrawUsedDirect_);
     slot.timestamp = timing;
     return S_OK;
 }

@@ -90,6 +90,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel8.BackColor = Color.Transparent
         Panel8.BackColor1 = Color.Transparent
+        Panel8.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel8.BorderSize = 0
         Panel8.Controls.Add(MCB_弹幕尺寸缩放方式)
         Panel8.Dock = DockStyle.Top
@@ -137,6 +138,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel9.BackColor = Color.Transparent
         Panel9.BackColor1 = Color.Transparent
+        Panel9.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel9.BorderSize = 0
         Panel9.Controls.Add(HtmlColorLabel6)
         Panel9.Controls.Add(ETB_弹幕不透明度)
@@ -187,6 +189,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel7.BackColor = Color.Transparent
         Panel7.BackColor1 = Color.Transparent
+        Panel7.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel7.BorderSize = 0
         Panel7.Controls.Add(HtmlColorLabel1)
         Panel7.Controls.Add(ETB_弹幕滚动速度)
@@ -236,6 +239,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel6.BackColor = Color.Transparent
         Panel6.BackColor1 = Color.Transparent
+        Panel6.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel6.BorderSize = 0
         Panel6.Controls.Add(HtmlColorLabel5)
         Panel6.Controls.Add(ETB_弹幕行内前后间距)
@@ -285,6 +289,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel5.BackColor = Color.Transparent
         Panel5.BackColor1 = Color.Transparent
+        Panel5.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel5.BorderSize = 0
         Panel5.Controls.Add(HtmlColorLabel3)
         Panel5.Controls.Add(ETB_弹幕最大渲染数量)
@@ -335,6 +340,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel4.BackColor = Color.Transparent
         Panel4.BackColor1 = Color.Transparent
+        Panel4.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel4.BorderSize = 0
         Panel4.Controls.Add(HtmlColorLabel4)
         Panel4.Controls.Add(ETB_弹幕最大行数)
@@ -385,6 +391,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel3.BackColor = Color.Transparent
         Panel3.BackColor1 = Color.Transparent
+        Panel3.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel3.BorderSize = 0
         Panel3.Controls.Add(MCK_是否渲染底部弹幕)
         Panel3.Controls.Add(MCK_是否渲染顶部弹幕)
@@ -454,6 +461,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel2.BackColor = Color.Transparent
         Panel2.BackColor1 = Color.Transparent
+        Panel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel2.BorderSize = 0
         Panel2.Controls.Add(MCB_弹幕阴影样式)
         Panel2.Controls.Add(JustEmptyControl1)
@@ -543,6 +551,7 @@ Partial Class Form设置_弹幕
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MB_重置弹幕字体样式)
         Panel1.Controls.Add(JustEmptyControl2)

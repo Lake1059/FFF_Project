@@ -35,7 +35,7 @@ Friend Module 播放进度回归
             测高版本空条目不被改写()
             测落盘带UTF8BOM()
             测未知指纹写负一而非零()
-            测默认进度目录在LocalAppData()
+            测默认进度目录在程序目录()
             测开关重开从磁盘重载()
             测时钟回拨时间戳不倒退()
         Finally
@@ -351,17 +351,15 @@ Friend Module 播放进度回归
         End Using
     End Sub
 
-    ''' <summary>L5-P2-04：默认进度文件必须落在 %LOCALAPPDATA%\3FP\播放进度，
-    ''' 而不是 exe 目录（Program Files 下静默不可写）。清空重定向后读默认路径。</summary>
-    Private Sub 测默认进度目录在LocalAppData()
+    ''' <summary>发布规范：默认进度文件必须与 exe 同目录，不写 LocalAppData。
+    ''' 清空重定向后读默认路径。</summary>
+    Private Sub 测默认进度目录在程序目录()
         播放进度存储.测试用重定向(String.Empty)
-        Dim 期望根 = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "3FP", "播放进度")
-        检查("默认进度目录在 %LOCALAPPDATA%\3FP\播放进度",
-            播放进度存储.文件路径.StartsWith(期望根, StringComparison.OrdinalIgnoreCase))
+        Dim 默认路径 = 播放进度存储.文件路径
+        检查("默认进度文件在 exe 同目录",
+            String.Equals(Path.GetDirectoryName(默认路径), 程序目录, StringComparison.OrdinalIgnoreCase))
         检查("进度文件名正确",
-            Path.GetFileName(播放进度存储.文件路径) = 播放进度存储.文件名)
+            Path.GetFileName(默认路径) = 播放进度存储.文件名)
     End Sub
 
     ''' <summary>L5-P2-05：开关从“关”重开为“开”时，必须重新从磁盘加载，

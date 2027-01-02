@@ -94,6 +94,8 @@ Friend Structure 原生呈现节律状态
     '   内核看到调用方声明的 size 比自己的小就返回 InvalidArgument（不写越界，但那一次读取整个失效），
     '   所以内核加尾字段时宿主必须同步重编，两边一起出。
     Public 从未上屏翻帧数 As UInt64
+    ' FFF3FPVrrState 对当前 VRR 能力/驱动/系统状态的只读分类。
+    Public VRR状态 As UInteger
 End Structure
 
 <StructLayout(LayoutKind.Sequential)>
@@ -259,7 +261,27 @@ Friend Structure 原生播放器快照
     ' 暂停/seek 时内核临时回到全解，所以档位读 0；播放策略仍保留到恢复的那一 tick。
     Public 解码跳帧档位 As UInteger
     Public 解码跳帧原因 As UInteger
+    ' ST 2094-40 应用版本（0=早期版，1=现行 HDR10+ 载荷，CTA-861-H 固定写 1）；
+    ' 0xFF 表示当前帧没有 HDR10+ 元数据（SDR/HLG/Vivid/外部注入）。
+    ' 复用 decodeSkipReason 之后的 4 字节尾填充。
+    Public 动态HDR元数据应用版本 As UInteger
+    ' 片内动态映射实际生效特性位（原生动态色调映射特性.*）与窗口 0 曲线目标峰值（cd/m²）。
+    ' 仅有元数据但回退静态映射时特性位为 0；结构大小 624 B（SnapshotVersion=26）。
+    Public 动态色调映射特性 As UInteger
+    Public 动态窗口目标曲线峰值尼特 As UInteger
 End Structure
+
+''' <summary>与 FFF.Player.Api.h 的 FFF3FP_DYNAMIC_TONE_* 宏一一对应。</summary>
+Friend Module 原生动态色调映射特性
+    Public Const 曲线已应用 As UInteger = &H1UI
+    Public Const 局部窗口 As UInteger = &H2UI
+    Public Const 目标实际峰值表 As UInteger = &H4UI
+    Public Const 母版实际峰值表 As UInteger = &H8UI
+    Public Const 饱和度映射 As UInteger = &H10UI
+    Public Const 椭圆选择器 As UInteger = &H20UI
+    Public Const HDR输出映射 As UInteger = &H40UI
+    Public Const SMPTE2094_50余量映射 As UInteger = &H80UI
+End Module
 
 <StructLayout(LayoutKind.Sequential)>
 Friend Structure 原生图片信息
@@ -664,6 +686,62 @@ Friend Module 播放器原生接口
 
     <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
     Friend Function FFF3FP_GetApiVersion() As UInteger
+    End Function
+
+    ' ---- FFmpeg 核心目录与运行时信息（可选导出，旧内核返回 Nothing/False） ----
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 设置运行时目录原型(目录UTF8 As IntPtr) As 原生播放器结果
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 读取运行时信息原型(输出UTF8 As IntPtr, 输出大小 As UInteger,
+        ByRef 必需大小 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 设置运行时目录函数 As 设置运行时目录原型 =
+        解析可选导出(Of 设置运行时目录原型)("FFF_SetRuntimeDirectory")
+    Private ReadOnly 读取运行时信息函数 As 读取运行时信息原型 =
+        解析可选导出(Of 读取运行时信息原型)("FFF_GetRuntimeInfo")
+
+    ''' <summary>是否提供进程级 FFmpeg 核心目录注入导出。</summary>
+    Friend ReadOnly Property 支持运行时目录注入 As Boolean
+        Get
+            Return 设置运行时目录函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>在加载任何 FFmpeg 模块前固定唯一核心目录；空串恢复旧行为。</summary>
+    Friend Function 设置运行时目录(目录 As String) As Boolean
+        Dim 函数 = 设置运行时目录函数
+        If 函数 Is Nothing Then Return False
+        Dim 指针 = IntPtr.Zero
+        Try
+            If Not String.IsNullOrEmpty(目录) Then 指针 = Marshal.StringToCoTaskMemUTF8(目录)
+            Return 函数(指针) = 原生播放器结果.成功
+        Catch ex As Exception
+            Return False
+        Finally
+            If 指针 <> IntPtr.Zero Then Marshal.FreeCoTaskMem(指针)
+        End Try
+    End Function
+
+    ''' <summary>读取实际加载的 FFmpeg 版本与目录 JSON；无导出或失败返回 Nothing。</summary>
+    Friend Function 读取运行时信息JSON() As String
+        Dim 函数 = 读取运行时信息函数
+        If 函数 Is Nothing Then Return Nothing
+        Dim 输出指针 = IntPtr.Zero
+        Try
+            Dim 必需大小 As UInteger = 0UI
+            Dim 首次 = 函数(IntPtr.Zero, 0UI, 必需大小)
+            If 首次 <> 原生播放器结果.成功 AndAlso 首次 <> 原生播放器结果.缓冲区不足 Then Return Nothing
+            If 必需大小 <= 1UI Then Return Nothing
+            输出指针 = Marshal.AllocHGlobal(CInt(必需大小))
+            Dim 结果 = 函数(输出指针, 必需大小, 必需大小)
+            If 结果 <> 原生播放器结果.成功 Then Return Nothing
+            Return Marshal.PtrToStringUTF8(输出指针)
+        Catch ex As Exception
+            Return Nothing
+        Finally
+            If 输出指针 <> IntPtr.Zero Then Marshal.FreeHGlobal(输出指针)
+        End Try
     End Function
     ' ---- 动态元数据注入与帧边数据环（外部色彩变换 kind=3 通路） ----
     ' 这三个导出按"可选导出"动态解析（与字幕流探测同一模式）：旧内核没有它们时
@@ -1103,6 +1181,61 @@ Friend Module 播放器原生接口
         End Try
     End Function
 
+    ' JPEG XL 10 位 HDR 截图（Rec.2100 PQ/BT.2020/4:4:4，绝对 PQ 码）。追加导出，
+    ' 旧内核缺席时能力属性答 False；SDR 输出链和内核未启用 JXL 编码器时内核答"不支持"。
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 保存截图Jxl原型(播放器 As 播放器原生句柄,
+        <MarshalAs(UnmanagedType.LPUTF8Str)> 路径UTF8 As String) As 原生播放器结果
+
+    Private ReadOnly 保存截图Jxl函数 As 保存截图Jxl原型 =
+        解析可选导出(Of 保存截图Jxl原型)("FFF3FP_SaveScreenshotJxl")
+
+    <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
+    Private Delegate Function 保存截图Jxl与Png原型(播放器 As 播放器原生句柄,
+        <MarshalAs(UnmanagedType.LPUTF8Str)> 路径UTF8 As String, Png像素 As IntPtr,
+        Png容量 As UInteger, ByRef 宽 As UInteger, ByRef 高 As UInteger) As 原生播放器结果
+
+    Private ReadOnly 保存截图Jxl与Png函数 As 保存截图Jxl与Png原型 =
+        解析可选导出(Of 保存截图Jxl与Png原型)("FFF3FP_SaveScreenshotJxlWithPng")
+
+    ''' <summary>当前内核是否提供 JPEG XL 截图导出（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持截图Jxl As Boolean
+        Get
+            Return 保存截图Jxl函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>当前内核是否提供同一缓存帧的 JXL+PNG 导出（旧内核返回 False）。</summary>
+    Friend ReadOnly Property 支持截图Jxl与Png As Boolean
+        Get
+            Return 保存截图Jxl与Png函数 IsNot Nothing
+        End Get
+    End Property
+
+    ''' <summary>把当前帧存为 JPEG XL 10 位 HDR 文件。路径按 UTF-8 编码传入。</summary>
+    Friend Function 保存截图Jxl(播放器 As 播放器原生句柄, 路径 As String) As Boolean
+        Dim 函数 = 保存截图Jxl函数
+        If 函数 Is Nothing Then Return False
+        Try
+            Return 函数(播放器, 路径) = 原生播放器结果.成功
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
+    ''' <summary>从同一锁定缓存帧导出 JXL 与既有 SDR compositor 生成的 PNG 字节。</summary>
+    Friend Function 保存截图Jxl并复制Png(播放器 As 播放器原生句柄, 路径 As String,
+                                          Png像素 As IntPtr, Png容量 As UInteger,
+                                          ByRef 宽 As UInteger, ByRef 高 As UInteger) As 原生播放器结果
+        Dim 函数 = 保存截图Jxl与Png函数
+        If 函数 Is Nothing Then Return 原生播放器结果.不支持
+        Try
+            Return 函数(播放器, 路径, Png像素, Png容量, 宽, 高)
+        Catch ex As Exception
+            Return 原生播放器结果.原生失败
+        End Try
+    End Function
+
     ' 视图旋转按顺时针四分之一圈计数（0..3），直接使用内核值。
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 设置视图旋转原型(播放器 As 播放器原生句柄,
@@ -1335,7 +1468,8 @@ Friend Module 播放器原生接口
     '   调用方按"不请求合成"处理，其余通路逐位不变。
     '
     ' 结构必须与内核 FFF3FPAuxiliaryComposition 逐字段同宽同序：2×UInteger + Long +
-    '   3×UInteger + Integer = 32 字节。版本门是内核自己的 1（FFF3FP_AUXILIARY_COMPOSITION_VERSION），
+    '   2×UInteger + 3×UInteger + 3×UInteger + 5×(3×Single) + 9×Single = 120 字节。
+    ' 版本门是内核自己的 2（FFF3FP_AUXILIARY_COMPOSITION_VERSION），
     '   不是 PlayerApiVersion —— 这一面按"同版本号内追加"演进，版本号归它自己所有。
     <StructLayout(LayoutKind.Sequential)>
     Friend Structure 原生辅层合成
@@ -1343,12 +1477,34 @@ Friend Module 播放器原生接口
         Public 版本 As UInteger
         Public 帧序号 As Long
         Public 是否启用 As UInteger
-        Public 残差中心 As UInteger
-        Public 残差移位 As Integer
-        Public 最大值 As UInteger
+        Public 保留 As UInteger
+        Public NLQ有效Y As UInteger
+        Public NLQ有效U As UInteger
+        Public NLQ有效V As UInteger
+        Public NLQ偏移Y As UInteger
+        Public NLQ偏移U As UInteger
+        Public NLQ偏移V As UInteger
+        Public NLQ斜率Y As Single
+        Public NLQ斜率U As Single
+        Public NLQ斜率V As Single
+        Public NLQ阈值Y As Single
+        Public NLQ阈值U As Single
+        Public NLQ阈值V As Single
+        Public NLQ输入上限Y As Single
+        Public NLQ输入上限U As Single
+        Public NLQ输入上限V As Single
+        Public YccToRgb00 As Single
+        Public YccToRgb01 As Single
+        Public YccToRgb02 As Single
+        Public YccToRgb10 As Single
+        Public YccToRgb11 As Single
+        Public YccToRgb12 As Single
+        Public YccToRgb20 As Single
+        Public YccToRgb21 As Single
+        Public YccToRgb22 As Single
     End Structure
 
-    Private Const 辅层合成版本 As UInteger = 1UI
+    Private Const 辅层合成版本 As UInteger = 2UI
 
     <UnmanagedFunctionPointer(CallingConvention.Cdecl)>
     Private Delegate Function 设置辅层合成原型(播放器 As 播放器原生句柄,
@@ -1368,17 +1524,30 @@ Friend Module 播放器原生接口
     ''' <summary>把一帧的合成请求交给内核。参数由模块的合成面给出，宿主不解释。
     ''' 内核按帧号取"最后一条 ≤ 当前帧"，并在该帧未能配到辅层时扣下 kind=3 表。</summary>
     Friend Function 设置辅层合成(播放器 As 播放器原生句柄, 帧序号 As Long, 是否启用 As Boolean,
-        残差中心 As UInteger, 残差移位 As Integer, 最大值 As UInteger) As Boolean
+        NLQ有效() As UInteger, NLQ偏移() As UInteger, NLQ斜率() As Single,
+        NLQ阈值() As Single, NLQ输入上限() As Single, YccToRgb() As Single) As Boolean
         Dim 函数 = 设置辅层合成函数
         If 函数 Is Nothing Then Return False
+        If NLQ有效 Is Nothing OrElse NLQ有效.Length <> 3 OrElse
+           NLQ偏移 Is Nothing OrElse NLQ偏移.Length <> 3 OrElse
+           NLQ斜率 Is Nothing OrElse NLQ斜率.Length <> 3 OrElse
+           NLQ阈值 Is Nothing OrElse NLQ阈值.Length <> 3 OrElse
+           NLQ输入上限 Is Nothing OrElse NLQ输入上限.Length <> 3 OrElse
+           YccToRgb Is Nothing OrElse YccToRgb.Length <> 9 Then Return False
         Dim 请求 As New 原生辅层合成 With {
             .大小 = CUInt(Marshal.SizeOf(Of 原生辅层合成)()),
             .版本 = 辅层合成版本,
             .帧序号 = 帧序号,
             .是否启用 = If(是否启用, 1UI, 0UI),
-            .残差中心 = 残差中心,
-            .残差移位 = 残差移位,
-            .最大值 = 最大值
+            .保留 = 0UI,
+            .NLQ有效Y = NLQ有效(0), .NLQ有效U = NLQ有效(1), .NLQ有效V = NLQ有效(2),
+            .NLQ偏移Y = NLQ偏移(0), .NLQ偏移U = NLQ偏移(1), .NLQ偏移V = NLQ偏移(2),
+            .NLQ斜率Y = NLQ斜率(0), .NLQ斜率U = NLQ斜率(1), .NLQ斜率V = NLQ斜率(2),
+            .NLQ阈值Y = NLQ阈值(0), .NLQ阈值U = NLQ阈值(1), .NLQ阈值V = NLQ阈值(2),
+            .NLQ输入上限Y = NLQ输入上限(0), .NLQ输入上限U = NLQ输入上限(1), .NLQ输入上限V = NLQ输入上限(2),
+            .YccToRgb00 = YccToRgb(0), .YccToRgb01 = YccToRgb(1), .YccToRgb02 = YccToRgb(2),
+            .YccToRgb10 = YccToRgb(3), .YccToRgb11 = YccToRgb(4), .YccToRgb12 = YccToRgb(5),
+            .YccToRgb20 = YccToRgb(6), .YccToRgb21 = YccToRgb(7), .YccToRgb22 = YccToRgb(8)
         }
         Try
             Return 函数(播放器, 请求) = 原生播放器结果.成功
@@ -2078,6 +2247,11 @@ Friend Module 播放器原生接口
     End Function
     <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
     Friend Function FFF3FP_GetLastError(播放器 As 播放器原生句柄, 输出UTF8 As IntPtr, 输出大小 As UInteger, ByRef 所需大小 As UInteger) As 原生播放器结果
+    End Function
+    ' 本次播放期间内核记录的就地诊断（换行分隔 UTF-8；只驻内存、不落盘）。
+    ' 缓冲契约同 FFF3FP_GetLastError：先探所需大小，再按长度取。
+    <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
+    Friend Function FFF3FP_GetDiagnosticNotices(播放器 As 播放器原生句柄, 输出UTF8 As IntPtr, 输出大小 As UInteger, ByRef 所需大小 As UInteger) As 原生播放器结果
     End Function
     <DllImport(动态库名称, CallingConvention:=CallingConvention.Cdecl, ExactSpelling:=True)>
     Friend Sub FFF3FP_Destroy(播放器 As IntPtr)

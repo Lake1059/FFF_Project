@@ -57,6 +57,11 @@ struct HdrFrameState {
     // ST 2094-40 / ST 2094-30 snapshot for this frame. Fixed-size and trivially
     // copyable, so it rides along in the by-value copies of this struct.
     HdrDynamicMetadata dynamic;
+    // Dolby Vision stream (DOVI config record or frame-level DOVI metadata).
+    // Its base layer is routinely SDR-tagged even though the final picture is
+    // produced by the external transform/composition path; the SDR-to-HDR
+    // auto converter must never run on top of that path.
+    bool dolbyVision = false;
 };
 
 // Colour tags the most recently decoded frame declared, as the decoder resolved
@@ -193,6 +198,7 @@ private:
     // Latest bitstream-declared colour tags seen on a frame (see SourceColor()).
     HdrSourceColor sourceColor_;
     std::int64_t lastBitstreamFrameIndex_ = kUnknownFrameIndex;
+    bool dolbyVisionObserved_ = false;
     // Injected table, kept sorted by frameIndex. Bounded so a host cannot grow
     // it without limit; scene lists are naturally small.
     std::vector<InjectedEntry> injected_;

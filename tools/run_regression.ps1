@@ -62,12 +62,35 @@ function Write-Step([string]$Message) {
     Write-Host "==> $Message"
 }
 
+# ---- 0) 预编译 shader 与 HLSL 源同步校验 ----
+# 运行时只使用 ShaderBytecode.h 里的预编译数组；如果 VideoRenderer.cpp 的
+# HLSL 改了却没有重新生成，旧字节码会静默生效（例如 Vivid 分支整段缺失）。
+$shaderGenerator = Join-Path $ProjectRoot "tools\generate_shader_bytecode.py"
+$python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($null -ne $python -and (Test-Path -LiteralPath $shaderGenerator -PathType Leaf)) {
+    Write-Step "预编译 shader 源指纹校验"
+    foreach ($modeArgs in @(@(), @("--sdr-specializations"), @("--d3d12-backdrop"))) {
+        & $python.Source $shaderGenerator @modeArgs --verify-source
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "预编译 shader 字节码过期：请运行 tools/generate_shader_bytecode.py 重新生成。"
+            exit $ExitFail
+        }
+    }
+}
+
 # VB 套件清单：开关取自 FFF.Player.Tests\Program.vb 的参数分发。
 $vbSuites = @(
     @{ Name = "解码器回退切换"; Switch = "--decoder-fallback-toggle-regression" },
     @{ Name = "解码适配器读取"; Switch = "--decode-adapter-readback-regression" },
     @{ Name = "高级页冒烟";     Switch = "--settings-page-smoke" },
-    @{ Name = "设置页回归";     Switch = "--settings-designer-regression" }
+    @{ Name = "设置页回归";     Switch = "--settings-designer-regression" },
+    @{ Name = "窗口绑定回归";   Switch = "--window-binding-regression" },
+    @{ Name = "跳转回弹回归";   Switch = "--seek-bounce-regression" },
+    @{ Name = "媒体信息宽度回归"; Switch = "--media-info-width-regression" },
+    @{ Name = "截图导出回归";   Switch = "--screenshot-export-regression" },
+    @{ Name = "播放列表宽度回归"; Switch = "--playlist-width-regression" },
+    @{ Name = "任务栏缩略图";     Switch = "--taskbar-thumbnail-regression" },
+    @{ Name = "FFmpeg 核心管理"; Switch = "--ffmpeg-core-management-regression" }
 )
 
 # ---- 1) VB 宿主回归套件 ----

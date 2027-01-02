@@ -8,12 +8,33 @@ function Get-FFmpegComponentNames {
     $manifest.Project.ItemGroup.FFmpegComponent.Include.Split(';')
 }
 
+function Assert-ShaderBytecodeFresh {
+    param([string]$ProjectRoot)
+    $generator = Join-Path $ProjectRoot 'tools\generate_shader_bytecode.py'
+    if (-not (Test-Path -LiteralPath $generator -PathType Leaf)) { return }
+    $python = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $python) {
+        Write-Host '[shader] Python not found; skipping precompiled shader freshness check.'
+        return
+    }
+    foreach ($extra in @(@(), @('--sdr-specializations'), @('--d3d12-backdrop'))) {
+        & $python.Source $generator @extra --verify-source
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Precompiled shader bytecode is stale. Run tools/generate_shader_bytecode.py for each changed target and rebuild.'
+        }
+    }
+}
+
 function Invoke-ProductNativeBuild {
     param([string]$MSBuild, [string]$ProjectRoot, [string]$Configuration, [switch]$SkipIamf)
+    Assert-ShaderBytecodeFresh -ProjectRoot $ProjectRoot
     $iamfProperty = if ($SkipIamf) { '/p:HaveLibiamf=false' } else { '/p:FFF_FORCE_LIBIAMF=true' }
     & $MSBuild (Join-Path $ProjectRoot 'FFF.Native\FFF.Native.vcxproj') `
         /p:Configuration=$Configuration /p:Platform=x64 $iamfProperty /m /v:minimal /nologo
     if ($LASTEXITCODE -ne 0) { throw "FFF.Native x64 $Configuration build failed." }
+    & $MSBuild (Join-Path $ProjectRoot 'FFF.RuntimeProbe\FFF.RuntimeProbe.vcxproj') `
+        /p:Configuration=$Configuration /p:Platform=x64 /m /v:minimal /nologo
+    if ($LASTEXITCODE -ne 0) { throw "FFF.RuntimeProbe x64 $Configuration build failed." }
 }
 
 function Get-LibiamfRequiredFiles {
@@ -44,6 +65,36 @@ function Get-MissingDependencyFiles {
     foreach ($relative in $RelativePaths) {
         $path = Join-Path $Root $relative
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $path }
+    }
+}
+
+function Get-VcpkgManifestDependencyNames {
+    param([Parameter(Mandatory = $true)][string]$ProjectRoot)
+    $manifestPath = Join-Path $ProjectRoot 'vcpkg.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "The vcpkg manifest was not found: $manifestPath"
+    }
+    $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+    @($manifest.dependencies | ForEach-Object {
+        if ($_ -is [string]) { $_ } else { [string]$_.name }
+    } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
+function Get-MissingVcpkgPackages {
+    param([Parameter(Mandatory = $true)][string]$ProjectRoot,
+        [Parameter(Mandatory = $true)][string[]]$PackageNames)
+    $statusPath = Join-Path $ProjectRoot 'third_party\vcpkg_installed\vcpkg\status'
+    if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) {
+        return @($PackageNames | ForEach-Object { "vcpkg status: $_" })
+    }
+    $records = [regex]::Split([IO.File]::ReadAllText($statusPath), '\r?\n\s*\r?\n')
+    foreach ($package in $PackageNames) {
+        $escaped = [regex]::Escape($package)
+        $installed = @($records | Where-Object {
+            $_ -match "(?m)^Package:\s*$escaped\s*$" -and
+            $_ -match '(?m)^Architecture:\s*x64-windows\s*$'
+        }).Count -gt 0
+        if (-not $installed) { "vcpkg status: $package" }
     }
 }
 
@@ -93,6 +144,15 @@ function Initialize-NativeDependencies {
     }
     if ($missing.Count) { throw "Incomplete LibRaw dependencies. Run tools/准备LibRaw.ps1. Missing: $($missing -join ', ')" }
 
+    $requiredManifestPackages = @('libass', 'libbluray')
+    $manifestPackages = @(Get-VcpkgManifestDependencyNames -ProjectRoot $ProjectRoot)
+    $missingManifestPackages = @($requiredManifestPackages | Where-Object {
+        $_ -notin $manifestPackages
+    })
+    if ($missingManifestPackages.Count) {
+        throw "vcpkg.json is missing required manifest dependencies: $($missingManifestPackages -join ', ')"
+    }
+
     $vcpkgRoot = Join-Path $ProjectRoot 'third_party\vcpkg_installed\x64-windows'
     $libDirectory = if ($Configuration -eq 'Debug') { 'debug\lib' } else { 'lib' }
     $binDirectory = if ($Configuration -eq 'Debug') { 'debug\bin' } else { 'bin' }
@@ -104,11 +164,26 @@ function Initialize-NativeDependencies {
         else { @('bz2.dll', 'freetype.dll', 'libpng16.dll', 'z.dll') }
     $vcpkgFiles += @($runtimeNames | ForEach-Object { "$binDirectory\$_" })
     $missing = @(Get-MissingDependencyFiles -Root $vcpkgRoot -RelativePaths $vcpkgFiles)
+    $missing += @(Get-MissingVcpkgPackages -ProjectRoot $ProjectRoot -PackageNames $requiredManifestPackages)
     if ($missing.Count -and -not $SkipPreparation) {
         & (Join-Path $toolsDirectory '准备Libass.ps1')
         $missing = @(Get-MissingDependencyFiles -Root $vcpkgRoot -RelativePaths $vcpkgFiles)
+        $missing += @(Get-MissingVcpkgPackages -ProjectRoot $ProjectRoot -PackageNames $requiredManifestPackages)
     }
-    if ($missing.Count) { throw "Incomplete libass/disc dependencies. Run tools/准备Libass.ps1. Missing: $($missing -join ', ')" }
+    if ($missing.Count) { throw "Incomplete libass/disc vcpkg dependencies for $Configuration. Run tools/准备Libass.ps1. Missing: $($missing -join ', ')" }
+
+    $libjxlRoot = Join-Path $ProjectRoot 'third_party\libjxl'
+    $libjxlLibDirectory = if ($Configuration -eq 'Debug') { 'lib\x64\debug' } else { 'lib\x64' }
+    $libjxlFiles = @('include\jxl\encode.h', 'include\jxl\color_encoding.h',
+        'include\jxl\codestream_header.h',
+        "$libjxlLibDirectory\jxl.lib", "$libjxlLibDirectory\jxl_cms.lib",
+        "$libjxlLibDirectory\hwy.lib")
+    $missing = @(Get-MissingDependencyFiles -Root $libjxlRoot -RelativePaths $libjxlFiles)
+    if ($missing.Count -and -not $SkipPreparation) {
+        & (Join-Path $toolsDirectory '准备Libjxl.ps1')
+        $missing = @(Get-MissingDependencyFiles -Root $libjxlRoot -RelativePaths $libjxlFiles)
+    }
+    if ($missing.Count) { throw "Incomplete JPEG XL dependencies for $Configuration. Run tools\准备Libjxl.ps1. Missing: $($missing -join ', ')" }
 
     if (-not $SkipIamf) {
         $missing = @(Get-MissingDependencyFiles -Root (Join-Path $ProjectRoot 'third_party\libiamf') `

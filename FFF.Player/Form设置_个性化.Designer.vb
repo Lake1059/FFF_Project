@@ -83,6 +83,7 @@ Partial Class Form设置_个性化
         ' 
         Panel1.BackColor = Color.Transparent
         Panel1.BackColor1 = Color.Transparent
+        Panel1.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel1.BorderSize = 0
         Panel1.Controls.Add(MB_选择背景图)
         Panel1.Dock = DockStyle.Top
@@ -111,6 +112,7 @@ Partial Class Form设置_个性化
         ' 
         Panel5.BackColor = Color.Transparent
         Panel5.BackColor1 = Color.Transparent
+        Panel5.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel5.BorderSize = 0
         Panel5.Controls.Add(MCB_噪点颗粒)
         Panel5.Controls.Add(JustEmptyControl5)
@@ -250,6 +252,7 @@ Partial Class Form设置_个性化
         ' 
         Panel3.BackColor = Color.Transparent
         Panel3.BackColor1 = Color.Transparent
+        Panel3.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel3.BorderSize = 0
         Panel3.Controls.Add(MCB_边框宽度)
         Panel3.Controls.Add(JustEmptyControl8)
@@ -343,6 +346,7 @@ Partial Class Form设置_个性化
         ' 
         Panel2.BackColor = Color.Transparent
         Panel2.BackColor1 = Color.Transparent
+        Panel2.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel2.BorderSize = 0
         Panel2.Controls.Add(MCB_分割线宽度)
         Panel2.Controls.Add(JustEmptyControl1)
@@ -466,6 +470,7 @@ Partial Class Form设置_个性化
         ' 
         Panel4.BackColor = Color.Transparent
         Panel4.BackColor1 = Color.Transparent
+        Panel4.TransparentRenderMode = LakeUI.ModernPanel.TransparentRenderModeEnum.SkipWhenFullyTransparent
         Panel4.BorderSize = 0
         Panel4.Controls.Add(HtmlColorLabel8)
         Panel4.Controls.Add(MB_前往购买)
